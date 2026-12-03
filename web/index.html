@@ -8,7 +8,7 @@
 <div class="shell" id="shell">
 <aside id="side">
 <div id="sideTable">
-<label for="ptable">分区表 · 手动切换（决定下方分区与校验目标）
+<label for="ptable">NAND 布局（决定下方分区与校验目标）
 <select id="ptable"><option value="">跟随设备当前布局</option></select></label>
 <p id="pnote" class="hint"></p>
 </div>
@@ -33,7 +33,7 @@ env 不在分区刷写里：改 bootcmd、整块备份与刷写 env 都在「boo
 写 <code>others</code> 就是写 bootweb（分区内 +1 MiB 起 4 MiB）：选文件时检查这 4 MiB，空就在卡片上提示会刷掉 bootweb，可在「bootweb 与 env」页重刷，并可选同时恢复 bootcmd。</small>
 </section>
 <section id="viewWhole" class="hidden"><h2>整片写</h2>
-<p class="hint">文件偏移即 Flash 偏移，按原厂 DTB 表切片（mtd0 整片视图、mtd1–mtd14 分区）。默认跳过整个 boot 分区，放开写的构建可勾选。</p>
+<p class="hint">文件偏移即 Flash 偏移，按原厂 DTB 表切片。默认跳过整个 boot 分区，放开写的构建可勾选。</p>
 <div class="row"><button id="rpick" type="button">选择整片备份文件…</button><input id="rfile" type="file" hidden aria-label="整片备份镜像"><span id="rname" class="hint">未选择文件</span></div>
 <div id="wlist"></div>
 <p id="wsum" class="warning"></p>

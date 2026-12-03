@@ -77,6 +77,10 @@ const AStock=['whole','boot','tags','kernel0','middleware','usercfg','kernel1','
 const AZwrt=['boot','ubiconcat0','kernel1','others','tags','ubiconcat1','vid'];
 const L10={tags:'parameter tags',plugin:'plugin_data',vid:'GN25L95_datas'};
 const mtdOf=(id,name)=>{const i=(id==='stock'?AStock:id==='zwrt'?AZwrt:[]).indexOf(name);return [i,i<0?'':L10[name]||name];};
+/* Name first, mtd in brackets: the operator reads the partition, not the index.
+ * ZWRT's kernel1 is its system slot, so that card says so. */
+const partLabel=(id,p)=>{const [i,n]=mtdOf(id,p.name);
+return i<0?n:n+'（'+(id==='zwrt'&&p.name==='kernel1'?'ZWRT 系统分区 · ':'')+'mtd'+i+'）';};
 const tableParts=()=>{const id=tableId||runningTable();const t=tables&&tables.find(x=>x.id===id);
 return t?t.partitions:((state&&state.partitions)||[]);};
 /* What the current table puts on screen. The vendor table has no advanced
@@ -100,7 +104,7 @@ function drawWholeList(){const box=$('wlist');if(!box)return;box.textContent='';
 const stock=tables&&tables.find(t=>t.id==='stock'),parts=stock?stock.partitions:[];
 AStock.forEach((name,i)=>{const p=name==='whole'?{size:0x10000000,offset:0}:parts.find(x=>x.name===name);if(!p)return;
 const row=document.createElement('label'),t=document.createElement('span');
-row.textContent='mtd'+i+' · '+(L10[name]||name)+'  ';
+row.textContent=(L10[name]||name)+'（mtd'+i+'）  ';
 t.textContent=(p.size/1048576).toFixed(1)+' MiB @ '+hex(p.offset)+(i===0?' · 整片视图':i===1?' · 默认跳过（U-Boot+env）':'');
 t.className='hint';row.appendChild(t);box.appendChild(row);});}
 /* Partitions the operator must unlock first. Only "boot" is left: it holds the
@@ -144,9 +148,6 @@ nav.hidden=view!=='parts'||!parts.length;
 $('pnote').textContent=id?(id===runningTable()?'与设备当前运行的分区表一致。':'与设备当前运行的表不同：写入按此表校验；两表物理重叠（kernel0=ubiconcat0，usercfg…plugin=ubiconcat1）。'):'';
 for(const p of parts){const lock=locked(p),el=document.createElement('div'),ph=document.createElement('div');
 const pick=document.createElement('input'),b=document.createElement('b'),sz=document.createElement('span');
-/* mtd number/label from the authoritative DTB order, not the internal table's
- * row index (which counts boot's env sub-range as a separate partition). */
-const [mtdIdx,mtdName]=mtdOf(id,p.name);
 const note=document.createElement('div'),row=document.createElement('div');
 const file=document.createElement('input'),mode=document.createElement('select'),btn=document.createElement('button');
 const bar=document.createElement('progress'),st=document.createElement('div');
@@ -157,7 +158,7 @@ pick.setAttribute('aria-label','选择 '+p.name+' 参与一键恢复');
 pick.hidden=!showAll();   /* ticking only exists where the bulk row is */
 pick.onchange=e=>{checked[p.name]=e.target.checked;buttons();};
 pick.onclick=e=>e.stopPropagation();
-b.textContent=(mtdIdx>=0?'mtd'+mtdIdx+' · ':'')+mtdName;sz.className='sz';
+b.textContent=partLabel(id,p);sz.className='sz';
 sz.textContent=(p.size/1048576).toFixed(1)+' MiB @ '+hex(p.offset)+(p.raw?' · 固定偏移':'')+(lock?' · 受保护':'');
 ph.append(pick,b,sz);note.className='pd';
 row.className='row';file.type='file';file.setAttribute('aria-label',p.name+' 镜像');btn.type='button';
@@ -180,7 +181,7 @@ if(p.name==='others'&&!lock){
  c.bw=w;c.bwLine=line;c.bwBox=bx;
 }
 box.appendChild(el);cards.push(c);
-const a=document.createElement('a');a.href='#pc-'+p.name;a.textContent=(mtdIdx>=0?'mtd'+mtdIdx+' · ':'')+mtdName;
+const a=document.createElement('a');a.href='#pc-'+p.name;a.textContent=partLabel(id,p);
 if(lock)a.className='off';const n=document.createElement('i');n.textContent=(lock?'锁 · ':'')+(p.size/1048576)+' MiB';a.appendChild(n);nav.appendChild(a);}
 buttons();}
 /* Whole-flash restore now lives on its own page and is fixed to the VENDOR
