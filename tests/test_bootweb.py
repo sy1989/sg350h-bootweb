@@ -1581,6 +1581,32 @@ class SG350HRestoreTests(EngineHarness, unittest.TestCase):
         self.assertEqual(result.restore_skipped, 1)
         self.assertEqual(nand.read(0x180000 + 2 * es, es), b"\xff" * es)
 
+    def test_oob_roster_marking_most_blocks_is_refused(self):
+        """A roster read with the wrong stride or polarity marks nearly every
+        block of the slice. Writing "almost nothing" and then hashing two empty
+        readbacks would look like success, so it is refused instead."""
+        es = 0x20000
+        blocks = [bytes([0x80 + i]) * es for i in range(16)]     # phoneapp0 = 2 MiB
+        image = self.oob_image(blocks, bad=(0, 1, 2))
+        result = self.validate(image, "phoneapp0")
+        self.assertEqual(result.restore_mode, 3)                 # oob
+        nand = self.nand()
+        rc, err = self.execute_restore(image, result, nand)
+        self.assertNotEqual(rc, 0)
+        self.assertIn("implausible", err)
+        self.assertFalse(nand.events, "nothing may be erased before the decision")
+
+    def test_oob_roster_marking_every_block_is_refused(self):
+        es = 0x20000
+        blocks = [bytes([0x90 + i]) * es for i in range(4)]      # env
+        image = self.oob_image(blocks, bad=(0, 1, 2, 3))
+        result = self.validate(image, "env")
+        nand = self.nand()
+        rc, err = self.execute_restore(image, result, nand)
+        self.assertNotEqual(rc, 0)
+        self.assertIn("no block in this slice is writable", err)
+        self.assertFalse(nand.events)
+
     def test_oob_dump_from_padbad_carries_no_marker(self):
         """The field dump was taken with `nanddump --oob --bb=padbad`, which
         fills a bad block with 0xFF -- data AND spare -- so the image has no

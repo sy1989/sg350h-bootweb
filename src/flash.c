@@ -359,7 +359,7 @@ int bw_restore_execute(const void *data,size_t n,uint32_t layout,struct bw_resul
     const struct bw_span *s;struct bw_span tgt;
     char before[4][65]={{0}},after[4][65]={{0}},actual[65];
     struct bw_hash hexpect,hflash;unsigned count,i,pb,done;uint32_t off,good_bytes=0,skipped=0;
-    uint32_t oob=r->restore_oob,write_total,span_cap,limit,truncated=0,truncated_ff=0;
+    uint32_t oob=r->restore_oob,write_total,span_cap,limit,truncated=0,truncated_ff=0,img_bad_total=0;
     size_t k=0,hash_bytes=0,img_block=0;
     int absolute;
     if(!error)return -1;error[0]=0;
@@ -446,6 +446,7 @@ int bw_restore_execute(const void *data,size_t n,uint32_t layout,struct bw_resul
           * as the only witness, which is why the two are OR-ed below. */
          if(oob&&(d[bi*img_block+BW_PAGE_SIZE]!=0xff||
                   d[bi*img_block+BW_PAGE_SIZE+1]!=0xff))img_bad=1;
+         if(img_bad)img_bad_total++;
          if(b&&!img_bad&&absolute&&
             !block_ff(oob?d+bi*img_block:d+bi*BW_ERASE_SIZE,
                       oob?(size_t)BW_PAGE_SIZE+oob:BW_ERASE_SIZE,(unsigned)oob))
@@ -467,6 +468,16 @@ int bw_restore_execute(const void *data,size_t n,uint32_t layout,struct bw_resul
         {size_t z=truncated;const uint8_t *q=d+limit;truncated_ff=1;
          while(z--)if(*q++!=0xff) {truncated_ff=0;break;}}
     }
+    /* Nothing writable means nothing was restored: the readback would compare
+     * two empty hashes and report success. Never let that pass as a restore. */
+    if(!good_bytes)
+        return bw_fail(error,"no block in this slice is writable: every block is bad or carries a bad-block marker");
+    /* Sanity bound on the OOB roster. A real part has a handful of factory bad
+     * blocks; a roster read with the wrong stride or polarity marks almost
+     * every block, and the restore would then quietly write (almost) nothing.
+     * 1/8 of the slice is far above any healthy chip, so refuse instead. */
+    if(oob&&pb>=16&&img_bad_total*8>pb)
+        return bw_fail(error,"OOB bad-block roster is implausible for this chip: spare stride/layout mismatch (refusing to skip most blocks)");
     if(!absolute&&!limit)
         return bw_fail(error,"partition has no good NAND block left for a compacted restore");
     progress(p,"preflight",0,pb);
