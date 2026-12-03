@@ -137,14 +137,10 @@ class Handler(socketserver.StreamRequestHandler):
             path = request.path.decode()
             if request.method == b"GET":
                 if path == "/":
+                    # The device serves ONE folded document (no filesystem, CSP
+                    # inline-only); the demo mirrors that. The HTTP parser
+                    # rejects paths containing "." anyway.
                     return self.reply(200, web_page.render(), "text/html; charset=utf-8")
-                # Split sources for direct inspection; the device only serves
-                # the single folded document above.
-                for name, kind in (("app.css", "text/css"),
-                                   ("core.js", "text/javascript"),
-                                   ("app.js", "text/javascript")):
-                    if path == "/" + name:
-                        return self.reply(200, (ROOT / "web" / name).read_bytes(), kind)
                 if path == "/api/state":
                     return self.reply(200, server.state())
                 raise ValidationError("GET route not allowed")
