@@ -68,6 +68,12 @@ python tools/mk_sg350h_img.py            # -> out/bootweb-sg350h.img
 | 其余分区 | — | 可写* | kernel0/kernel1/osgi/usercfg/… |
 
 \* 「可写」指校验层不阻止；实际擦写要等 SG350H 写入 ABI 实测后由写入器实现。
+
+页面恢复时这些范围是**按分区**发布给浏览器的（`/api/state` 的 `partitions[].writable` 与
+`protected`）：整片 dump 被切成 ≤16 MiB 的片，`boot` 只会排它尾部 512 KiB（即 `env`），
+`others` 只排首位各 1 MiB，中间 4 MiB 的 bootweb 窗口一块都不碰。含保护区的整段请求在擦除前被拒绝，
+不会写一半再失败。
+
 需要真正解锁 U-Boot 代码区的人自行编译：
 
 ```
@@ -87,11 +93,11 @@ tftpboot 0x93000000 bootweb-sg350h.img
 # 2. 擦除 others 空闲尾部（不要动 0x4200000..0x4300000 的 tag 与 0x4780000 的 VID 块）
 nand erase 0x4300000 0x400000
 
-# 3. 写入（长度用镜像实际值，mk_sg350h_img.py 会打印，页对齐；当前 0x2a000）
-nand write 0x93000000 0x4300000 0x2a000
+# 3. 写入（长度用镜像实际值，mk_sg350h_img.py 会打印，页对齐；当前 0x2e000）
+nand write 0x93000000 0x4300000 0x2e000
 
 # 4. 试运行（不改动 bootcmd）
-nand read 0x93000000 0x4300000 0x2a000
+nand read 0x93000000 0x4300000 0x2e000
 bootm 0x93000000 serve
 ```
 
@@ -131,7 +137,7 @@ setenv bootcmd 'nand read 0x93000000 0x4300000 0x40000; bootm 0x93000000; zxboot
 saveenv
 ```
 
-- 读取长度故意给到 0x40000（镜像当前 0x2a000）：留出后续版本增长的余量，bootcmd 不用跟着改；
+- 读取长度故意给到 0x40000（镜像当前 0x2e000，188 KiB，占 2 个 128 KiB 块）：留出后续版本增长的余量，bootcmd 不用跟着改；
   `nand_read_skip_bad` 是“凑够长度为止”，多读的部分 bootm 不解析。
 - `; zxboot` 兜底：5 秒窗口内无人访问 `/recover` 即返回，原厂系统照常启动。
 - 只想手动进入时不要改 bootcmd，保留 `bootweb` 变量即可：
@@ -183,10 +189,10 @@ saveenv
 若运行槽写坏（bootm 启动失败停提示符），暂存槽 0x4500000 仍有一份完整镜像：
 
 ```
-nand read 0x93000000 0x4500000 0x2a000
+nand read 0x93000000 0x4500000 0x2e000
 nand erase 0x4300000 0x400000
-nand write 0x93000000 0x4300000 0x2a000
-nand read 0x93000000 0x4300000 0x2a000; bootm 0x93000000 serve
+nand write 0x93000000 0x4300000 0x2e000
+nand read 0x93000000 0x4300000 0x40000; bootm 0x93000000 serve
 ```
 
 长度以 `/api/state` 或升级响应中的镜像长度为准（页对齐向上取整）。

@@ -26,7 +26,7 @@ struct server {
     uint32_t seen, boot_requested;
     uint64_t window_end;
 };
-struct output {char data[3072];size_t n;int overflow;};
+struct output {char data[6144];size_t n;int overflow;};
 static void append(struct output *o,const char *s) {
     while(*s) {if(o->n+1>=sizeof(o->data)){o->overflow=1;return;}o->data[o->n++]=*s++;}o->data[o->n]=0;
 }
@@ -125,17 +125,38 @@ static void state(struct server *s,int fd,int code) {
             append(&o,"}");
         }
     }
-    /* Partition sizes for the page's client-side restore mode preview. */
+    /* Flash geometry and the partition table: the page slices a whole-flash
+     * dump itself (it cannot be uploaded in one piece) and needs to know which
+     * byte range belongs to which partition, and which blocks the running
+     * image refuses to touch. */
+    append(&o,",\"flash_bytes\":");number(&o,BW_FLASH_SIZE);
+    append(&o,",\"page_bytes\":");number(&o,BW_PAGE_SIZE);
+    append(&o,",\"erase_bytes\":");number(&o,BW_ERASE_SIZE);
     {const struct bw_partition *parts;unsigned pc,j;
      parts=bw_partitions(s->task.layout,&pc);
      if(parts) {
          append(&o,",\"partitions\":[");
          for(j=0;j<pc;j++) {
+             struct bw_range pr[4];unsigned pn=bw_protected_ranges(s->task.layout,pr,4),x,first=1;
              if(j)append(&o,",");
              append(&o,"{\"name\":\"");append(&o,parts[j].name);
-             append(&o,"\",\"size\":");number(&o,parts[j].size);
+             append(&o,"\",\"offset\":");number(&o,parts[j].offset);
+             append(&o,",\"size\":");number(&o,parts[j].size);
              append(&o,",\"raw\":");append(&o,(parts[j].flags&BW_PART_RAW_ADDR)?"true":"false");
-             append(&o,"}");
+             append(&o,",\"writable\":");
+             append(&o,bw_span_writable(s->task.layout,parts[j].offset,parts[j].size)?"true":"false");
+             append(&o,",\"protected\":[");
+             for(x=0;x<pn;x++) {
+                 uint32_t a=pr[x].offset,b=a+pr[x].size;
+                 if(b<=parts[j].offset||a>=parts[j].offset+parts[j].size)continue;
+                 if(a<parts[j].offset)a=parts[j].offset;
+                 if(b>parts[j].offset+parts[j].size)b=parts[j].offset+parts[j].size;
+                 if(!first)append(&o,",");
+                 first=0;
+                 append(&o,"{\"offset\":");number(&o,a-parts[j].offset);
+                 append(&o,",\"size\":");number(&o,b-a);append(&o,"}");
+             }
+             append(&o,"]}");
          }
          append(&o,"]");
      }}
@@ -213,18 +234,30 @@ static void serve_one(struct server *s,int fast) {
              * file size, but the SIZE TABLE here is authoritative. */
             const char *name=r.path+sizeof("/api/upload/restore/")-1;
             char pname[16];unsigned j;unsigned count;uint32_t mode=BW_RESTORE_AUTO;
-            const struct bw_partition *parts;
+            uint32_t offset=0;int chunked=0;const struct bw_partition *parts;
             for(j=0;name[j]&&name[j]!='/'&&j<sizeof(pname)-1;j++)pname[j]=name[j];
             pname[j]=0;
-            if(name[j]=='/') {
-                const char *m=name+j+1;
-                /* bw_string() requires an exact match, so "padbad/extra"
-                 * already fails into the unknown-mode reject below. */
-                if(bw_string(m,"auto"))mode=BW_RESTORE_AUTO;
-                else if(bw_string(m,"padbad"))mode=BW_RESTORE_PADBAD;
-                else if(bw_string(m,"skipbad"))mode=BW_RESTORE_SKIPBAD;
+            if(name[j]&&name[j]!='/') {reject(s,fd,"partition name too long");goto close;}
+            if(name[j]) {
+                /* <partition>/<mode>[/<offset>]. The offset is a byte offset
+                 * inside the partition and marks a SLICE of a whole-flash dump
+                 * that the page cut; it may be 0 when the slice is still only
+                 * part of the partition. */
+                const char *m=name+j+1;char mbuf[12];unsigned k=0;
+                for(;m[k]&&m[k]!='/'&&k<sizeof(mbuf)-1;k++)mbuf[k]=m[k];
+                mbuf[k]=0;
+                if(bw_string(mbuf,"auto"))mode=BW_RESTORE_AUTO;
+                else if(bw_string(mbuf,"padbad"))mode=BW_RESTORE_PADBAD;
+                else if(bw_string(mbuf,"skipbad"))mode=BW_RESTORE_SKIPBAD;
+                else if(bw_string(mbuf,"oob"))mode=BW_RESTORE_OOB;
                 else {reject(s,fd,"unknown restore mode");goto close;}
-            } else if(name[j]) {reject(s,fd,"partition name too long");goto close;}
+                if(m[k]=='/') {
+                    const char *d=m+k+1;uint64_t v=0;unsigned q=0;
+                    while(d[q]>='0'&&d[q]<='9'&&q<10) {v=v*10+(uint64_t)(d[q]-'0');q++;}
+                    if(!q||d[q]||v>0xffffffffu) {reject(s,fd,"invalid restore offset");goto close;}
+                    offset=(uint32_t)v;chunked=1;
+                } else if(m[k]) {reject(s,fd,"invalid restore path");goto close;}
+            }
             for(j=0;pname[j];j++)
                 if(!((pname[j]>='a'&&pname[j]<='z')||(pname[j]>='0'&&pname[j]<='9')||pname[j]=='_'))
                     {reject(s,fd,"invalid partition name");goto close;}
@@ -235,10 +268,17 @@ static void serve_one(struct server *s,int fast) {
             if(s->task.state==BW_RECEIVING||s->task.state==BW_QUEUED||
                s->task.state==BW_WRITING) {
                 reject(s,fd,"another task exists; explicit cancel required");goto close;}
+            /* A finished restore is released so the next slice of the same
+             * whole-flash dump can be posted -- each slice is a separate,
+             * token-bearing, explicitly confirmed upload, never a replay. A
+             * finished PACKAGE task keeps its "reboot required" state. */
+            if((s->task.state==BW_SUCCESS||s->task.state==BW_FAILED)&&s->task.restore)
+                bw_task_release(&s->task);
             /* The parsed name/mode survive task_begin: no re-init happens on
              * this path (the task layout stays the running one). */
             bw_copy(s->task.partition,pname,(unsigned)sizeof(pname));
             s->task.restore=1;s->task.restore_mode=mode;
+            s->task.restore_offset=offset;s->task.restore_chunked=(uint32_t)chunked;
             {int z=receive_task(s,fd,r.length);
              if(z==1)reject(s,fd,s->task.error);
              if(z)goto close;

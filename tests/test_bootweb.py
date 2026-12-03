@@ -5,11 +5,15 @@ import http.client
 import importlib.util
 import json
 from pathlib import Path
+import os
 import random
+import shutil
 import socket
+import subprocess
 import struct
 import sys
 import tarfile
+import tempfile
 import threading
 import time
 import unittest
@@ -1350,12 +1354,16 @@ class SG350HRestoreTests(EngineHarness, unittest.TestCase):
     partition constraints, and the padbad/skipbad write paths against the
     sparse NAND model."""
 
-    def validate(self, data, partition, *, layout="sg350h-stock", mode=0):
-        return self.core.restore_validate(data, partition=partition, layout=layout, mode=mode)
+    def validate(self, data, partition, *, layout="sg350h-stock", mode=0,
+                 offset=0, chunked=None):
+        return self.core.restore_validate(data, partition=partition, layout=layout, mode=mode,
+                                          offset=offset, chunked=chunked)
 
-    def reject(self, data, partition, message, *, layout="sg350h-stock", mode=0):
+    def reject(self, data, partition, message, *, layout="sg350h-stock", mode=0,
+               offset=0, chunked=None):
         with self.assertRaises(ValidationError) as raised:
-            self.validate(data, partition, layout=layout, mode=mode)
+            self.validate(data, partition, layout=layout, mode=mode, offset=offset,
+                          chunked=chunked)
         self.assertIn(message, str(raised.exception))
 
     def execute_restore(self, data, result, nand, layout="sg350h-stock"):
@@ -1593,6 +1601,82 @@ class SG350HRestoreTests(EngineHarness, unittest.TestCase):
             self.assertIn("protected/overflowing target rejected", err)
             self.assertEqual(nand.events, [])
 
+    def test_chunked_padbad_writes_only_its_slice(self):
+        """One slice of a whole-flash dump: erase and write that block run only."""
+        es = 0x20000
+        image = bytes([0x71]) * es + bytes([0x72]) * es
+        result = self.validate(image, "env", mode=1, offset=es)
+        self.assertEqual(result.restore_offset, es)
+        self.assertEqual(result.writes[0].length, len(image))
+        nand = self.nand()
+        rc, err = self.execute_restore(image, result, nand)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(nand.read(0x180000, 4), b"DDDD")        # before the slice
+        self.assertEqual(nand.read(0x1a0000, 4), b"qqqq")
+        self.assertEqual(nand.read(0x1c0000, 4), b"rrrr")
+        self.assertEqual(nand.read(0x1e0000, 4), b"DDDD")        # after the slice
+        erases = [off for kind, off in nand.events if kind == "erase"]
+        writes = [off for kind, off in nand.events if kind == "write"]
+        self.assertEqual(erases, [0x1a0000, 0x1c0000])
+        self.assertEqual(len(writes), 2 * 64)
+        self.assertTrue(all(0x1a0000 <= off < 0x1e0000 for off in writes))
+
+    def test_chunked_oob_slice_keeps_the_page_stride(self):
+        es = 0x20000
+        blocks = [bytes([0x41]) * es, bytes([0x42]) * es]
+        image = self.oob_image(blocks, bad={1})
+        result = self.validate(image, "env", mode=3, offset=es, chunked=True)
+        self.assertEqual((result.restore_mode, result.restore_oob, result.restore_offset),
+                         (3, 0x40, es))
+        nand = self.nand()
+        nand.bad.add(0x1c0000)                                   # chunk block 1
+        rc, err = self.execute_restore(image, result, nand)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(result.restore_skipped, 1)
+        self.assertEqual(nand.read(0x1a0000, 4), b"AAAA")        # chunk block 0 written
+        self.assertEqual(nand.read(0x1c0000, 4), b"DDDD")        # marked bad in the dump
+        self.assertEqual(nand.read(0x1e0000, 4), b"DDDD")        # outside the slice
+
+    def test_chunk_offsets_are_block_aligned_and_bounded(self):
+        es = 0x20000
+        self.reject(b"\x11" * es, "env", "erase-block aligned", mode=1, offset=0x1000)
+        self.reject(b"\x11" * es, "env", "inside the partition", mode=1, offset=0x80000)
+        self.reject(b"\x11" * (es + 0x800), "env", "erase-block sized", mode=1, offset=0,
+                    chunked=True)
+        self.reject(b"\x11" * (4 * es), "env", "past the end of the partition",
+                    mode=1, offset=es)
+        self.reject(b"\x11" * (2 * es + 0x800), "env", "whole erase blocks",
+                    mode=3, offset=0, chunked=True)
+
+    def test_compact_restore_cannot_be_split(self):
+        self.reject(b"\x11" * 0x20000, "kernel1", "cannot be split", mode=2, offset=0x20000)
+        # The same image is a perfectly good whole-partition compact restore.
+        self.assertEqual(self.validate(b"\x11" * 0x20000, "kernel1", mode=2).restore_mode, 2)
+
+    def test_writable_spans_follow_the_protected_regions(self):
+        zwrt = {p["name"]: p for p in self.core.partitions("sg350h")}
+        self.assertFalse(zwrt["boot"]["writable"])
+        self.assertEqual(zwrt["boot"]["protected"], [{"offset": 0, "size": 0x180000}])
+        self.assertTrue(zwrt["env"]["writable"])
+        self.assertTrue(zwrt["kernel1"]["writable"])
+        self.assertTrue(zwrt["tags"]["writable"])
+        self.assertFalse(zwrt["others"]["writable"])
+        self.assertEqual(zwrt["others"]["protected"], [{"offset": 0x100000, "size": 0x400000}])
+        stock = {p["name"]: p for p in self.core.partitions("sg350h-stock")}
+        self.assertFalse(stock["others"]["writable"])
+        self.assertTrue(stock["osgi0"]["writable"])
+
+    def test_chunk_inside_a_protected_block_fails_before_erasing(self):
+        """A hand-built slice must not reach the bootweb window either."""
+        es = 0x20000
+        image = b"\x33" * es
+        result = self.validate(image, "others", mode=1, offset=0x100000)
+        nand = self.nand()
+        rc, err = self.execute_restore(image, result, nand)
+        self.assertNotEqual(rc, 0)
+        self.assertIn("protected", err)
+        self.assertEqual(nand.events, [])
+
     def test_env_restore_roundtrip(self):
         image = (b"BOOTCMD\x00" + b"\x00" * 0x38) * (0x80000 // 0x40)
         result = self.validate(image, "env", layout="sg350h", mode=1)
@@ -1609,3 +1693,77 @@ class SG350HRestoreTests(EngineHarness, unittest.TestCase):
         rc, err = self.execute_restore(image, result, nand)
         self.assertNotEqual(rc, 0)
         self.assertIn("readback SHA256 mismatch", err)
+
+
+@unittest.skipUnless(shutil.which("node"), "node is required for the page slicer harness")
+class WholeFlashSliceTests(unittest.TestCase):
+    """The page cuts a whole-flash dump itself (the device only has a 24 MiB
+    buffer). A wrong offset here is a shifted image, so the plan produced by
+    web/index.html is run under node against the real partition table and
+    checked for alignment, coverage and protected holes."""
+
+    def plan(self, upload_capacity=24 * 1024 * 1024):
+        state = {"flash_bytes": 0x10000000, "page_bytes": 0x800, "erase_bytes": 0x20000,
+                 "upload_capacity": upload_capacity,
+                 "partitions": Core().partitions("sg350h")}
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "state.json"
+            source.write_text(json.dumps(state), encoding="utf-8")
+            done = subprocess.run([shutil.which("node"), str(ROOT / "tests" / "page_slice.js"),
+                                   str(source)], capture_output=True, text=True, check=True)
+        return state, json.loads(done.stdout)
+
+    def test_pad_plan_covers_every_writable_block_once(self):
+        state, out = self.plan()
+        self.assertEqual(out["kinds"]["pad"], {"oob": 0, "stride": 0x800})
+        self.assertEqual(out["kinds"]["partition"], None)      # not a whole dump
+        pad = out["pad"]
+        self.assertEqual(pad["total"], 0x10000000 - 0x180000 - 0x400000)
+        parts = {p["name"]: p for p in state["partitions"]}
+        spans = []
+        for q in pad["requests"]:
+            part = parts[q["name"]]
+            start = part["offset"] + q["offset"]
+            self.assertEqual(q["offset"] % 0x20000, 0)
+            self.assertEqual(q["len"] % 0x20000, 0)
+            self.assertLessEqual(q["len"], 16 * 1024 * 1024)
+            # A whole dump: the file offset IS the flash offset.
+            self.assertEqual(q["imgStart"], start)
+            self.assertEqual(q["imgLen"], q["len"])
+            self.assertFalse(start < 0x180000, "U-Boot code must never be planned")
+            self.assertFalse(start < 0x4700000 and start + q["len"] > 0x4300000,
+                             "bootweb window must never be planned")
+            spans.append((start, start + q["len"]))
+        spans.sort()
+        for (a, b), (c, d) in zip(spans, spans[1:]):
+            self.assertLessEqual(b, c, "two slices overlap")
+        self.assertEqual(spans[0][0], 0x180000)
+        self.assertEqual(spans[-1][1], 0x10000000)
+        names = {q["name"] for q in pad["requests"]}
+        self.assertIn("kernel1", names)
+        self.assertNotIn("env", names)          # already inside boot's writable tail
+
+    def test_oob_plan_keeps_the_page_stride(self):
+        state, out = self.plan()
+        self.assertEqual(out["kinds"]["oob64"], {"oob": 0x40, "stride": 0x840})
+        self.assertEqual(out["kinds"]["oob128"], {"oob": 0x80, "stride": 0x880})
+        self.assertEqual(out["oob"]["total"], out["pad"]["total"] // 0x800 * 0x840)
+        parts = {p["name"]: p for p in state["partitions"]}
+        for q in out["oob"]["requests"]:
+            self.assertEqual(q["imgLen"], q["len"] // 0x800 * 0x840)
+            self.assertEqual(q["imgStart"],
+                             (parts[q["name"]]["offset"] + q["offset"]) // 0x800 * 0x840)
+
+    def test_single_partition_file_uses_file_relative_offsets(self):
+        _, out = self.plan()
+        single = out["single"]
+        self.assertEqual(single["total"], 0x2000000)          # kernel1, 32 MiB
+        self.assertEqual([q["offset"] for q in single["requests"]], [0, 0x1000000])
+        # The FILE starts at the partition's first byte, so a 32 MiB dump is two
+        # slices beginning at 0 -- not at the partition's flash address.
+        self.assertEqual([q["imgStart"] for q in single["requests"]], [0, 0x1000000])
+
+    def test_chunk_size_follows_the_advertised_buffer(self):
+        _, out = self.plan(upload_capacity=4 * 1024 * 1024)
+        self.assertEqual(out["pad"]["maxLen"], 4 * 1024 * 1024)
+        self.assertGreater(out["pad"]["count"], out["pad"]["total"] // (8 * 1024 * 1024))

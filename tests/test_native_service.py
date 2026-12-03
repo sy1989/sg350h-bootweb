@@ -512,6 +512,18 @@ class SG350HRestoreServiceTests(unittest.TestCase):
         self.assertTrue(next(p for p in body["partitions"] if p["name"] == "boot")["raw"])
         self.assertFalse(next(p for p in body["partitions"] if p["name"] == "kernel1")["raw"])
         self.assertFalse(next(p for p in body["partitions"] if p["name"] == "env")["raw"])
+        # Whole-flash slicing metadata: the page cuts the dump by offset/size and
+        # skips the blocks the running image protects.
+        self.assertEqual(body["flash_bytes"], 0x10000000)
+        self.assertEqual(body["page_bytes"], 0x800)
+        self.assertEqual(body["erase_bytes"], 0x20000)
+        env = next(p for p in body["partitions"] if p["name"] == "env")
+        self.assertEqual((env["offset"], env["size"], env["writable"]), (0x180000, 0x80000, True))
+        boot = next(p for p in body["partitions"] if p["name"] == "boot")
+        self.assertFalse(boot["writable"])
+        self.assertEqual(boot["protected"], [{"offset": 0, "size": 0x180000}])
+        others = next(p for p in body["partitions"] if p["name"] == "others")
+        self.assertEqual(others["protected"], [{"offset": 0x100000, "size": 0x400000}])
 
     def test_env_restore_roundtrip_with_confirm_flow(self):
         es = 0x20000
@@ -583,6 +595,56 @@ class SG350HRestoreServiceTests(unittest.TestCase):
         self.assertIn("read at fixed offsets", r[3]["body"]["error"])
         self.assertEqual(r[5]["status"], 409)
         self.assertIn("exactly partition-sized", r[5]["body"]["error"])
+        self.assertEqual(transport.nand.events, [])
+
+    def test_slice_restore_writes_only_that_run(self):
+        """One slice of a whole-flash dump over HTTP: the device erases and
+        writes that block run only, never the whole partition."""
+        es = 0x20000
+        image = b"\x21" * es
+        transport = self.transport()
+        transport.add("POST", "/api/upload/restore/env/padbad/%d" % es, image)
+        transport.add("POST", "/api/confirm", "1\n" + hashlib.sha256(image).hexdigest() + "\n")
+        transport.add("GET", "/api/state")
+        self.assertEqual(transport.run(), 0)
+        r = transport.responses
+        self.assertEqual(r[0]["status"], 200)
+        self.assertEqual(r[0]["body"]["restore"],
+                         {"partition": "env", "mode": "padbad", "skipped": 0})
+        self.assertEqual(r[1]["status"], 202)
+        self.assertEqual(transport.nand.read(0x1a0000, es), image)
+        self.assertEqual(transport.nand.read(0x180000, 2), b"\xff\xff")
+        self.assertEqual(transport.nand.read(0x1c0000, 2), b"\xff\xff")
+        self.assertEqual([off for kind, off in transport.nand.events if kind == "erase"],
+                         [0x1a0000])
+
+    def test_a_finished_restore_does_not_lock_out_the_next_slice(self):
+        """The page posts one slice per confirm; a failed restore (here: a
+        misaligned offset rejected at validation) must not require /api/cancel
+        before the next slice can be uploaded. Package tasks keep the rule."""
+        transport = self.transport()
+        transport.add("POST", "/api/upload/restore/env/padbad/4096", b"\xff" * 0x20000)
+        transport.add("POST", "/api/upload/restore/env", b"\xff" * 0x80000)
+        self.assertEqual(transport.run(), 0)
+        r = transport.responses
+        self.assertEqual(r[0]["status"], 409)
+        self.assertIn("erase-block aligned", r[0]["body"]["error"])
+        self.assertEqual(r[1]["status"], 200)
+        self.assertEqual(r[1]["body"]["state"], "ready")
+
+    def test_slice_path_rejects_compact_mode_and_bad_offset(self):
+        transport = self.transport()
+        transport.add("POST", "/api/upload/restore/kernel1/skipbad/131072", b"\xff" * 0x20000)
+        transport.add("POST", "/api/upload/restore/env/padbad/xyz", b"\xff" * 0x20000)
+        transport.add("POST", "/api/upload/restore/env/padbad/4096", b"\xff" * 0x20000)
+        transport.add("POST", "/api/upload/restore/env/padbad/1048576", b"\xff" * 0x20000)
+        self.assertEqual(transport.run(), 0)
+        r = transport.responses
+        self.assertEqual(len(r), 4)
+        self.assertIn("cannot be split", r[0]["body"]["error"])
+        self.assertIn("invalid restore offset", r[1]["body"]["error"])
+        self.assertIn("erase-block aligned", r[2]["body"]["error"])
+        self.assertIn("erase-block aligned", r[3]["body"]["error"])
         self.assertEqual(transport.nand.events, [])
 
     def test_oob_sized_backup_is_rejected(self):

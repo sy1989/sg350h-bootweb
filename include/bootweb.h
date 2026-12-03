@@ -311,7 +311,20 @@ struct bw_result {
     /* BW_RESTORE_OOB only: spare bytes per page (64 or 128) the image carries.
      * 0 for every other mode. Pages are (BW_PAGE_SIZE + restore_oob) apart. */
     uint32_t restore_oob;
+    /* Byte offset inside the partition this upload covers (0 = from its start).
+     * A whole-flash dump split in the browser arrives as a series of these
+     * chunks; the executor writes and erases exactly [offset, offset+span) and
+     * leaves every other block of the partition untouched. */
+    uint32_t restore_offset;
 };
+/* Absolute, block-aligned ranges the running image refuses to touch (BTL /
+ * U-Boot code, the live bootweb window). Used by the page to decide, per
+ * partition, what a whole-flash dump may write, and by the executor as the
+ * final gate. */
+struct bw_range {uint32_t offset, size;};
+BW_API unsigned bw_protected_ranges(uint32_t layout, struct bw_range *out, unsigned max);
+/* 1 when every erase block of [offset, offset+size) passes the write policy. */
+BW_API int bw_span_writable(uint32_t layout, uint32_t offset, uint32_t size);
 
 /* All offsets below are physical NAND byte offsets. These are NOT raw/OOB
  * operations: read/write MUST use the verified vendor ECC path. Query bad
@@ -376,12 +389,18 @@ BW_API int bw_execute(const void *, size_t, const char *base_hash, uint32_t layo
  * the size decides the mode when mode==BW_RESTORE_AUTO:
  *   n == partition size            -> padbad (absolute offsets)
  *   n <  size and block-aligned    -> skipbad (compacted)
- *   n >  size                      -> rejected (OOB backups need _write_oob,
- *                                      not supported until verified on HW)
+ *   n == pages*(page+64|128)       -> oob (spare used as a bad-block map)
  * A manually chosen mode must match its own expected size. The partition must
- * exist in bw_partitions() for the layout. No device is contacted. */
+ * exist in bw_partitions() for the layout. No device is contacted.
+ *
+ * offset/chunked split a whole-flash dump: the page slices it per partition
+ * (and, above the upload buffer, per erase-block run) and posts each slice with
+ * its byte offset inside the partition. chunked=1 relaxes padbad/oob to a
+ * block-aligned sub-range, refuses skipbad (a compact dump cannot be split)
+ * and leaves every block outside [offset, offset+span) untouched. */
 BW_API int bw_restore_validate(const void *data, size_t length, uint32_t layout,
                                const char *partition, uint32_t mode,
+                               uint32_t offset, int chunked,
                                struct bw_result *, char error[BW_ERROR_SIZE]);
 /* Executes a validated restore: preflight bad bitmap over the partition, then
  * padbad writes file block i to partition offset + i. Bad blocks are skipped
@@ -425,6 +444,9 @@ struct bw_task {
     /* Raw partition restore (SG350H): restore=1, mode BW_RESTORE_*, partition
      * name in partition[]. The ordinary package path keeps restore=0. */
     uint32_t restore, restore_mode;
+    /* Chunked restore: byte offset inside the partition and whether the URL
+     * carried that offset (chunked relaxes the size rules). */
+    uint32_t restore_offset, restore_chunked;
     char partition[16];
     uint64_t id;
     size_t expected, received, capacity;
@@ -440,12 +462,19 @@ BW_API int bw_task_finish(struct bw_task *);
 BW_API int bw_task_confirm(struct bw_task *, uint64_t id, const char *digest,
                            const char *token);
 BW_API int bw_task_cancel(struct bw_task *, const char *token);
+/* Returns a FINISHED restore task (success or failed) to idle so the next
+ * slice of a whole-flash dump can be posted. Package tasks keep the "reboot
+ * required" rule: replaying a validated image is exactly what must not happen. */
+BW_API int bw_task_release(struct bw_task *);
 BW_API int bw_task_run(struct bw_task *, const struct bw_port *, void *, size_t);
 
 /* Header-only HTTP parser. Body bytes are fed separately, never interpreted as
  * headers. No chunked bodies, multipart, pipelining or keep-alive are accepted. */
 struct bw_request {
-    char method[8], path[48], token[65];
+    /* path holds "/api/upload/restore/<partition>/<mode>/<offset>", the longest
+     * route (47 chars today): keep real headroom so a longer partition name
+     * cannot silently truncate into a path-level reject. */
+    char method[8], path[64], token[65];
     char host[64], origin[96];
     uint64_t length;
 };

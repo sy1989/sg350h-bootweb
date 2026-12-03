@@ -30,7 +30,7 @@ class Result(C.Structure):
                 ("root_generated", C.c_uint32), ("reserved0", C.c_uint32),
                 ("root_source_offset", C.c_uint64), ("root_source_length", C.c_uint64),
                 ("restore_mode", C.c_uint32), ("restore_skipped", C.c_uint32),
-                ("restore_oob", C.c_uint32)]
+                ("restore_oob", C.c_uint32), ("restore_offset", C.c_uint32)]
 
     def report(self):
         return {"kind": "system" if self.kind == 1 else "uboot", "layout": list(LAYOUTS)[self.layout],
@@ -42,9 +42,14 @@ class Result(C.Structure):
                 "flashable_release": False}
 
 
+class Range(C.Structure):
+    _fields_ = [("offset", C.c_uint32), ("size", C.c_uint32)]
+
+
 class Task(C.Structure):
     _fields_ = [("state", C.c_uint32), ("layout", C.c_uint32),
                 ("restore", C.c_uint32), ("restore_mode", C.c_uint32),
+                ("restore_offset", C.c_uint32), ("restore_chunked", C.c_uint32),
                 ("partition", C.c_char * 16),
                 ("id", C.c_uint64),
                 ("expected", C.c_size_t), ("received", C.c_size_t), ("capacity", C.c_size_t),
@@ -53,7 +58,7 @@ class Task(C.Structure):
 
 
 class Request(C.Structure):
-    _fields_ = [("method", C.c_char * 8), ("path", C.c_char * 48),
+    _fields_ = [("method", C.c_char * 8), ("path", C.c_char * 64),
                 ("token", C.c_char * 65), ("host", C.c_char * 64),
                 ("origin", C.c_char * 96), ("length", C.c_uint64)]
 
@@ -104,7 +109,11 @@ class Core:
             "bw_crc32": ([C.c_void_p, C.c_size_t], C.c_uint32),
             "bw_validate": ([C.c_void_p, C.c_size_t, C.c_char_p, C.c_uint32, C.POINTER(Result), C.c_void_p], C.c_int),
             "bw_execute": ([C.c_void_p, C.c_size_t, C.c_char_p, C.c_uint32, C.POINTER(Port), C.c_void_p, C.c_size_t, C.c_void_p, C.c_size_t, C.c_void_p], C.c_int),
-            "bw_restore_validate": ([C.c_void_p, C.c_size_t, C.c_uint32, C.c_char_p, C.c_uint32, C.POINTER(Result), C.c_void_p], C.c_int),
+            "bw_restore_validate": ([C.c_void_p, C.c_size_t, C.c_uint32, C.c_char_p, C.c_uint32,
+                                     C.c_uint32, C.c_int, C.POINTER(Result), C.c_void_p], C.c_int),
+            "bw_span_writable": ([C.c_uint32, C.c_uint32, C.c_uint32], C.c_int),
+            "bw_protected_ranges": ([C.c_uint32, C.c_void_p, C.c_uint], C.c_uint),
+            "bw_task_release": ([C.POINTER(Task)], C.c_int),
             "bw_restore_execute": ([C.c_void_p, C.c_size_t, C.c_uint32, C.POINTER(Result), C.POINTER(Port), C.c_void_p, C.c_size_t, C.c_void_p], C.c_int),
             "bw_partitions": ([C.c_uint32, C.POINTER(C.c_uint)], C.POINTER(Partition)),
             "bw_env_check": ([C.POINTER(Port), C.c_void_p, C.c_size_t, C.POINTER(EnvStatus), C.c_void_p], C.c_int),
@@ -154,15 +163,38 @@ class Core:
         if not ptr:
             return []
         return [{"name": ptr[i].name.decode(), "offset": ptr[i].offset,
-                 "size": ptr[i].size, "raw": bool(ptr[i].flags & 1)}
+                 "size": ptr[i].size, "raw": bool(ptr[i].flags & 1),
+                 "writable": bool(self.lib.bw_span_writable(LAYOUTS[layout], ptr[i].offset,
+                                                            ptr[i].size)),
+                 "protected": self.protected_ranges(layout, ptr[i].offset, ptr[i].size)}
                 for i in range(count.value)]
 
-    def restore_validate(self, data, *, partition, layout="sg350h-stock", mode=0):
-        """mode: 0=auto, 1=padbad, 2=skipbad (BW_RESTORE_* in bootweb.h)."""
+    def protected_ranges(self, layout="sg350h-stock", offset=0, size=0x10000000):
+        buf = (Range * 8)()
+        with self.lock:
+            n = self.lib.bw_protected_ranges(LAYOUTS[layout], C.byref(buf), 8)
+        out = []
+        for i in range(min(n, 8)):
+            a, b = buf[i].offset, buf[i].offset + buf[i].size
+            if b <= offset or a >= offset + size:
+                continue
+            a, b = max(a, offset), min(b, offset + size)
+            out.append({"offset": a - offset, "size": b - a})
+        return out
+
+    def restore_validate(self, data, *, partition, layout="sg350h-stock", mode=0,
+                         offset=0, chunked=None):
+        """mode: 0=auto, 1=padbad, 2=skipbad, 3=oob (BW_RESTORE_* in bootweb.h).
+
+        offset/chunked describe one slice of a whole-flash dump; chunked
+        defaults to "the caller named an offset"."""
         result, error = Result(), C.create_string_buffer(192)
+        if chunked is None:
+            chunked = offset != 0
         with self.lock:
             rc = self.lib.bw_restore_validate(data, len(data), LAYOUTS[layout],
-                                              partition.encode(), mode,
+                                              partition.encode(), mode, offset,
+                                              1 if chunked else 0,
                                               C.byref(result), error)
         if rc:
             raise ValidationError(error.value.decode())

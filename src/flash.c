@@ -67,6 +67,25 @@ static int allowed(const struct bw_span *s,uint32_t off,uint32_t n,const struct 
         if(off<r[i].offset+r[i].size&&r[i].offset<off+n)return 0;
     return 1;
 }
+/* Public views of the same policy: the page needs them to decide, per
+ * partition, what a whole-flash dump may write (and which blocks to skip)
+ * before it posts anything. */
+unsigned bw_protected_ranges(uint32_t layout,struct bw_range *out,unsigned max) {
+    struct region r[4];unsigned i,count=protected_regions(layout,r);
+    if(!out)return count;
+    if(count>max)count=max;
+    for(i=0;i<count;i++) {out[i].offset=r[i].offset;out[i].size=r[i].size;}
+    return count;
+}
+int bw_span_writable(uint32_t layout,uint32_t offset,uint32_t size) {
+    const struct bw_layout_info *li=bw_layout_info(layout);
+    struct bw_span s;uint32_t off;
+    if(!li||!size||size%BW_ERASE_SIZE||(uint64_t)offset+size>BW_FLASH_SIZE)return 0;
+    s.offset=offset;s.capacity=size;
+    for(off=offset;off<offset+size;off+=BW_ERASE_SIZE)
+        if(!allowed(&s,off,BW_ERASE_SIZE,li))return 0;
+    return 1;
+}
 /* --- bootweb self-upgrade (SG350H) ---------------------------------------- */
 /* The running instance executes from RAM at 0x93000000, so its flash copy at
  * 0x4300000 is plain data and can be rewritten in place. Safety ordering:
@@ -337,9 +356,10 @@ int bw_restore_execute(const void *data,size_t n,uint32_t layout,struct bw_resul
     const uint8_t *d=data;uint8_t *scratch=work;
     uint8_t bad[BW_FLASH_SIZE/BW_ERASE_SIZE],hw[BW_FLASH_SIZE/BW_ERASE_SIZE];
     const struct bw_layout_info *li;const struct bw_partition *parts,*part=0;
-    const struct bw_span *s;char before[4][65]={{0}},after[4][65]={{0}},actual[65];
+    const struct bw_span *s;struct bw_span tgt;
+    char before[4][65]={{0}},after[4][65]={{0}},actual[65];
     struct bw_hash hexpect,hflash;unsigned count,i,pb,done;uint32_t off,good_bytes=0,skipped=0;
-    uint32_t oob=r->restore_oob,write_total;size_t k=0,hash_bytes=0,img_block=0;
+    uint32_t oob=r->restore_oob,write_total,span_cap;size_t k=0,hash_bytes=0,img_block=0;
     int absolute;
     if(!error)return -1;error[0]=0;
     if(!r||r->count!=1||r->kind!=BW_SYSTEM)return bw_fail(error,"invalid restore result");
@@ -359,18 +379,33 @@ int bw_restore_execute(const void *data,size_t n,uint32_t layout,struct bw_resul
     if(n!=s->length||n<BW_ERASE_SIZE)
         return bw_fail(error,"restore image length does not match the validated plan");
     absolute=r->restore_mode==BW_RESTORE_PADBAD||r->restore_mode==BW_RESTORE_OOB;
+    if(r->restore_offset%BW_ERASE_SIZE||r->restore_offset>=s->capacity)
+        return bw_fail(error,"restore offset does not match the validated plan");
     if(oob) {
-        size_t need=(size_t)(s->capacity/BW_PAGE_SIZE)*(BW_PAGE_SIZE+oob);
+        /* One OOB slice: the image is a whole number of erase blocks of
+         * (page+OOB) bytes, so the data span is derived, not assumed. */
         img_block=(size_t)(BW_ERASE_SIZE/BW_PAGE_SIZE)*(BW_PAGE_SIZE+oob);
-        if(r->restore_mode!=BW_RESTORE_OOB||n!=need||(oob!=0x40u&&oob!=0x80u))
+        if(r->restore_mode!=BW_RESTORE_OOB||n%img_block||(oob!=0x40u&&oob!=0x80u))
             return bw_fail(error,"OOB image length/stride does not match the validated plan");
+        span_cap=(uint32_t)(n/img_block*BW_ERASE_SIZE);
     } else {
         if(r->restore_mode==BW_RESTORE_OOB)return bw_fail(error,"OOB restore mode without a stride");
-        if(n>s->capacity)return bw_fail(error,"restore image length does not match the validated plan");
-        if(absolute&&n!=s->capacity)return bw_fail(error,"padbad restore requires an image exactly partition-sized");
+        if(r->restore_mode==BW_RESTORE_SKIPBAD&&r->restore_offset)
+            return bw_fail(error,"a compacted restore cannot start at an offset");
+        /* padbad may be a slice; skipbad always covers the whole partition. */
+        span_cap=absolute?(uint32_t)n:s->capacity;
+        if(absolute&&n%BW_ERASE_SIZE)
+            return bw_fail(error,"restore image length does not match the validated plan");
+        if(span_cap>s->capacity-r->restore_offset)
+            return bw_fail(error,"restore slice runs past the end of the partition");
     }
-    if(!allowed(s,s->offset,s->capacity,li))return bw_fail(error,"protected/overflowing target rejected");
-    pb=s->capacity/BW_ERASE_SIZE;
+    /* The executor works on the SLICE, never on the whole partition: a
+     * whole-flash dump restores one partition at a time and, above the upload
+     * buffer, one block run at a time, so every block outside this span --
+     * including a partition's protected hole -- stays untouched. */
+    tgt=*s;tgt.offset=s->offset+r->restore_offset;tgt.capacity=span_cap;
+    if(tgt.capacity%BW_ERASE_SIZE)return bw_fail(error,"restore slice is not erase-block sized");
+    pb=tgt.capacity/BW_ERASE_SIZE;
     bw_zero(bad,sizeof(bad));bw_zero(hw,sizeof(hw));
     /* Count bad blocks the image still needs a slot for: padbad needs all pb
      * of them (the file covers the partition), skipbad stops consuming file
@@ -387,9 +422,15 @@ int bw_restore_execute(const void *data,size_t n,uint32_t layout,struct bw_resul
      * factory marker in the spare's first byte: those blocks are simply not
      * written, and their (padded) data is irrelevant. */
     {uint32_t need=oob?pb:(uint32_t)(n/BW_ERASE_SIZE),placed=0;
-     for(off=s->offset;off<s->offset+s->capacity;off+=BW_ERASE_SIZE) {
-         size_t bi=(size_t)(off-s->offset)/BW_ERASE_SIZE;
-         int b,img_bad=0;kick(p);b=p->is_bad(p->context,off);
+     for(off=tgt.offset;off<tgt.offset+tgt.capacity;off+=BW_ERASE_SIZE) {
+         size_t bi=(size_t)(off-tgt.offset)/BW_ERASE_SIZE;
+         int b,img_bad=0;
+         /* Fail before the first erase when this slice touches a protected
+          * block: a whole-flash restore must never take the bootweb window or
+          * the U-Boot code with it. */
+         if(!allowed(&tgt,off,BW_ERASE_SIZE,li))
+             return bw_fail(error,"protected/overflowing target rejected");
+         kick(p);b=p->is_bad(p->context,off);
          if(b<0||b>1)return bw_fail(error,"bad-block query failed");
          if(oob&&d[bi*img_block+BW_PAGE_SIZE]!=0xff)img_bad=1;
          if(b&&!img_bad&&absolute&&
@@ -405,20 +446,21 @@ int bw_restore_execute(const void *data,size_t n,uint32_t layout,struct bw_resul
         return bw_fail(error,"not enough good NAND blocks in the partition for a compacted restore");
     progress(p,"preflight",0,pb);
     if(protected_hash(p,layout,scratch,before))return bw_fail(error,"cannot snapshot protected regions with ECC");
-    /* Erase every GOOD block of the partition: leftover nodes from the old
-     * content (jffs2/UBI scan the whole partition) must not survive. */
-    progress(p,"erase",0,s->capacity);
-    for(off=s->offset;off<s->offset+s->capacity;off+=BW_ERASE_SIZE) {
-        if(hw[(off-s->offset)/BW_ERASE_SIZE])continue;
-        if(!allowed(s,off,BW_ERASE_SIZE,li)||p->erase(p->context,off)) {
+    /* Erase every GOOD block of this slice: leftover nodes from the old
+     * content (jffs2/UBI scan the whole partition) must not survive inside the
+     * range being restored, while blocks outside it are left alone. */
+    progress(p,"erase",0,tgt.capacity);
+    for(off=tgt.offset;off<tgt.offset+tgt.capacity;off+=BW_ERASE_SIZE) {
+        if(hw[(off-tgt.offset)/BW_ERASE_SIZE])continue;
+        if(!allowed(&tgt,off,BW_ERASE_SIZE,li)||p->erase(p->context,off)) {
             bw_fail(error,"NAND erase failed; no automatic retry/success");goto audit;
         }
-        progress(p,"erase",off-s->offset+BW_ERASE_SIZE,s->capacity);
+        progress(p,"erase",off-tgt.offset+BW_ERASE_SIZE,tgt.capacity);
     }
     /* Write. hexpect accumulates exactly the bytes the touched blocks must
      * return (file slice + 0xFF pad to the erase-block boundary); hflash
      * accumulates the readback of the same blocks in the same order. */
-    write_total=oob?s->capacity:(uint32_t)n;
+    write_total=oob?tgt.capacity:(uint32_t)n;
     progress(p,"write",0,write_total);
     bw_hash_init(&hexpect);bw_hash_init(&hflash);done=0;
     for(i=0;i<pb;i++) {
@@ -445,7 +487,7 @@ int bw_restore_execute(const void *data,size_t n,uint32_t layout,struct bw_resul
             bw_copy(scratch,slice,z);
             {unsigned j;for(j=z;j<BW_ERASE_SIZE;j++)scratch[j]=0xff;}
         }
-        base=s->offset+(uint32_t)i*BW_ERASE_SIZE;
+        base=tgt.offset+(uint32_t)i*BW_ERASE_SIZE;
         bw_hash_add(&hexpect,scratch,BW_ERASE_SIZE);
         hash_bytes+=BW_ERASE_SIZE;
         /* An entirely erased source block only needs the erase: writing FF
@@ -453,7 +495,7 @@ int bw_restore_execute(const void *data,size_t n,uint32_t layout,struct bw_resul
         if(!all_ff(scratch,BW_ERASE_SIZE)) {
             for(page=0;page<BW_ERASE_SIZE;page+=BW_PAGE_SIZE) {
                 kick(p);
-                if(!allowed(s,base+page,BW_PAGE_SIZE,li)) {
+                if(!allowed(&tgt,base+page,BW_PAGE_SIZE,li)) {
                     bw_fail(error,"protected/overflowing target rejected");goto audit;
                 }
                 if(p->write_page(p->context,base+page,scratch+page)) {
@@ -469,7 +511,7 @@ int bw_restore_execute(const void *data,size_t n,uint32_t layout,struct bw_resul
      * untouched, so they are neither expected nor verified). */
     done=0;
     {size_t remain=hash_bytes;
-     for(i=0,off=s->offset;off<s->offset+s->capacity&&remain;off+=BW_ERASE_SIZE,i++) {
+     for(i=0,off=tgt.offset;off<tgt.offset+tgt.capacity&&remain;off+=BW_ERASE_SIZE,i++) {
          if(bad[i])continue;
          kick(p);
          if(p->read(p->context,off,scratch,BW_ERASE_SIZE)) {bw_fail(error,"NAND readback/ECC failed");goto audit;}
