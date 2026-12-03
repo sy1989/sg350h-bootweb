@@ -458,14 +458,14 @@ class SG350HUpgradeServiceTests(unittest.TestCase):
         self.assertEqual(accepted["target"], "0x4500000")
         self.assertEqual(transport.nand.read(0x4500000, len(payload)), payload)
         self.assertEqual(transport.nand.read(0x4300000, len(payload)), b"\xff" * len(payload))
-        # An unaligned target is snapped DOWN to its block start, not refused.
+        # An unaligned target is snapped UP to the NEXT block, not refused.
         snapped = self.transport()
         snapped.add("POST", "/api/upgrade/70254593", image)  # 0x4300001 decimal
         snapped.add("GET", "/api/state")
         self.assertEqual(snapped.run(), 0)
         self.assertEqual(snapped.responses[0]["status"], 202)
-        self.assertEqual(snapped.responses[0]["body"]["target"], "0x4300000")
-        self.assertEqual(snapped.nand.read(0x4300000, len(payload)), payload)
+        self.assertEqual(snapped.responses[0]["body"]["target"], "0x4320000")
+        self.assertEqual(snapped.nand.read(0x4320000, len(payload)), payload)
         # Non-decimal path is rejected by the API itself.
         malformed = self.transport()
         malformed.add("POST", "/api/upgrade/0x4300000", image)

@@ -206,12 +206,15 @@ int bw_self_upgrade(const void *image,size_t n,uint32_t layout,uint32_t target,
     if((p->capabilities&BW_REQUIRED)!=BW_REQUIRED)
         return bw_fail(error,"RAM/network/ECC/backup evidence gates are locked");
     if(bw_upgrade_validate(image,n,error))return -1;
-    /* Target: the erase unit is the block, so an address inside a block is
-     * snapped DOWN to that block's start instead of being rejected -- only the
-     * window edges are hard limits. `0x4700000` is still inside `others`
-     * (`tags` starts at 0x4800000), and arithmetic is done in 64-bit then
-     * range-checked. */
-    target-=target%BW_ERASE_SIZE;
+    /* Target: the erase unit is the block, so an address inside a block means
+     * that block's END, i.e. the NEXT block start -- the page shows the same
+     * value, so what is displayed is what gets written. Only the window edges
+     * are hard limits. `0x4700000` is still inside `others` (`tags` starts at
+     * 0x4800000), and arithmetic is done in 64-bit then range-checked. */
+    {uint64_t up=((uint64_t)target+BW_ERASE_SIZE-1)/BW_ERASE_SIZE*BW_ERASE_SIZE;
+     if(up>0xffffffffu)
+         return bw_fail(error,"upgrade target outside the 4 MiB bootweb window");
+     target=(uint32_t)up;}
     if(target<BW_SG350H_BOOTWEB_OFFSET||(uint64_t)target+BW_ERASE_SIZE>window_end)
         return bw_fail(error,"upgrade target outside the 4 MiB bootweb window");
     blocks=(unsigned)((n-BW_UPGRADE_HDR+BW_ERASE_SIZE-1)/BW_ERASE_SIZE);

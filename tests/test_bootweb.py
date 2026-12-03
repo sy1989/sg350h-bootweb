@@ -1409,14 +1409,16 @@ class SG350HUpgradeTests(unittest.TestCase):
         self.assertEqual(erases, [0x4500000, 0x4520000])
 
     def test_target_auto_aligns_and_stays_inside_4m_window(self):
-        """An address inside a block is snapped DOWN to the block start; only
-        the window edges are hard limits."""
+        """An address inside a block means that block's END, i.e. the NEXT
+        block start (same rule as the page); only the window edges are hard
+        limits."""
         image = bootweb_uimage(payload=b"\x31" * 0x1000)
         nand = self.nand()
         rc, err = self.upgrade(nand, image, target=0x4300001)
         self.assertEqual(rc, 0, err)
-        self.assertEqual(self.slot(nand, 0x4300000, 1),
+        self.assertEqual(self.slot(nand, 0x4320000, 1),
                          image[64:].ljust(0x20000, b"\xff"))
+        self.assertEqual(self.slot(nand, 0x4300000, 1), b"\xff" * 0x20000)
         for label, target in [("below window", 0x4200000),
                               ("above window", 0x4700000)]:
             other = self.nand()
