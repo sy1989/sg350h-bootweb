@@ -262,6 +262,34 @@ nand write 0x93000000 0x4300000 0x80000
 nand read 0x93000000 0x4300000 0x80000; bootm 0x93000000 serve
 ```
 
+进页面后在「bootweb 与 env」页改 bootcmd 即可（页面自己写 env、重算 CRC、回读校验，不经内核），
+不必在 U-Boot 提示符里敲 `setenv`。这样整台机器只需接一次 TTL。
+
+### 想确认 bootcmd 当前值（只读）
+
+Linux 侧本来就没有 `printenv`：busybox 那个打的是 shell 环境变量，跟 U-Boot 的 bootcmd 没关系；
+`fw_printenv` 要装 `uboot-envtools`，而 ZWRT 没有为 zte 板生成 `/etc/fw_env.config`，得自己写：
+
+```
+opkg install uboot-envtools
+cat > /etc/fw_env.config <<'EOF'
+# device     offset      env_size   erase_size
+/dev/mtd0    0x180000    0x80000    0x20000
+EOF
+fw_printenv bootcmd
+```
+
+**读可以，写不行**：`fw_setenv` 以 `O_RDWR` 打开 `/dev/mtd0`，撞上只读标志就退出来（`-EPERM`）。
+
+不装包也能看，直接读 flash 里 env 开头 2 KiB：
+
+```
+dd if=/dev/mtd0 bs=1024 skip=384 count=2 2>/dev/null | tr '\0' '\n' | head -40
+```
+
+`0x180000/1024 = 384`，`mtd0` 是 `boot` 分区（编号以 `/proc/mtd` 为准）。env 单副本 512 KiB，开头 4 字节 CRC，
+后面就是 `key=value` 用 NUL 隔开的序列，`tr '\0' '\n'` 就能逐行看；bootcmd 通常在最前面几只。
+
 ### 一个不要用的口子
 
 `/dev/mtdblockN` 的写路径**不检查** `MTD_WRITEABLE`（只有 `mtdchar` 查），所以内核编了 `CONFIG_MTD_BLOCK` 时
