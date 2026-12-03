@@ -222,13 +222,14 @@ enum bw_layout { BW_LAYOUT_D840N = 0, BW_LAYOUT_F7005 = 1,
  * this range intact or the running recovery image erases itself. */
 #define BW_SG350H_BOOTWEB_OFFSET 0x4300000u
 #define BW_SG350H_BOOTWEB_SIZE 0x400000u
-/* The bootweb window is 4 MiB but the image is only ~256 KiB. Advanced mode
- * may write anywhere inside it, e.g. to burn a second copy at 0x4500000; an
- * address inside a block is snapped down to that block's start. bootcmd still
- * loads 0x4300000, so a write elsewhere does NOT change what boots; the page
- * says so before accepting a custom address. */
+/* The bootweb window is 4 MiB but the image is padded to 512 KiB (the length
+ * bootcmd reads: `nand read ... 0x80000`), so ~230 KiB of it is 0xFF reserve.
+ * Advanced mode may write anywhere inside the window, e.g. to burn a second
+ * copy at 0x4500000; an address inside a block is snapped UP to the next
+ * block's start. bootcmd still loads 0x4300000, so a write elsewhere does NOT
+ * change what boots; the page says so before accepting a custom address. */
 /* bw_self_upgrade() accepts a legacy uImage of at most 1 MiB payload; the
- * real image is ~140 KiB. */
+ * image is 512 KiB. */
 #define BW_UPGRADE_MAX 0x100000u
 #define BW_UPGRADE_HDR 64u /* legacy uImage header size */
 /* Per-layout platform constants. D840N V13 is boot/bootweb/kernel/dtb/ubi with

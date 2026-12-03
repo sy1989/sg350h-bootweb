@@ -111,11 +111,11 @@ tftpboot 0x93000000 bootweb-sg350h.img
 # 2. 擦除 others 空闲尾部（不要动 0x4200000..0x4300000 的 tag 与 0x4780000 的 VID 块）
 nand erase 0x4300000 0x400000
 
-# 3. 写入（长度用镜像实际值，mk_sg350h_img.py 会打印；镜像已填充到 128 KiB 整块，当前 0x40000）
-nand write 0x93000000 0x4300000 0x40000
+# 3. 写入（长度用镜像实际值，mk_sg350h_img.py 会打印；镜像固定填充到 512 KiB，当前 0x80000）
+nand write 0x93000000 0x4300000 0x80000
 
 # 4. 试运行（不改动 bootcmd）
-nand read 0x93000000 0x4300000 0x40000
+nand read 0x93000000 0x4300000 0x80000
 bootm 0x93000000 serve
 ```
 
@@ -151,15 +151,15 @@ python tools/build.py --sg350h --vendor-ram --ip 192.168.1.2 --port 80 --probe-m
 改 env 里的 bootcmd 让每次开机自动进入 bootweb（F7005 同款链式写法）：
 
 ```
-setenv bootcmd 'nand read 0x93000000 0x4300000 0x40000; bootm 0x93000000; zxboot'
+setenv bootcmd 'nand read 0x93000000 0x4300000 0x80000; bootm 0x93000000; zxboot'
 saveenv
 ```
 
-- 镜像在打包时就填充到 0x40000（256 KiB = 2 个整块），负载约 189 KiB：文件、uImage 的 size 字段、`nand write` 长度和 bootcmd 的读长度都是 0x40000，不会再出现「写 1.5 块、第二块后半是旧内容」的情况；
+- 镜像在打包时就填充到固定的 0x80000（512 KiB = 4 个整块）：文件、uImage 的 size 字段、`nand write` 长度和 bootcmd 的读长度都是 0x80000，不会再出现「写 1.5 块、后一块是旧内容」的情况；代码+页面约 250 KiB，其余是 0xFF 填充，页面继续长也不用改 bootcmd 的读长度（超过 512 KiB 才要改）；
   `nand_read_skip_bad` 是“凑够长度为止”，多读的部分 bootm 不解析。
 - `; zxboot` 兜底：5 秒窗口内无人访问 `/recover` 即返回，原厂系统照常启动。
 - 只想手动进入时不要改 bootcmd，保留 `bootweb` 变量即可：
-  `setenv bootweb 'nand read 0x93000000 0x4300000 0x40000; bootm 0x93000000 serve'`，`saveenv`。
+  `setenv bootweb 'nand read 0x93000000 0x4300000 0x80000; bootm 0x93000000 serve'`，`saveenv`。
 - 想彻底关掉自动窗口（只认 `serve`）：`--probe-ms 0` 重新编译。
 - env 为单副本 512 KiB（0x180000 起，CRC 覆盖整块）；写坏只会打印
   `*** Warning - bad CRC, using default environment` 后继续启动，不会变砖。
@@ -171,8 +171,8 @@ CRC 结论；改完点「写入 bootcmd」。同一页「高级模式」里的 b
 
 这一步**不要靠记忆**：装好 bootweb（首次刷入或页面上自升级）后，设备会在开机、写入 bootcmd 后、升级完成后
 各读一次 bootcmd，判断里面是否同时含 `0x4300000` 与 `0x93000000`。缺命令时页面在分区卡片上方直接出黄色
-横幅和「补上启动命令」按钮，点一下会读回设备上的当前值、拼成 `nand read 0x93000000 0x4300000 0x40000;
-bootm 0x93000000; <原命令>`，确认后写入——否则下次开机跑的是原厂 `zxboot`，页面再也回不来。
+横幅和「补上启动命令」按钮，点一下会读回设备上的当前值、拼成 `nand read 0x93000000 0x4300000 0x80000;
+bootm 0x93000000; <原命令>`，确认后写入（读长度是旧的 0x40000 也算「缺命令」，会一起改成 0x80000）——否则下次开机跑的是原厂 `zxboot`，页面再也回不来。
 
 ## 回退
 
@@ -222,11 +222,11 @@ bootm 0x93000000; <原命令>`，确认后写入——否则下次开机跑的�
 ```
 tftpboot 0x93000000 bootweb-sg350h.img
 nand erase 0x4300000 0x400000
-nand write 0x93000000 0x4300000 0x40000
-nand read 0x93000000 0x4300000 0x40000; bootm 0x93000000 serve
+nand write 0x93000000 0x4300000 0x80000
+nand read 0x93000000 0x4300000 0x80000; bootm 0x93000000 serve
 ```
 
-长度以 `mk_sg350h_img.py` 打印的 `nand write` 长度为准（当前 0x40000）。这一步与「首次刷入」相同，不需要设备上已有的副本。
+长度以 `mk_sg350h_img.py` 打印的 `nand write` 长度为准（当前 0x80000）。这一步与「首次刷入」相同，不需要设备上已有的副本。
 
 ## 环境变量（bootcmd）写入
 

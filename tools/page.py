@@ -12,14 +12,12 @@ ROOT = Path(__file__).resolve().parents[1]
 WEB = ROOT / "web"
 # The page ships as a byte array inside the recovery image, so this is an image
 # budget, not an HTTP limit. It was 32 KiB until the per-partition restore UI
-# (cards, table switch, unlock gate) needed room; 40 KiB still leaves the
-# SG350H image in its two erase blocks (0x40000). The per-card restore UI
-# (checkboxes, unlock-all, bootcmd editor, UBI reset, the missing-bootcmd
-# banner) put it at ~46 KiB, the basic/advanced split with the whole-dump
-# button at ~49 KiB, and the separate bootweb/bootcmd page with per-card
-# progress at ~59 KiB. 64 KiB leaves ~20 KiB of the 256 KiB image free
-# (payload is ~235 KiB of 256 KiB); past that the image stops fitting.
-LIMIT = 65536
+# (cards, table switch, unlock gate) needed room, then 40/46/49/59/64 KiB as the
+# bootcmd editor, the bootweb page and per-card progress arrived. The image is
+# now padded to a fixed 512 KiB and bootcmd reads 0x80000, so the real ceiling
+# is "code + page <= 512 KiB"; 128 KiB keeps the page within ~310 KiB of image
+# and leaves ~200 KiB for the code to grow before the read length must change.
+LIMIT = 131072
 
 LINK = '<link rel="stylesheet" href="app.css">'
 SCRIPTS = ('<script src="core.js"></script>', '<script src="app.js"></script>')

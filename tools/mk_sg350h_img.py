@@ -8,7 +8,8 @@ header produced by tools/build.py --sg350h --vendor-ram.
 
 The image is written to the free tail of "others" (0x4300000..0x4700000, a
 4 MiB window that the vendor never touches), so the practical size ceiling is
-that window; the real image is well under 256 KiB.
+that window; the image is padded to a fixed 512 KiB so bootcmd always reads
+the same length.
 
 Usage:
   python3 tools/mk_sg350h_img.py                # -> out/bootweb-sg350h.img
@@ -27,6 +28,7 @@ TYPE_STANDALONE = 0x01
 COMP_NONE = 0x00
 LOAD_ADDR = 0x93000000
 SLOT_LIMIT = 0x400000  # BW_SG350H_BOOTWEB_SIZE
+IMAGE_SIZE = 0x80000   # padded image == the length bootcmd reads
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -46,15 +48,17 @@ def main():
     with open(a.bin, "rb") as f:
         data = f.read()
     raw = len(data)
-    # Pad the uImage PAYLOAD so the whole file (64-byte header included) ends on
-    # an erase-block boundary. Everything downstream works in 128 KiB blocks:
-    # `nand write`, the web self-upgrade, and `nand read ... 0x40000` in the
-    # bootcmd. A 192 KiB image would leave half of the second block holding
-    # whatever was there before. The padding is part of the payload, so the
-    # uImage size field and data CRC cover it and bw_upgrade_validate() still
-    # matches exactly. 0xFF is inert for both bootm and the flasher.
-    data += b"\xff" * (-(len(data) + 64) % 0x20000)
-    if len(data) + 64 > SLOT_LIMIT:
+    # Pad to a FIXED 512 KiB (4 erase blocks): that is what bootcmd reads
+    # (`nand read ... 0x80000`), so the read length never has to change when the
+    # embedded page grows, and the image has ~230 KiB of headroom before the
+    # next block. Everything downstream works in 128 KiB blocks: `nand write`,
+    # the web self-upgrade, and the bootcmd `nand read`. The padding is part of
+    # the payload, so the uImage size field and data CRC cover it and
+    # bw_upgrade_validate() still matches exactly. 0xFF is inert for both bootm
+    # and the flasher.
+    total = max(IMAGE_SIZE, -(-(len(data) + 64) // 0x20000) * 0x20000)
+    data += b"\xff" * (total - len(data) - 64)
+    if total > SLOT_LIMIT:
         sys.exit("bootweb image exceeds the %d-byte window at 0x4300000" % SLOT_LIMIT)
 
     if a.entry is None:

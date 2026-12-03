@@ -1109,7 +1109,9 @@ class HttpTests(unittest.TestCase):
             try:
                 code, page = request("GET", "/")
                 self.assertEqual(code, 200)
-                self.assertLessEqual(len(page), 65536)
+                sys.path.insert(0, str(ROOT / "tools"))
+                import page as page_build
+                self.assertLessEqual(len(page), page_build.LIMIT)
                 code, data = request("GET", "/api/state")
                 state = json.loads(data)
                 self.assertFalse(state["can_confirm"])

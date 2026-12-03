@@ -186,8 +186,8 @@ box.appendChild(el);cards.push(c);
 /* The left list reads mtd first (mtd1（boot）), so the indices line up in a
  * column and the partition names start at the same x. */
 const a=document.createElement('a');a.href='#pc-'+p.name;
-const [mi,mn]=mtdOf(id,p.name),k=document.createElement('b');
-k.textContent=mi<0?'':'mtd'+mi;a.append(k,mi<0?mn:'（'+mn+'）');
+const [mi,mn]=mtdOf(id,p.name),k=document.createElement('b'),sn=document.createElement('span');
+k.textContent=mi<0?'':'mtd'+mi;sn.textContent=mi<0?mn:'（'+mn+'）';a.append(k,sn);
 if(lock)a.className='off';const t=document.createElement('i');t.textContent=(lock?'锁 · ':'')+(p.size/1048576)+' MiB';a.appendChild(t);nav.appendChild(a);}
 if(ubiAvail()){$('ubiCard').classList.remove('hidden');$('ubiSz').textContent=tableParts().filter(p=>p.name.startsWith('ubiconcat')).map(p=>(p.size/1048576).toFixed(1)+' MiB @ '+hex(p.offset)).join(' + ');}else $('ubiCard').classList.add('hidden');
 buttons();}
@@ -227,21 +227,25 @@ const tableNow=()=>tableId||runningTable();
 const wholeVisible=()=>!!state&&isSG();
 /* The one thing that makes bootweb come back after a power cut. The offset is
  * a parameter: an image may live anywhere in the 4 MiB window, so bootcmd has
- * to name the copy that should boot. */
-const chainAt=a=>'nand read 0x93000000 '+hex(a)+' 0x40000; bootm 0x93000000';
-const CHAIN_RE=/(nand\s+read\s+0x93000000\s+)0x[0-9a-fA-F]+(\s+0x40000)/i;
+ * to name the copy that should boot. READLEN is the padded image size, i.e.
+ * exactly what a self-upgrade writes. */
+const READLEN='0x80000';
+const chainAt=a=>'nand read 0x93000000 '+hex(a)+' '+READLEN+'; bootm 0x93000000';
+const CHAIN_RE=/(nand\s+read\s+0x93000000\s+)0x[0-9a-fA-F]+\s+0x[0-9a-fA-F]+/i;
 /* Offset the existing chain loads, or null when there is no chain at all. */
-const chainAddr=t=>{const m=/(?:^|[;\s])nand\s+read\s+0x93000000\s+0x([0-9a-fA-F]+)\s+0x40000/i.exec(t||'');
+const chainAddr=t=>{const m=/(?:^|[;\s])nand\s+read\s+0x93000000\s+0x([0-9a-fA-F]+)\s+0x[0-9a-fA-F]+/i.exec(t||'');
  return m?Number.parseInt(m[1],16):null;};
-/* A chain counts only when its offset is inside the window, block aligned and
- * followed by bootm 0x93000000; `want` (optional) pins the exact offset. */
+/* A chain counts only when its offset is inside the window, block aligned,
+ * reads READLEN and is followed by bootm 0x93000000; `want` (optional) pins the
+ * exact offset. A stale read length counts as missing, so the fix rewrites it. */
 const hasChain=(t,want)=>{const a=chainAddr(t);
- return a!==null&&a>=0x4300000&&a<=0x46e0000&&!(a%0x20000)&&
+ return a!==null&&a>=0x4300000&&a<=0x4680000&&!(a%0x20000)&&
+  new RegExp('nand\\s+read\\s+0x93000000\\s+0x[0-9a-fA-F]+\\s+'+READLEN,'i').test(t||'')&&
   /bootm\s+0x93000000/i.test(t||'')&&(want===undefined||a===want);};
-/* Same offset -> leave bootcmd untouched; a different one -> rewrite only the
- * offset; no chain -> prepend the whole thing. */
+/* Same offset -> leave bootcmd untouched; a different offset (or a stale read
+ * length) -> rewrite the whole chain command; no chain -> prepend it. */
 const chainText=(cur,a)=>{const t=(cur||'').trim();
- return CHAIN_RE.test(t)?t.replace(CHAIN_RE,'$1'+hex(a)+'$2'):chainAt(a)+(t?'; '+t:'');};
+ return CHAIN_RE.test(t)?t.replace(CHAIN_RE,'$1'+hex(a)+' '+READLEN):chainAt(a)+(t?'; '+t:'');};
 const bootcmdMissing=()=>!!(state&&state.bootcmd&&state.bootcmd.checked&&!state.bootcmd.has_bootweb);
 /* --- "others" and the bootweb window -------------------------------------
  * Both SG350H tables put "others" at 0x04200000 and bootweb at 0x04300000, so
@@ -389,7 +393,7 @@ let addrWhy='';
 function upgAddrChk(){const a=upgAddrParse($('upgAddr').value),max=upgMaxAddr();
  if(a===null)return[UPG_START,'不是十六进制'];
  if(a<UPG_START)return[UPG_START,'低于下限'];
- const s=upgAddrSnap(a),cap=max===null?UPG_END-UPG_BLOCK:max;
+ const s=upgAddrSnap(a),cap=max===null?UPG_END-0x80000:max;   /* 512 KiB 镜像 */
  if(s>cap)return[cap,'超过上限'];
  return[s,a%UPG_BLOCK?'未对齐':''];}
 function upgAddrNow(){return $('upgAdv').checked?upgAddrChk()[0]:UPG_START;}

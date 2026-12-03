@@ -20,7 +20,7 @@
 <small>本页地址 <code id="here">…</code> · 设备恢复地址 <code id="addr">…</code> · 电脑请设为同网段静态地址（如 <code id="pcip">…</code>/24），链路自动协商（100M/1G/2.5G）</small></section>
 <section id="restoreSel" class="hidden"><h2>分区刷写 <label class="adv" id="advBox" title="ZWRT 表下显示全部分区卡片"><input id="advMode" type="checkbox">高级模式</label></h2>
 <p id="cardHint" class="hint">每分区一张卡片：选镜像 → 选模式 → 刷写；带锁分区先点卡片解锁。BTL（0x0–0x20000）与 U-Boot 代码（0x20000–0x180000）始终拒绝。</p>
-<p id="bootcmdWarn" class="warning" hidden>bootcmd 里没有加载本页的命令（<code>nand read … 0x4300000</code> → <code>bootm 0x93000000</code>）：下次开机会直接启动系统（原厂 <code>zxboot</code> 就是这样）。<button id="bootcmdFix" type="button">补上启动命令</button>把它接到原命令前面、原命令兜底，写入前确认完整内容。</p>
+<p id="bootcmdWarn" class="warning" hidden>bootcmd 里没有加载本页的命令（<code>nand read 0x93000000 0x4300000 0x80000</code> → <code>bootm 0x93000000</code>，读长度旧了也算）：下次开机会直接启动系统（原厂 <code>zxboot</code> 就是这样）。<button id="bootcmdFix" type="button">补上启动命令</button>把它接到原命令前面、原命令兜底，写入前确认完整内容。</p>
 <div id="cards"></div>
 <div id="ubiCard" class="pc hidden"><div class="ph"><b>重建 UBI（ubiconcat0 + ubiconcat1）</b><span id="ubiSz" class="sz"></span></div><div class="pd">擦除后写入空 UBI（等价 ubiformat + 首启重建 rootfs_data）：overlay、配置、插件全部清空且不可恢复；kernel1 的系统不受影响。</div><div class="row"><button id="ubiReset" type="button">重建 UBI</button><span id="ubiNote" class="hint"></span></div></div>
 <p class="hint">模式按大小判别：等于分区→padbad；更小→skipbad（紧凑）；页数×(页+OOB)→oob；手动也要复检。</p>
