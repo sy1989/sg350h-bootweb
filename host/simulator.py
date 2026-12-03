@@ -11,6 +11,7 @@ class SparseNand:
         if len(boot) != 0x200000:
             raise ValueError("simulated boot seed must be exactly 2 MiB")
         self.f7005 = layout == "f7005"
+        self.sg350h = layout == "sg350h"
         self.blocks = {off: bytearray(boot[off:off + ERASE_SIZE])
                        for off in range(0, len(boot), ERASE_SIZE)}
         self.bad, self.fail_erase, self.fail_write, self.fail_read = set(), set(), set(), set()
@@ -66,6 +67,8 @@ class SparseNand:
                 self.blocks[offset + at] = bytearray(chunk.ljust(ERASE_SIZE, b"\xff"))
 
     def writable(self, off, size):
+        if self.sg350h:
+            return 0x4300000 <= off and off + size <= 0x4700000  # bootweb window
         if self.f7005:
             return (0x700000 <= off and off + size <= 0x1700000 or
                     0x1700000 <= off and off + size <= FLASH_SIZE)

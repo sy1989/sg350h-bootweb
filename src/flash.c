@@ -67,6 +67,142 @@ static int allowed(const struct bw_span *s,uint32_t off,uint32_t n,const struct 
         if(off<r[i].offset+r[i].size&&r[i].offset<off+n)return 0;
     return 1;
 }
+/* --- bootweb self-upgrade (SG350H) ---------------------------------------- */
+/* The running instance executes from RAM at 0x93000000, so its flash copy at
+ * 0x4300000 is plain data and can be rewritten in place. Safety ordering:
+ *   1. fully validate the uImage (header CRC, data CRC, load/ep, type);
+ *   2. require every block covering the image to be GOOD in BOTH slots (the
+ *      bootcmd reads raw addresses, so compaction would corrupt the image);
+ *   3. stage + readback-verify at 0x4500000 -- if the discovered write path
+ *      is broken this fails here and the running slot is untouched;
+ *   4. only then rewrite 0x4300000 and readback-verify it.
+ * The staging copy is deliberately kept on flash afterwards: it is the
+ * known-good fallback for the TTL recovery procedure in
+ * docs/INSTALL-SG350H.md (nand read 0x93000000 0x4500000 <len> ...). */
+#define BW_UPGRADE_MAGIC 0x27051956u
+#define BW_UPGRADE_LOAD  0x93000000u
+static uint32_t upgrade_be32(const uint8_t *p) {
+    return ((uint32_t)p[0]<<24)|((uint32_t)p[1]<<16)|((uint32_t)p[2]<<8)|(uint32_t)p[3];
+}
+/* SHA256 of the slot footprint: image bytes then 0xFF padding up to the
+ * block-aligned length the write path produces. */
+static void upgrade_expect_sha(const uint8_t *d,size_t n,unsigned blocks,uint8_t *scratch,char sha[65]) {
+    struct bw_hash h;unsigned b;
+    /* The pad must be 0xFF, exactly what the erased NAND and the write path
+     * produce for the partial tail block. */
+    {unsigned j;for(j=0;j<BW_ERASE_SIZE;j++)scratch[j]=0xff;}
+    bw_hash_init(&h);
+    for(b=0;b<blocks;b++) {
+        size_t off=b*(size_t)BW_ERASE_SIZE,z=n-off;
+        if(z>BW_ERASE_SIZE)z=BW_ERASE_SIZE;
+        bw_hash_add(&h,d+off,z);
+        if(z<BW_ERASE_SIZE)bw_hash_add(&h,scratch,BW_ERASE_SIZE-z);
+    }
+    bw_hash_end(&h,sha);
+}
+static int upgrade_slot_sha(const struct bw_port *p,uint32_t base,unsigned blocks,uint8_t *scratch,char sha[65]) {
+    struct bw_hash h;unsigned b;
+    bw_hash_init(&h);
+    for(b=0;b<blocks;b++) {
+        if(p->read(p->context,base+b*BW_ERASE_SIZE,scratch,BW_ERASE_SIZE))return -1;
+        bw_hash_add(&h,scratch,BW_ERASE_SIZE);
+    }
+    bw_hash_end(&h,sha);return 0;
+}
+static int upgrade_slot_write(const struct bw_port *p,uint32_t base,const char *phase,
+                              const uint8_t *d,size_t n,unsigned blocks,uint8_t *scratch) {
+    unsigned b,page;size_t done=0;
+    for(b=0;b<blocks;b++) {
+        uint32_t baseb=base+b*BW_ERASE_SIZE;
+        progress(p,phase,(uint32_t)done,(uint32_t)n);
+        if(p->erase(p->context,baseb))return -1;
+        for(page=0;page<BW_ERASE_SIZE;page+=BW_PAGE_SIZE) {
+            size_t off=done,z=n-done;
+            if(z>BW_PAGE_SIZE)z=BW_PAGE_SIZE;
+            /* Full pages go straight from the RAM image; the partial tail
+             * page of the last block is padded with 0xFF, exactly like the
+             * erase fill, so the readback hash matches the expectation. */
+            if(z==BW_PAGE_SIZE) {
+                if(p->write_page(p->context,baseb+page,d+off))return -1;
+            } else {
+                unsigned j;for(j=0;j<BW_PAGE_SIZE;j++)scratch[j]=0xff;
+                bw_copy(scratch,d+off,z);
+                if(p->write_page(p->context,baseb+page,scratch))return -1;
+            }
+            done+=z;
+        }
+        progress(p,phase,(uint32_t)done,(uint32_t)n);
+    }
+    return 0;
+}
+int bw_upgrade_validate(const void *image,size_t n,char error[BW_ERROR_SIZE]) {
+    const uint8_t *d=image;
+    if(!error)return -1;error[0]=0;
+    if(n<BW_UPGRADE_HDR+1||n>BW_UPGRADE_HDR+(size_t)BW_UPGRADE_MAX)
+        return bw_fail(error,"bootweb image length invalid");
+    if(upgrade_be32(d)!=BW_UPGRADE_MAGIC)return bw_fail(error,"not a legacy uImage");
+    {uint8_t hdr[BW_UPGRADE_HDR];uint32_t hcrc;
+     bw_copy(hdr,d,BW_UPGRADE_HDR);hcrc=upgrade_be32(hdr+4);bw_zero(hdr+4,4);
+     if(bw_crc32(hdr,BW_UPGRADE_HDR)!=hcrc)return bw_fail(error,"uImage header CRC mismatch");}
+    if(upgrade_be32(d+12)!=n-BW_UPGRADE_HDR)return bw_fail(error,"uImage size field mismatch");
+    if(upgrade_be32(d+16)!=BW_UPGRADE_LOAD||upgrade_be32(d+20)!=BW_UPGRADE_LOAD)
+        return bw_fail(error,"uImage load/entry is not 0x93000000");
+    if(d[0x1c]!=0x11u||d[0x1d]!=0x16u||d[0x1e]!=0x01u||d[0x1f]!=0x00u)
+        return bw_fail(error,"uImage is not a bare arm64 standalone image");
+    if(upgrade_be32(d+24)!=bw_crc32(d+BW_UPGRADE_HDR,n-BW_UPGRADE_HDR))
+        return bw_fail(error,"uImage data CRC mismatch");
+    return 0;
+}
+int bw_self_upgrade(const void *image,size_t n,uint32_t layout,const struct bw_port *p,
+                    void *scratch,size_t scratch_bytes,char error[BW_ERROR_SIZE]) {
+    static const struct {uint32_t base;const char *what;} slots[2]={
+        {BW_SG350H_BOOTWEB_OFFSET,"bootweb window (front)"},
+        {BW_SG350H_BOOTWEB_BACK_OFFSET,"bootweb staging slot (back)"}};
+    const uint8_t *d=image;
+    unsigned blocks,bad;int i;
+    uint8_t *s8=scratch;char expect[65],staged[65],installed[65];
+    if(!error)return -1;error[0]=0;
+    if(layout!=BW_LAYOUT_SG350H&&layout!=BW_LAYOUT_SG350H_STOCK)
+        return bw_fail(error,"self-upgrade requires the SG350H layout");
+    if(!p||!p->is_bad||!p->read||!p->erase||!p->write_page||!scratch||
+       scratch_bytes<BW_ERASE_SIZE)
+        return bw_fail(error,"incomplete verified NAND adapter/scratch");
+    if((p->capabilities&BW_REQUIRED)!=BW_REQUIRED)
+        return bw_fail(error,"RAM/network/ECC/backup evidence gates are locked");
+    if(bw_upgrade_validate(image,n,error))return -1;
+    blocks=(unsigned)((n-BW_UPGRADE_HDR+BW_ERASE_SIZE-1)/BW_ERASE_SIZE);
+    /* Every block that will be erased/rewritten must be GOOD in both slots:
+     * the bootcmd `nand read` uses raw addresses, so skipping a bad block
+     * would silently shift the image. */
+    for(i=0;i<2;i++) {
+        for(bad=0;bad<blocks;bad++) {
+            uint32_t off=slots[i].base+bad*BW_ERASE_SIZE;int b;
+            if(off<BW_SG350H_BOOTWEB_OFFSET||
+               off+BW_ERASE_SIZE>BW_SG350H_BOOTWEB_OFFSET+BW_SG350H_BOOTWEB_SIZE)
+                return bw_fail(error,"bootweb image exceeds the flash window");
+            kick(p);b=p->is_bad(p->context,off);
+            if(b<0)return bw_fail(error,"bad-block query failed");
+            if(b)return bw_fail(error,"bad block inside the bootweb window; use the TTL recovery procedure");
+        }
+    }
+    upgrade_expect_sha(d+BW_UPGRADE_HDR,n-BW_UPGRADE_HDR,blocks,s8,expect);
+    /* Stage at the back slot and verify BEFORE touching the running slot. */
+    if(upgrade_slot_write(p,slots[1].base,"upgrade-staging",d+BW_UPGRADE_HDR,
+                          n-BW_UPGRADE_HDR,blocks,s8)||
+       upgrade_slot_sha(p,slots[1].base,blocks,s8,staged))
+        return bw_fail(error,"staging write/readback failed; the running slot is untouched");
+    if(!bw_equal(staged,expect,65))
+        return bw_fail(error,"staging readback SHA256 mismatch; the running slot is untouched");
+    /* Install. A failure here still leaves the verified copy at 0x4500000. */
+    if(upgrade_slot_write(p,slots[0].base,"upgrade-install",d+BW_UPGRADE_HDR,
+                          n-BW_UPGRADE_HDR,blocks,s8)||
+       upgrade_slot_sha(p,slots[0].base,blocks,s8,installed))
+        return bw_fail(error,"install failed; the verified copy stays at 0x4500000 (TTL recovery)");
+    if(!bw_equal(installed,expect,65))
+        return bw_fail(error,"install readback SHA256 mismatch; the verified copy stays at 0x4500000 (TTL recovery)");
+    progress(p,"complete",2,2);
+    return 0;
+}
 int bw_execute(const void *v,size_t n,const char *base,uint32_t layout,const struct bw_port *p,
                void *work,size_t work_bytes,void *ubi_work,size_t ubi_work_bytes,
                char error[BW_ERROR_SIZE]) {

@@ -15,6 +15,10 @@ struct server {
     struct bw_env_status env;
     uint32_t env_known;
     uint32_t base_known;
+    /* Validated upgrade, executed in the bw_serve() loop after the reply:
+     * bw_self_upgrade() reports progress through serve_one(), which must not
+     * recurse into an open connection. */
+    uint32_t upgrade_pending, upgrade_len;
 };
 struct output {char data[3072];size_t n;int overflow;};
 static void append(struct output *o,const char *s) {
@@ -79,6 +83,11 @@ static void state(struct server *s,int fd,int code) {
      * only limited by the upload buffer; the 233 MiB root partition is larger. */
     append(&o,",\"max_squashfs_package\":");number(&o,(uint32_t)s->p->upload_capacity);
     append(&o,",\"can_confirm\":");append(&o,enabled(s)?"true":"false");
+    /* Self-upgrade needs a REAL write path (capabilities carry BW_REQUIRED
+     * only on --vendor-write builds) and the SG350H window. */
+    append(&o,",\"can_upgrade\":");
+    append(&o,(s->task.layout==BW_LAYOUT_SG350H||s->task.layout==BW_LAYOUT_SG350H_STOCK)&&
+              (s->writer.capabilities&BW_REQUIRED)==BW_REQUIRED?"true":"false");
     append(&o,",\"can_reboot\":");append(&o,s->task.state==BW_QUEUED||s->task.state==BW_WRITING||
         !s->p->reboot||(s->p->nand.capabilities&BW_REQUIRED)!=BW_REQUIRED?"false":"true");
     if(s->task.result.count) {
@@ -165,6 +174,32 @@ static void serve_one(struct server *s,int fast) {
         }
         s->env_known=!bw_env_check(&s->writer,s->p->scratch,s->p->scratch_capacity,&s->env,error);
         state(s,fd,200);
+    } else if(bw_string(r.path,"/api/upgrade")) {
+        size_t at=0;char sha[65];
+        if(s->task.layout!=BW_LAYOUT_SG350H&&s->task.layout!=BW_LAYOUT_SG350H_STOCK) {
+            reject(s,fd,"self-upgrade requires the SG350H layout");goto close;}
+        if(s->task.state==BW_RECEIVING||s->task.state==BW_VALIDATING||
+           s->task.state==BW_READY||s->task.state==BW_QUEUED||s->task.state==BW_WRITING) {
+            reject(s,fd,"another task exists; explicit cancel required");goto close;}
+        if(r.length<BW_UPGRADE_HDR+1||r.length>BW_UPGRADE_HDR+BW_UPGRADE_MAX) {
+            reject(s,fd,"bootweb image length invalid");goto close;}
+        at=0;deadline=s->p->milliseconds(s->p->context)+300000u;
+        while(at<(size_t)r.length) {
+            size_t want=(size_t)r.length-at;int z;if(want>65536)want=65536;
+            if(s->p->milliseconds(s->p->context)>=deadline)goto close;
+            z=s->p->recv(s->p->context,fd,s->task.buffer+at,want,30000);
+            if(z<=0||(size_t)z>want)goto close;
+            at+=(size_t)z;s->p->poll(s->p->context);
+        }
+        if(bw_upgrade_validate(s->task.buffer,(size_t)r.length,error)) {
+            reject(s,fd,error);goto close;}
+        bw_sha256(s->task.buffer,(size_t)r.length,sha);
+        s->upgrade_pending=1;s->upgrade_len=(uint32_t)r.length;
+        s->phase="upgrade";s->done=0;s->total=(uint32_t)r.length;
+        {struct output o;bw_zero(&o,sizeof(o));
+         append(&o,"{\"upgrade\":\"accepted\",\"sha256\":\"");append(&o,sha);
+         append(&o,"\",\"note\":\"镜像校验通过，正在写 0x4500000 暂存槽；通过后自动重写 0x4300000。进度见 /api/state 的 phase。\"}");
+         reply(s,fd,202,"application/json; charset=utf-8",o.data,o.n);}
     } else if(bw_string(r.path,"/api/cancel")&&r.length==0) {
         if(bw_task_cancel(&s->task,r.token))reject(s,fd,s->task.error);else state(s,fd,200);
     } else if(bw_string(r.path,"/api/reboot")&&r.length==0&&s->p->reboot&&
@@ -276,6 +311,18 @@ int bw_serve(struct bw_platform *p) {
     for(;;) {
         if(p->stop_requested&&p->stop_requested(p->context))break;
         p->poll(p->context);serve_one(&s,0);
+        if(s.upgrade_pending) {
+            char uerr[BW_ERROR_SIZE];uerr[0]=0;
+            s.upgrade_pending=0;
+            /* Runs outside serve_one: progress callbacks may accept new
+             * connections and report the upgrade phases. */
+            if(bw_self_upgrade(s.task.buffer,(size_t)s.upgrade_len,s.task.layout,
+                               &s.writer,p->scratch,p->scratch_capacity,uerr)) {
+                s.phase="upgrade-failed";
+                {unsigned j;for(j=0;j<sizeof(s.task.error)-1&&uerr[j];j++)s.task.error[j]=uerr[j];
+                 s.task.error[j]=0;}
+            } else s.phase="upgrade-done";
+        }
         if(s.task.state==BW_QUEUED)bw_task_run(&s.task,&s.writer,p->scratch,p->scratch_capacity);
     }
     /* Do not leave a callback to this stack frame after a RAM-only exit. */

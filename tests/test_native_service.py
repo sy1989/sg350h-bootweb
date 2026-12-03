@@ -15,9 +15,10 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from host.platform import ACCEPT, CLOSE, INIT, LISTEN, NOW, POLL, RECV, SEND, Platform
 from host.simulator import SparseNand
-from fixtures import (F7005_PREFIX, SG350H_PREFIX, fdt_f7005, fdt_d840nubi, meta_sg350h,
-                      meta_sg350h_stock, nand_seed, nand_seed_f7005, sys_parts_f7005,
-                      sys_parts_sg350h, sys_parts_sg350h_stock, system)
+from fixtures import (F7005_PREFIX, SG350H_PREFIX, bootweb_uimage, fdt_f7005,
+                      fdt_d840nubi, meta_sg350h, meta_sg350h_stock, nand_seed,
+                      nand_seed_f7005, sys_parts_f7005, sys_parts_sg350h,
+                      sys_parts_sg350h_stock, system)
 
 # The SG350H test build gates on the fake BTL hash: sha256(b"D"*0x20000),
 # see tools/build.py fake_sg350h. The rest of the simulated boot seed stays
@@ -32,8 +33,9 @@ class MemoryHTTP:
         f7005 = layout == "f7005"
         sg350h = layout == "sg350h"
         seed = nand_seed_f7005() if f7005 else SG350H_SEED if sg350h else nand_seed()
+        sim_layout = "f7005" if f7005 else "sg350h" if sg350h else "d840n"
         self.nand = SparseNand(seed, capabilities=capabilities, progress=self.progress,
-                               layout="f7005" if f7005 else "d840n")
+                               layout=sim_layout)
         # D840N is identified by the installed DTB at 0x1300000. F7005 and the
         # SG350H have no on-flash marker the prober can use: the build/test
         # presets their layout id (1 and 2).
@@ -385,3 +387,88 @@ class SG350HServiceTests(unittest.TestCase):
         self.assertIn("target override requires the SG350H layout",
                       transport.responses[0]["body"]["error"])
         self.assertEqual(transport.nand.events, [])
+
+
+class SG350HUpgradeServiceTests(unittest.TestCase):
+    """/api/upgrade: one synchronous round-trip that validates the uImage,
+    stages at 0x4500000 and only then rewrites the running slot 0x4300000."""
+
+    @classmethod
+    def setUpClass(cls):
+        suffix = ".dll" if sys.platform == "win32" else ".so"
+        path = ROOT / ".build" / ("bootweb-service-test-sg350h" + suffix)
+        if not path.is_file():
+            raise unittest.SkipTest("build with --test-service for the SG350H service DLL")
+        cls.lib = C.CDLL(str(path))
+        cls.lib.bw_test_build.restype = C.c_int
+        if cls.lib.bw_test_build() != 1:
+            raise RuntimeError("refusing a non-synthetic native service test library")
+        cls.lib.bw_serve.argtypes, cls.lib.bw_serve.restype = [C.POINTER(Platform)], C.c_int
+
+    def transport(self, capabilities=0x1ff):
+        return MemoryHTTP(self.lib, capabilities=capabilities, layout="sg350h")
+
+    def test_state_advertises_can_upgrade_and_upgrade_roundtrip(self):
+        transport = self.transport()
+        transport.add("GET", "/api/state")
+        transport.add("POST", "/api/upgrade", bootweb_uimage(payload=b"NEW-STAGE2" * 3000))
+        transport.add("GET", "/api/state")  # served during a progress callback
+        # Extra state polls are appended once the flash phases finish, because
+        # progress callbacks may consume queued requests mid-upgrade.
+        appended = []
+        transport.on_progress = lambda phase, done, total: (
+            appended.append(True) or transport.add("GET", "/api/state")
+            if phase == "complete" and not appended else None)
+        self.assertEqual(transport.run(), 0)
+        first, upgrade, mid = transport.responses[:3]
+        state = transport.responses[-1]
+        self.assertTrue(first["body"]["can_upgrade"])
+        self.assertEqual(upgrade["status"], 202)
+        self.assertEqual(upgrade["body"]["upgrade"], "accepted")
+        self.assertEqual(mid["body"]["phase"], "upgrade-staging")
+        # "complete" is the final flash phase reported inside bw_self_upgrade;
+        # "upgrade-done" is set by the serve loop right after it returns.
+        self.assertIn(state["body"]["phase"], ("upgrade-done", "complete"))
+        image = bootweb_uimage(payload=b"NEW-STAGE2" * 3000)
+        self.assertEqual(upgrade["body"]["sha256"], hashlib.sha256(image).hexdigest())
+        payload = image[64:]
+        self.assertEqual(transport.nand.read(0x4300000, len(payload)), payload)
+        self.assertEqual(transport.nand.read(0x4500000, len(payload)), payload)
+        self.assertTrue(state["body"]["can_upgrade"])
+
+    def test_upgrade_rejects_non_uimage_and_locked_gates(self):
+        transport = self.transport()
+        transport.add("POST", "/api/upgrade", b"garbage" * 20)  # >=65 B, bad magic
+        self.assertEqual(transport.run(), 0)
+        self.assertEqual(transport.responses[0]["status"], 409)
+        self.assertIn("not a legacy uImage", transport.responses[0]["body"]["error"])
+        self.assertEqual(transport.nand.events, [])
+        transport.add("POST", "/api/upgrade", b"short")
+        self.assertEqual(transport.run(), 0)
+        self.assertEqual(transport.responses[1]["status"], 409)
+        self.assertIn("length invalid", transport.responses[1]["body"]["error"])
+        # Without the write gates the upgrade is refused before any flash I/O.
+        locked = self.transport(capabilities=0)
+        locked.add("GET", "/api/state")
+        locked.add("POST", "/api/upgrade", bootweb_uimage())
+        locked.add("GET", "/api/state")  # served after the failed execution
+        self.assertEqual(locked.run(), 0)
+        self.assertFalse(locked.responses[0]["body"]["can_upgrade"])
+        # Acceptance only validated the header; the gate failure surfaces
+        # asynchronously via phase/error.
+        self.assertEqual(locked.responses[1]["status"], 202)
+        self.assertEqual(locked.responses[2]["body"]["phase"], "upgrade-failed")
+        self.assertIn("gates are locked", locked.responses[2]["body"]["error"])
+        self.assertEqual(locked.nand.events, [])
+
+    def test_upgrade_refused_on_non_sg350h_build(self):
+        suffix = ".dll" if sys.platform == "win32" else ".so"
+        main = C.CDLL(str(ROOT / ".build" / ("bootweb-service-test" + suffix)))
+        main.bw_test_build.restype = C.c_int
+        self.assertEqual(main.bw_test_build(), 1)
+        main.bw_serve.argtypes, main.bw_serve.restype = [C.POINTER(Platform)], C.c_int
+        transport = MemoryHTTP(main, capabilities=0x1ff)
+        transport.add("POST", "/api/upgrade", bootweb_uimage())
+        self.assertEqual(transport.run(), 0)
+        self.assertEqual(transport.responses[0]["status"], 409)
+        self.assertIn("requires the SG350H layout", transport.responses[0]["body"]["error"])

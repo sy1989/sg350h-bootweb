@@ -17,7 +17,7 @@ import zlib
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from host.core import Core, EnvStatus, LAYOUTS, Result, Task, ValidationError
+from host.core import Core, EnvStatus, LAYOUTS, Port, Result, Task, ValidationError
 from host.simulator import SparseNand
 from fixtures import (BOARD, F7005_BOARD, F7005_PREFIX, PREFIX, SG350H_BOARD,
                       SG350H_PREFIX, UBI_BOOTARGS, boot, fdt_f7005, fdt_d840nubi,
@@ -25,7 +25,7 @@ from fixtures import (BOARD, F7005_BOARD, F7005_PREFIX, PREFIX, SG350H_BOARD,
                       meta_sg350h, meta_sg350h_stock, nand_seed, nand_seed_f7005,
                       root, squashfs, sys_parts_f7005, sys_parts_d840nubi,
                       sys_parts_sg350h, sys_parts_sg350h_stock, system, tar,
-                      trailer, ubi, uimage)
+                      trailer, ubi, uimage, bootweb_uimage)
 
 
 class ValidatorTests(unittest.TestCase):
@@ -1235,3 +1235,110 @@ class SourceTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
+
+class SG350HUpgradeTests(unittest.TestCase):
+    """bw_self_upgrade(): uImage validation, staging-before-install ordering
+    and the strict good-block requirement inside the 4 MiB window."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.core = Core(testing=True)
+        cls.lib = cls.core.lib
+        cls.lib.bw_self_upgrade.argtypes = [
+            C.c_char_p, C.c_size_t, C.c_uint32, C.POINTER(Port),
+            C.c_char_p, C.c_size_t, C.c_char_p]
+        cls.lib.bw_self_upgrade.restype = C.c_int
+
+    def nand(self, **kw):
+        return SparseNand(b"\xff" * 0x200000, capabilities=0x1ff,
+                          progress=lambda phase, done, total: None,
+                          layout="sg350h", **kw)
+
+    def upgrade(self, nand, image, layout=LAYOUTS["sg350h"]):
+        error = C.create_string_buffer(192)
+        scratch = C.create_string_buffer(0x20000)
+        rc = self.lib.bw_self_upgrade(image, len(image), layout,
+                                      C.byref(nand.port), scratch,
+                                      len(scratch), error)
+        return rc, error.value.decode()
+
+    def slot(self, nand, base, blocks=1):
+        return nand.read(base, blocks * 0x20000)
+
+    def test_valid_image_stages_verifies_then_installs(self):
+        nand = self.nand()
+        payload = b"\x13" * 0x23000  # crosses one erase block boundary
+        image = bootweb_uimage(payload=payload)
+        rc, err = self.upgrade(nand, image)
+        self.assertEqual(rc, 0, err)
+        blocks = (len(payload) + 0x1FFFF) // 0x20000
+        footprint = payload.ljust(blocks * 0x20000, b"\xff")
+        # Running slot updated, staging copy kept as the TTL fallback.
+        self.assertEqual(self.slot(nand, 0x4300000, blocks), footprint)
+        self.assertEqual(self.slot(nand, 0x4500000, blocks), footprint)
+        erases = [off for kind, off in nand.events if kind == "erase"]
+        self.assertEqual(erases, [0x4500000, 0x4520000, 0x4300000, 0x4320000])
+
+    def test_header_and_data_integrity_checks(self):
+        nand = self.nand()
+        good = bootweb_uimage()
+        for label, image in [
+            ("magic", bootweb_uimage(magic=0xDEADBEEF)),
+            ("hcrc", bootweb_uimage(hcrc=0)),
+            ("size", bootweb_uimage(size=123)),
+            ("load", bootweb_uimage(load=0x98000000)),
+            ("dcrc", bootweb_uimage(dcrc=0)),
+            ("type", bootweb_uimage(type_=0x02)),
+            ("truncated", good[:40]),
+        ]:
+            rc, err = self.upgrade(nand, image)
+            self.assertEqual(rc, -1, label)
+            self.assertNotIn("staging", err, label)
+        self.assertEqual(nand.events, [])
+        # A payload beyond the 1 MiB limit is refused before any erase.
+        rc, _ = self.upgrade(nand, bootweb_uimage(payload=b"\x00" * (0x100001)))
+        self.assertEqual(rc, -1)
+        self.assertEqual(nand.events, [])
+
+    def test_bad_block_in_window_refuses_without_touching_flash(self):
+        nand = self.nand()
+        nand.bad.add(0x4500000)  # staging slot block 0
+        rc, err = self.upgrade(nand, bootweb_uimage())
+        self.assertEqual(rc, -1)
+        self.assertIn("bad block", err)
+        self.assertEqual(nand.events, [])
+
+    def test_staging_erase_failure_leaves_running_slot_untouched(self):
+        nand = self.nand()
+        nand.fail_erase.add(0x4500000)
+        rc, err = self.upgrade(nand, bootweb_uimage())
+        self.assertEqual(rc, -1)
+        self.assertIn("staging", err)
+        self.assertNotIn("0x4300000", err)
+        self.assertNotIn(("erase", 0x4300000), nand.events)
+        self.assertNotIn(("erase", 0x4302000), nand.events)
+
+    def test_install_readback_mismatch_reports_recovery_copy(self):
+        nand = self.nand()
+        # Corrupt one byte of the FRONT readback only.
+        nand.corrupt_readback = 0x4300000
+        rc, err = self.upgrade(nand, bootweb_uimage())
+        self.assertEqual(rc, -1)
+        self.assertIn("0x4500000", err)
+        nand.corrupt_readback = None
+        # The staging copy must still verify.
+        image = bootweb_uimage()
+        self.assertEqual(nand.read(0x4500000, len(image) - 64), image[64:])
+
+    def test_requires_sg350h_layout_and_write_path(self):
+        nand = self.nand()
+        rc, err = self.upgrade(nand, bootweb_uimage(), layout=LAYOUTS["f7005"])
+        self.assertEqual(rc, -1)
+        self.assertIn("SG350H layout", err)
+        readonly = SparseNand(b"\xff" * 0x200000, capabilities=0x1ff & ~0x1,
+                              layout="sg350h")  # no RAM/network cap
+        rc, err = self.upgrade(readonly, bootweb_uimage())
+        self.assertEqual(rc, -1)
+        self.assertIn("gates are locked", err)
+        self.assertEqual(nand.events, [])

@@ -241,14 +241,17 @@ typedef void (*bw_do_reset_fn)(void *cmdtp, int flag, int argc,
 #define BW_ENV_START   0u
 #define BW_ENV_END     0u
 #elif BW_PLATFORM_SG350H
-/* No SG350H write window at all: the erase/page-write ABI of this vendor
- * U-Boot has not been measured, so bw_write_in_window() can never succeed and
- * every mutating callback stays a hard -1 even in a write-enabled build.
- * The first bootweb install goes through the resident U-Boot console
- * (tftpboot + nand erase/nand write, docs/INSTALL-SG350H.md); a web-driven
- * writer is added only after the window and ABI are measured on hardware. */
-#define BW_WRITE_START 0u
-#define BW_WRITE_END   0u
+/* The only SG350H write window is the bootweb slot itself (front 0x4300000 +
+ * staging back 0x4500000), used exclusively by bw_self_upgrade() via
+ * /api/upgrade. The erase/page-write entries come from the discovered
+ * mtd_info (offsets 0x70/0xa0, validated by the BTL fingerprint gate through
+ * the read path); the two-phase staging order means a broken write ABI fails
+ * on the back slot and never touches the running image. System partitions
+ * stay closed: bw_execute() refuses both SG350H layouts outright, and env/
+ * bootcmd writers do not exist yet. The FIRST bootweb install still goes
+ * through the resident U-Boot console (docs/INSTALL-SG350H.md). */
+#define BW_WRITE_START BW_SG350H_BOOTWEB_OFFSET
+#define BW_WRITE_END   (BW_SG350H_BOOTWEB_OFFSET + BW_SG350H_BOOTWEB_SIZE)
 #define BW_ROOT_START  0u
 #define BW_ROOT_END    0u
 #define BW_ENV_START   0u
@@ -879,7 +882,7 @@ static int bw_f7005_write_checked(void *context, uint32_t offset, const void *pa
     return bw_f7005_write_page(offset, page);
 }
 #endif
-#if !BW_PLATFORM_F7005
+#if !BW_USE_DISCOVERY
 static int bw_nand_erase(void *context, uint32_t block) {
     struct bw_ub_erase_info instr;
     bw_mtd_erase_fn fn = (bw_mtd_erase_fn)bw_ub_addr(BW_UB_MTD_ERASE);
@@ -1254,9 +1257,9 @@ int bw_vendor_probe(struct bw_platform *p) {
 #if BW_USE_DISCOVERY
     /* Self-discovery route: the vendor image yields no measured symbol
      * addresses, so locate struct mtd_info by geometry and use its own
-     * read_oob/isbad callbacks. Writes stay locked on the SG350H (empty
-     * window), and the 24 MiB upload buffer serves the DTB probe and the
-     * in-RAM package task. */
+     * read_oob/isbad callbacks. The SG350H write window covers only the
+     * bootweb slot (self-upgrade); the 24 MiB upload buffer serves the DTB
+     * probe and the in-RAM package task. */
 #if !BW_PLATFORM_SG350H
     (void)base;
 #endif
@@ -1313,7 +1316,7 @@ int bw_vendor_probe(struct bw_platform *p) {
     p->nand.write_page = bw_f7005_write_checked;
     p->reboot = bw_f7005_reboot;
 #if BW_PLATFORM_SG350H
-    bw_progress(p, "attach-write-gated: SG350H window empty, all writes fail closed", 0, 0);
+    bw_progress(p, "attach: only the bootweb window is writable (self-upgrade)", 0, 0);
 #else
     bw_progress(p, "attach-readwrite: kernel+dtb+root install unlocked", 0, 0);
 #endif

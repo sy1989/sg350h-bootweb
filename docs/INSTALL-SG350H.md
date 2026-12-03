@@ -92,3 +92,42 @@ saveenv
 3. `[bootweb] sg350h layout id=2`（ZWRT）或 `3`（原厂）。
 4. `eth0 mac=…` 与机身标签一致；电脑 ping 192.168.9.1 通。
 5. 打开 http://192.168.9.1/，设备信息页应显示 SG350H 与对应布局说明。
+
+## 自升级（web 通道）
+
+首次刷入必须经原厂 U-Boot 控制台（下文流程）；之后 bootweb 自身可以通过网页升级，无需再接 TTL。
+
+两个产物：
+
+| 镜像 | 构建 | 写窗口 | 用途 |
+|---|---|---|---|
+| `out/bootweb-sg350h.img` | `tools/build.py --zig ... --sg350h --vendor-ram` | 无（全只读） | 评估/只读探针 |
+| `out/bootweb-sg350h-upgrade.img` | 同上 + `--vendor-write` | 仅 0x4300000..0x4700000（bootweb 窗口） | 日常使用，支持网页自升级 |
+
+`--vendor-write` 在 SG350H 上只开放 bootweb 窗口（与 F7005 语义不同）；系统分区的写入器仍未实现，`bw_execute()` 对两种 SG350H 布局一律拒绝。擦/写入口来自运行时发现的 `mtd->_erase`(0x70)/`_write_oob`(0xa0)，指针只做了映像范围校验——**首次自升级请接好串口**，万一写 ABI 偏移不符，暂存槽会先失败、运行槽不受影响。
+
+自升级流程（POST /api/upgrade，网页「bootweb 自升级」控件）：
+
+1. 校验 uImage 头（magic/头 CRC/长度/load=ep=0x93000000/数据 CRC/type）；
+2. 检查 0x4300000..0x4700000 内覆盖镜像的每个块必须为好块（bootcmd 是裸地址读取，不做 skip-bad）；
+3. 新镜像先写入暂存槽 **0x4500000** 并整块回读 SHA256 校验——写 ABI 坏了会停在这里，运行槽无损；
+4. 通过后重写运行槽 **0x4300000** 并回读校验；暂存副本**保留**作为已知好版本。
+
+状态页 phase：`upgrade-staging` → `upgrade-install` → `complete` → `upgrade-done`；失败为 `upgrade-failed`（错误显示在 error 字段）。
+
+### 从暂存槽救回（TTL，U-Boot 提示符）
+
+若运行槽写坏（bootm 启动失败停提示符），暂存槽 0x4500000 仍有一份完整镜像：
+
+```
+nand read 0x93000000 0x4500000 0x26000
+nand erase 0x4300000 0x400000
+nand write 0x93000000 0x4300000 0x26000
+nand read 0x93000000 0x4300000 0x26000; bootm 0x93000000 serve
+```
+
+长度以 `/api/state` 或升级响应中的镜像长度为准（页对齐向上取整）。
+
+## 环境变量（bootcmd）写入
+
+env（512 KiB @0x180000）在 flash.c 策略中保持可写，但 SG350H 的 env 写入器（整块 CRC 重建）尚未实现，`/api/env-repair` 对 SG350H 不生效。改 bootcmd 暂时仍走 TTL `setenv bootcmd ...; saveenv`。

@@ -462,3 +462,22 @@ def nand_seed_f7005():
     """First erase block is the fingerprint window and must hash to the test
     base (sha256 of b"B"*0x20000, see tools/build.py --test-*)."""
     return b"B" * 0x20000 + b"E" * 0x1e0000
+
+
+def bootweb_uimage(payload=b"BOOTWEB-STAGE2-PAYLOAD", load=0x93000000,
+                   magic=0x27051956, dcrc=None, size=None, hcrc=None,
+                   os_=0x11, arch=0x16, type_=0x01, comp=0x00):
+    """Legacy uImage exactly as tools/mk_sg350h_img.py produces it: the
+    bw_self_upgrade() input. Defaults are all valid; the keyword arguments
+    let tests corrupt individual fields."""
+    import struct as _struct, zlib as _zlib
+    if size is None:
+        size = len(payload)
+    if dcrc is None:
+        dcrc = _zlib.crc32(payload) & 0xFFFFFFFF
+    name = b"bootweb-sg350h".ljust(32, b"\0")
+    hdr = _struct.pack(">IIIIIIIBBBB32s", magic, 0, 0, size, load, load,
+                       dcrc, os_, arch, type_, comp, name)
+    if hcrc is None:
+        hdr = hdr[:4] + _struct.pack(">I", _zlib.crc32(hdr) & 0xFFFFFFFF) + hdr[8:]
+    return hdr + payload
