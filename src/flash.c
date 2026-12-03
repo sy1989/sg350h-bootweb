@@ -437,7 +437,15 @@ int bw_restore_execute(const void *data,size_t n,uint32_t layout,struct bw_resul
              return bw_fail(error,"protected/overflowing target rejected");
          kick(p);b=p->is_bad(p->context,off);
          if(b<0||b>1)return bw_fail(error,"bad-block query failed");
-         if(oob&&d[bi*img_block+BW_PAGE_SIZE]!=0xff)img_bad=1;
+         /* The spare opens with the factory bad-block marker. Measured on this
+          * board's TC58BVG1S3HTA00 (page 2048, spare 64, ECC step 512 /
+          * strength 4 / 8 B): bytes 0..1 are the marker, 2..33 the 32 ECC
+          * bytes, 34..63 free -- so a mark left in EITHER of the first two
+          * bytes counts. A marker that is absent (nanddump --bb=padbad fills
+          * bad blocks with 0xFF, spare included) leaves the device's own table
+          * as the only witness, which is why the two are OR-ed below. */
+         if(oob&&(d[bi*img_block+BW_PAGE_SIZE]!=0xff||
+                  d[bi*img_block+BW_PAGE_SIZE+1]!=0xff))img_bad=1;
          if(b&&!img_bad&&absolute&&
             !block_ff(oob?d+bi*img_block:d+bi*BW_ERASE_SIZE,
                       oob?(size_t)BW_PAGE_SIZE+oob:BW_ERASE_SIZE,(unsigned)oob))

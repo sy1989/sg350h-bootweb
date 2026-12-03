@@ -11,9 +11,13 @@
  *            (page+spare) bytes per page for every page of the partition.
  *            The spare size belongs to the chip in the socket (64 B parallel
  *            NAND, 128 B SPI-NAND) and is passed in as chip_oob.
- *            Only the spare's first byte is used -- the factory bad-block
- *            marker -- and the data is written through the normal page path,
- *            so the driver still computes ECC and marks bad blocks itself.
+ *            Only the two leading spare bytes are used -- the factory
+ *            bad-block marker on this controller -- and the data is written
+ *            through the normal page path, so the driver still computes ECC
+ *            and marks bad blocks itself. The marker is a hint, not the truth:
+ *            `nanddump --bb=padbad` fills bad blocks (spare included) with
+ *            0xFF, so a dump taken that way carries no roster at all and the
+ *            chip's own table is what protects those blocks.
  *
  * The size table is authoritative; a manually chosen mode must still match its
  * own expected size, so a mismatch can never silently reinterpret the image.

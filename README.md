@@ -168,12 +168,41 @@ ZWRT `ubiconcat1`；`0x0..0x4C00000` 段完全同址，差别只在名字和语�
 |---|---|---|
 | 等于分区大小 | padbad（坏块原位补齐） | 文件块 i → 分区偏移 + i×128K（绝对偏移） |
 | 更小且 128 KiB 对齐 | skipbad（紧凑写） | 文件块 k → 第 k 个**好块**（跳坏块） |
-| 等于 页数×(2048+芯片 OOB) | oob（整片带 OOB 备份） | 逐页剥掉 spare，只把数据写回；spare 首字节非 0xFF 的块按坏块跳过 |
+| 等于 页数×(2048+芯片 OOB) | oob（整片带 OOB 备份） | 逐页剥掉 spare，只把数据写回；spare 开头两字节非 0xFF 的块按坏块跳过 |
 | 其它更大 | 拒绝 | 不是整片 OOB 备份；紧凑过的 OOB 备份丢了坏块位置，无法还原偏移 |
 
-OOB 备份只当「坏块名册」用：读 spare 首字节（0xFF=好块，其余=坏块）补上设备自己的坏块表，OOB 本身**不回写**——原厂 OOB 里的 ECC 是纠错前的值，与数据区不自洽，写回去反而危险，而且数据走正常页写路径时驱动会重算 ECC、自己写坏块标记。手记里那份带 OOB 的整片备份也不适合直接回写：它跨全片、也超过上传上限，先按分区偏移切成单片（可保留 OOB）再恢复。
+OOB 备份只当「坏块名册」用：读 spare 开头两字节（0xFF=好块，其余=坏块）补上设备自己的坏块表——但名册不一定存在，`--bb=padbad` 导出的备份会把坏块连 spare 一起填 0xFF（见下节实测），这时只有设备自己的表在起作用，所以两者必须取并集。OOB 本身**不回写**——原厂 OOB 里的 ECC 是纠错前的值，与数据区不自洽，写回去反而危险，而且数据走正常页写路径时驱动会重算 ECC、自己写坏块标记。手记里那份带 OOB 的整片备份也不适合直接回写：它跨全片、也超过上传上限，先按分区偏移切成单片（可保留 OOB）再恢复。
 
 **OOB 大小是芯片属性，不是格式属性**：并口 NAND 常见 64 B，SPI-NAND 为 128 B，少数 2 Gbit 并口片也是 128 B。设备把实时 `mtd_info.oobsize` 放进 `/api/state.oob_bytes`（页面据此识别整片/单分区 OOB 的 stride），`bw_restore_validate()` 也按这个值校验：一份 64 B spare 的 dump 拿到 128 B 的芯片上会被拒绝，而不是整体错页。只有拿不到几何的主机测试才同时探测 64/128。
+
+#### 实测：本机的坏块与 OOB 布局（2026-12-03）
+
+一次真实冷启动把几何和坏块都打了出来，和 `360原厂备份/` 的整片 dump 逐项对得上：
+
+```
+nand_base: Toshiba TC58BVG1S3HTA00 256MiB 3.3V 8-bit
+nand_base: 256 MiB, SLC, erase size: 128 KiB, page size: 2048, OOB size: 64
+denali-nand-dt nand@01000000: chosen ECC settings: step=512, strength=4, bytes=8
+Bad eraseblock 446  at 0x0000037c0000
+Bad eraseblock 1536 at 0x00000c000000
+Bad eraseblock 1537 at 0x00000c020000
+```
+
+| 坏块 | 绝对偏移 | 落在 | 分区内偏移 | dump 里 |
+|---|---|---|---|---|
+| 446 | 0x37c0000 | kernel1 | +0x15c0000（第 174/256 块） | 整块 0xFF |
+| 1536 | 0xc000000 | plugin_data | +0x2400000（第 288/792 块） | 整块 0xFF |
+| 1537 | 0xc020000 | plugin_data | +0x2420000（第 289/792 块） | 整块 0xFF |
+
+boot / others / tags / vid 一个坏块都没有，「固定偏移读的分区只收 padbad」这条护栏在本机从不触发。dump 里 env 的 `mtdparts` 也与 `BW_SG350H_STOCK_*` 逐项一致（`plugin_data 101376k@0x9c00000` 等），布局常量由现场数据复核过。
+
+**内核槽是紧凑写的**——这次有实测证据，不再只是推断：dump 里的 kernel1 是「480 B ZTE 头 + FIT」，FIT 头 `totalsize=0x1635ba7`、容器 0x1635d87，而内容一直写到 0x1655d87 才结束，差值正好 `0x20000`：写的时候跳过了 446 号块、后面的内容前移 128 KiB。读的时候也必须跳（否则 FIT 中间会多出 128 KiB 空洞、hash 必然过不了），这正是 skipbad 的语义，也是 kernel0/kernel1 两种模式都收的依据。
+
+**`--bb=padbad` 的 OOB 备份里没有坏块名册**：`full_flash_mtd0_oob_padbad.bin` 由 `nanddump --oob --bb=padbad` 生成，坏块连 spare 一起被填成 0xFF——逐页扫 131072 页的 spare[0]，一个非 0xFF 都没有。所以 OOB 模式的「名册」在这份文件上是空的，真正拦住 446/1536/1537 的是设备开机时自己扫出来的坏块表（两者取并集）。用这份 OOB 备份恢复 kernel1 实测结果与 padbad dump 逐字节相同、同样跳过 1 个块。
+
+**spare 布局**（同一次测量，判坏块用）：`0..1` 出厂坏块标记（好块 0xFFFF）、`2..33` 32 B ECC（4×8，step=512/strength=4）、`34..63` 空闲。所以看前两个字节，任一非 0xFF 即按坏块跳过。
+
+**恢复 `boot` 会连 `env` 一起还原**：boot 唯一可写的尾巴 512 KiB 就是 env。原厂 dump 的 bootcmd 指向 `kernel0`，恢复后 bootweb 不再自动启动（它自己在 `others` 的窗口是受保护的，不会被擦掉），要重新写入 bootcmd 或从串口进入。
 
 #### 整片 dump：页面切片、逐分区恢复（2026-12-03）
 
@@ -192,7 +221,7 @@ OOB 备份只当「坏块名册」用：读 spare 首字节（0xFF=好块，其�
 单分区文件仍然按大小预判模式（设备信息里 `partitions` 现在含 `offset`/`size`/`raw`/`writable`/`protected`），下拉可手动改；手动模式服务端仍按其期望大小重新校验，不符即拒绝。关键护栏：
 
 - **模式跟备份走**：分区大小 → padbad（文件块 i → 分区偏移 i）；更小且块对齐 → skipbad（文件块 k → 第 k 个好块）。两者都是「把这份 dump 原样放回去」，不能互换——把 padbad 备份当 skipbad 写，会在流里多插一个 0xFF 空块，后面全错位；
-- **OOB 备份**（`nanddump --oob` / busybox `-o -n`，每页 2048+64）只读 spare 认坏块，数据照原偏移写，OOB 不回写；页数对不上（少页、或紧凑过的 OOB）直接拒绝，因为坏块位置已经丢了；
+- **OOB 备份**（`nanddump --oob` / busybox `-o -n`，每页 2048+64）只读 spare 开头两字节认坏块（`--bb=padbad` 的 dump 该处已被填成 0xFF，名册为空，此时全凭设备坏块表），数据照原偏移写，OOB 不回写；页数对不上（少页、或紧凑过的 OOB）直接拒绝，因为坏块位置已经丢了；
 - **kernel0/kernel1 两种都收**：U-Boot 用 `nand read`（`nand_read_skip_bad`）按好块顺序读，紧凑写正好把镜像重新拼回去。分区里有出厂坏块时，原厂本来就是紧凑写进去的，也只有紧凑写回才对得上（这正是之前「raw 只收 padbad」卡住的地方）；
 - **固定偏移读的分区**（boot 里的 BTL/U-Boot 代码、others 的 tag 与 ZXICVID、vid 的校准块）只接受 padbad：紧凑写会让坏块之后的内容前移一个块，按固定偏移找数据的一方就找不到了。这些分区的内容都在前面、后面基本 0xFF，padbad 也从不吃亏；
 - MTD 后备分区（UBI 两半、jffs2 各区）坏块感知，padbad/skipbad 均可；

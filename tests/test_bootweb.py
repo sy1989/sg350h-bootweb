@@ -1563,6 +1563,46 @@ class SG350HRestoreTests(EngineHarness, unittest.TestCase):
         self.assertEqual(result.restore_skipped, 1)
         self.assertEqual(nand.read(0x180000 + 2 * es, es), b"\xff" * es)  # erased, not written
 
+    def test_oob_marker_in_the_second_spare_byte_counts_too(self):
+        """This board's controller gives the factory marker two spare bytes
+        (measured on the installed part: 0..1 marker, 2..33 the 32 ECC bytes of
+        step=512/strength=4, 34..63 free), so a mark in either one is a bad
+        block and must not be written."""
+        es = 0x20000
+        blocks = [bytes([0xb0 + i]) * es for i in range(4)]
+        img_block = (es // 0x800) * (0x800 + 0x40)
+        image = bytearray(self.oob_image(blocks))
+        image[2 * img_block + 0x800 + 1] = 0x00      # spare[1] of block 2, page 0
+        image = bytes(image)
+        result = self.validate(image, "env")
+        nand = self.nand()
+        rc, err = self.execute_restore(image, result, nand)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(result.restore_skipped, 1)
+        self.assertEqual(nand.read(0x180000 + 2 * es, es), b"\xff" * es)
+
+    def test_oob_dump_from_padbad_carries_no_marker(self):
+        """The field dump was taken with `nanddump --oob --bb=padbad`, which
+        fills a bad block with 0xFF -- data AND spare -- so the image has no
+        roster at all. The chip's own scan is then the only witness: it must
+        still keep the executor off that block (this is exactly the kernel1
+        dump, bad block 446 at +0x15c0000, 0xFF in the file)."""
+        es = 0x20000
+        blocks = [bytes([0xc0 + i]) * es for i in range(4)]
+        blocks[1] = b"\xff" * es
+        image = self.oob_image(blocks)
+        result = self.validate(image, "env")
+        nand = self.nand()
+        nand.bad.add(0x180000 + es)
+        rc, err = self.execute_restore(image, result, nand)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(result.restore_skipped, 1)
+        self.assertEqual(result.restore_bad, 1)
+        self.assertEqual(nand.read(0x180000, es), blocks[0])
+        self.assertEqual(nand.read(0x180000 + 2 * es, es), blocks[2])
+        self.assertNotIn(("erase", 0x180000 + es), nand.events)
+        self.assertNotIn(("write", 0x180000 + es), nand.events)
+
     def test_oob_lengths_must_cover_every_page(self):
         es = 0x20000
         image = self.oob_image([b"\xff" * es] * 4)
