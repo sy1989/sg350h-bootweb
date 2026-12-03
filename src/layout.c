@@ -85,7 +85,8 @@ const struct bw_layout_info *bw_layout_info(uint32_t layout) {
  * decides and a manually chosen mode must match its own size.
  * BW_PART_RAW_ADDR marks units whose reader uses FIXED offsets: the BTL /
  * U-Boot code at the front of boot, the others tag and ZXICVID block, the
- * optical calibration in vid. A compacted write would move that content away
+ * parameter tags block, the optical calibration in vid (field note in the
+ * SG350H backup manual: boot / kernel / parameter_tags are offset sensitive). A compacted write would move that content away
  * from where the reader looks, so those restores must be padbad.
  * The kernel slots are deliberately NOT marked: U-Boot reads them through
  * nand_read_skip_bad (`nand read`), which walks the good blocks in order, so a
@@ -105,7 +106,7 @@ static const struct bw_partition sg350h_parts[] = {
     {"ubiconcat0", BW_SG350H_UBICONCAT0_OFFSET, BW_SG350H_UBICONCAT0_SIZE, 0},
     {"kernel1", BW_SG350H_KERNEL1_OFFSET, BW_SG350H_KERNEL1_SIZE, 0},
     {"others", BW_SG350H_OTHERS_OFFSET, BW_SG350H_OTHERS_SIZE, BW_PART_RAW_ADDR},
-    {"tags", BW_SG350H_TAGS_OFFSET, BW_SG350H_TAGS_SIZE, 0},
+    {"tags", BW_SG350H_TAGS_OFFSET, BW_SG350H_TAGS_SIZE, BW_PART_RAW_ADDR},
     {"ubiconcat1", BW_SG350H_UBICONCAT1_OFFSET, BW_SG350H_UBICONCAT1_SIZE, 0},
     {"vid", BW_SG350H_VID_OFFSET, BW_SG350H_VID_SIZE, BW_PART_RAW_ADDR},
 };
@@ -115,7 +116,7 @@ static const struct bw_partition sg350h_stock_parts[] = {
     {"kernel0", BW_SG350H_STOCK_KERNEL0_OFFSET, BW_SG350H_STOCK_KERNEL0_SIZE, 0},
     {"kernel1", BW_SG350H_STOCK_KERNEL1_OFFSET, BW_SG350H_STOCK_KERNEL1_SIZE, 0},
     {"others", BW_SG350H_STOCK_OTHERS_OFFSET, BW_SG350H_STOCK_OTHERS_SIZE, BW_PART_RAW_ADDR},
-    {"tags", BW_SG350H_STOCK_TAGS_OFFSET, BW_SG350H_STOCK_TAGS_SIZE, 0},
+    {"tags", BW_SG350H_STOCK_TAGS_OFFSET, BW_SG350H_STOCK_TAGS_SIZE, BW_PART_RAW_ADDR},
     {"usercfg", BW_SG350H_STOCK_USERCFG_OFFSET, BW_SG350H_STOCK_USERCFG_SIZE, 0},
     {"middleware", BW_SG350H_STOCK_MIDDLEWARE_OFFSET, BW_SG350H_STOCK_MIDDLEWARE_SIZE, 0},
     {"wlan", BW_SG350H_STOCK_WLAN_OFFSET, BW_SG350H_STOCK_WLAN_SIZE, 0},

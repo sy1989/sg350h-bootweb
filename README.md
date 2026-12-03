@@ -126,7 +126,7 @@ bootweb 住在 **others 分区尾部的 4 MiB 窗口 0x4300000..0x4700000**（ot
 | 0x00200000 | 32 MiB | `kernel0` | `ubiconcat0` | 可写：`kernel0` 由 `nand read` 紧凑读，padbad/skipbad 均可 |
 | 0x02200000 | 32 MiB | `kernel1` | `kernel1` | 同上 |
 | 0x04200000 | 6 MiB | `others` | `others` | 可写，但 bootweb 窗口除外 |
-| 0x04800000 | 4 MiB | `tags`（parameter tags） | 同左 | 可写 |
+| 0x04800000 | 4 MiB | `tags`（parameter tags） | 同左 | 可写，固定偏移读：仅 padbad |
 | 0x04C00000 | 179 MiB | `usercfg` … `plugin`（8 个分区） | `ubiconcat1` | 可写，MTD 后备：padbad/skipbad 均可 |
 | 0x0FF00000 | 1 MiB | `vid`（ZTE 名为 `GN25L95_datas`） | 同左 | 可写，固定偏移读：仅 padbad |
 
@@ -168,16 +168,20 @@ ZWRT `ubiconcat1`；`0x0..0x4C00000` 段完全同址，差别只在名字和语�
 |---|---|---|
 | 等于分区大小 | padbad（坏块原位补齐） | 文件块 i → 分区偏移 + i×128K（绝对偏移） |
 | 更小且 128 KiB 对齐 | skipbad（紧凑写） | 文件块 k → 第 k 个**好块**（跳坏块） |
-| 更大 | 拒绝 | 疑似带 OOB 的备份；OOB 写入待真机确认 `_write_oob` 偏移后开放 |
+| 等于 页数×(2048+64 或 128) | oob（整片带 OOB 备份） | 逐页剥掉 spare，只把数据写回；spare 首字节非 0xFF 的块按坏块跳过 |
+| 其它更大 | 拒绝 | 不是整片 OOB 备份；紧凑过的 OOB 备份丢了坏块位置，无法还原偏移 |
+
+OOB 备份只当「坏块名册」用：读 spare 首字节（0xFF=好块，其余=坏块）补上设备自己的坏块表，OOB 本身**不回写**——原厂 OOB 里的 ECC 是纠错前的值，与数据区不自洽，写回去反而危险，而且数据走正常页写路径时驱动会重算 ECC、自己写坏块标记。手记里那份 264 MiB 的 `full_flash_mtd0_oob_padbad.bin` 也不适合直接回写：它跨全片、也超过上传上限，先按分区偏移切成单片（可保留 OOB）再恢复。
 
 页面 JS 按大小预判模式（设备信息新增 `partitions` 列表含每分区大小与「固定偏移」标记），下拉可手动改；手动模式服务端仍按其期望大小重新校验，不符即拒绝。关键护栏：
 
-- **模式跟备份走，两种都能用**：分区大小 → padbad（文件块 i → 分区偏移 i）；更小且块对齐 → skipbad（文件块 k → 第 k 个好块）。两者都是「把这份 dump 原样放回去」，不能互换——把 padbad 备份当 skipbad 写，会在流里多插一个 0xFF 空块，后面全错位；
+- **模式跟备份走**：分区大小 → padbad（文件块 i → 分区偏移 i）；更小且块对齐 → skipbad（文件块 k → 第 k 个好块）。两者都是「把这份 dump 原样放回去」，不能互换——把 padbad 备份当 skipbad 写，会在流里多插一个 0xFF 空块，后面全错位；
+- **OOB 备份**（`nanddump --oob` / busybox `-o -n`，每页 2048+64）只读 spare 认坏块，数据照原偏移写，OOB 不回写；页数对不上（少页、或紧凑过的 OOB）直接拒绝，因为坏块位置已经丢了；
 - **kernel0/kernel1 两种都收**：U-Boot 用 `nand read`（`nand_read_skip_bad`）按好块顺序读，紧凑写正好把镜像重新拼回去。分区里有出厂坏块时，原厂本来就是紧凑写进去的，也只有紧凑写回才对得上（这正是之前「raw 只收 padbad」卡住的地方）；
 - **固定偏移读的分区**（boot 里的 BTL/U-Boot 代码、others 的 tag 与 ZXICVID、vid 的校准块）只接受 padbad：紧凑写会让坏块之后的内容前移一个块，按固定偏移找数据的一方就找不到了。这些分区的内容都在前面、后面基本 0xFF，padbad 也从不吃亏；
 - MTD 后备分区（UBI 两半、jffs2 各区）坏块感知，padbad/skipbad 均可；
 - **坏块只损失它自己那 128 KiB**：padbad 遇到镜像为全 0xFF 的坏块 → 原位跳过、不擦不写，其余块照原偏移（原厂坏块多落在分区尾部的 0xFF 区，这里最常见）；该块有真实数据 → 第一个擦除动作之前就失败（数据无处可放，宁可失败不可错位，也不把后续块往前挤）；skipbad 则天然让开坏块，把镜像写进好块；
-- 跳过数 `restore.skipped` = 跨度内未写入的坏块数（skipbad 下就是该分区的坏块总数），页面日志同步一行。跳过 = 保留旧内容：`dd`/`nand dump` 按固定偏移读会看到旧数据，`nand read` 会紧凑前移——两种读法下其余块的位置都不变；
+- 跳过数 `restore.skipped` = 跨度内未写入的坏块数（skipbad 下就是镜像要占用的那一段里的坏块数），页面日志同步一行。跳过 = 保留旧内容：`dd`/`nand dump` 按固定偏移读会看到旧数据，`nand read` 会紧凑前移——两种读法下其余块的位置都不变；
 - 写前擦除分区全部好块（旧 jffs2/UBI 节点不得残留），写后逐块回读 SHA256，保护区哈希审计照常；
 - `env`（0x180000，512 KiB）单独作为可恢复单元开放——这是改 bootcmd 的主要入口；`others`/`boot` 因含保护窗口/锁定区仍会被 `allowed()` 拒绝；
 - U-Boot 侧注意：`nand read`（`nand_read_skip_bad`）遇坏块是**紧凑语义**（数据前移、不填 FF），坏块进入 bootweb 镜像区间会使加载镜像错位，uImage CRC 拒绝执行——这正是自升级强制两槽全区好块、暂存槽作 TTL 回退的原因。

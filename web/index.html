@@ -20,10 +20,10 @@ body{max-width:860px;margin:40px auto;padding:0 22px;background:radial-gradient(
 <label for="part">裸分区恢复（单分区备份镜像，如 mtd1_boot.bin）<select id="part"></select></label>
 <input id="rfile" type="file" aria-label="分区备份镜像"><br>
 <label for="rmode">恢复模式（按文件大小自动判别，可手动改）
-<select id="rmode"><option value="">自动判别</option><option value="padbad">padbad（坏块原位补齐，绝对偏移写入）</option><option value="skipbad">skipbad（坏块跳过，紧凑写入）</option></select></label>
+<select id="rmode"><option value="">自动判别</option><option value="padbad">padbad（坏块原位补齐，绝对偏移写入）</option><option value="skipbad">skipbad（坏块跳过，紧凑写入）</option><option value="oob">oob（带 OOB 的整片备份，逐页 2K+OOB）</option></select></label>
 <div id="rdetect"></div>
 <button id="rupload" disabled>上传恢复镜像</button>
-<small>判别规则：文件大小=分区大小 → padbad；更小且按 128 KiB 块对齐 → skipbad；更大 → 疑似带 OOB 的备份，本版不支持。手动指定的模式服务端会按其期望大小重新校验，不符即拒绝。模式必须跟备份格式一致：padbad 备份当 skipbad 写会多插一个 0xFF 空块，后面全错位。标「固定偏移」的分区（boot/others/vid，按固定地址读）只接受 padbad；kernel0/kernel1 由 U-Boot <code>nand read</code> 按好块顺序读，有出厂坏块时就是紧凑写进去的，skipbad 恢复正好把它拼回来。坏块只损失自己那 128 KiB：padbad 遇到镜像为 0xFF 的坏块就原位跳过并计数，其余块不动；该块有真实数据才在擦除前失败。</small>
+<small>判别规则：文件大小=分区大小 → padbad；更小且按 128 KiB 块对齐 → skipbad；再大且正好等于「页数×(2048+64 或 128)」→ oob（整片带 OOB 的备份，只取 OOB 首字节的出厂坏块标记，不写 OOB 本身）。手动指定的模式服务端会按其期望大小重新校验，不符即拒绝。模式必须跟备份格式一致：padbad 备份当 skipbad 写会多插一个 0xFF 空块，后面全错位。标「固定偏移」的分区（boot/others/vid，按固定地址读）只接受 padbad；kernel0/kernel1 由 U-Boot <code>nand read</code> 按好块顺序读，有出厂坏块时就是紧凑写进去的，skipbad 恢复正好把它拼回来。坏块只损失自己那 128 KiB：padbad 遇到镜像为 0xFF 的坏块就原位跳过并计数，其余块不动；该块有真实数据才在擦除前失败。</small>
 </div>
 <div id="upgSel" class="hidden"><label for="upgfile">bootweb 自升级（.img）</label><input id="upgfile" type="file" accept=".img,.bin"><br>
 <button id="upgrade" disabled>升级 bootweb</button>
@@ -62,7 +62,8 @@ if(!f||!p){el.textContent='';buttons();return;}
 let msg=f.name+'：'+f.size+' 字节，'+p.name+' 分区 '+p.size+' 字节 → ';
 if(f.size===p.size)msg+='相等：推测 padbad（绝对偏移写入）';
 else if(f.size<p.size&&f.size%0x20000===0)msg+='更小且块对齐：推测 skipbad（紧凑写，'+(f.size/0x20000)+' 块）';
-else if(f.size>p.size)msg+='更大：疑似带 OOB 的备份，本版不支持（服务端会拒绝）';
+else if(f.size>p.size&&(f.size===(p.size/2048)*2112||f.size===(p.size/2048)*2176))msg+='更大且正好是逐页 2K+OOB：推测 oob（整片备份，坏块按 OOB 标记跳过）';
+else if(f.size>p.size)msg+='更大但不是整片 OOB 备份（页数×(2048+64/128)）：服务端会拒绝';
 else msg+='更小但未按 128 KiB 对齐：服务端会拒绝';
 if(p.raw&&$('rmode').value==='skipbad')msg+='。注意：'+p.name+' 按固定偏移读，skipbad 会被服务端拒绝';
 el.textContent=msg;buttons();}

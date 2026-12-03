@@ -281,6 +281,12 @@ BW_API const struct bw_partition *bw_partitions(uint32_t layout, unsigned *count
 #define BW_RESTORE_AUTO 0u
 #define BW_RESTORE_PADBAD 1u /* bad blocks padded in-place: file is partition-sized */
 #define BW_RESTORE_SKIPBAD 2u /* bad blocks skipped: file is compacted */
+/* Whole-partition dump that also carries the per-page spare area, as written by
+ * `nanddump --oob`: `(page+OOB)` bytes per page for every page of the partition.
+ * The spare is read for one thing only -- the factory bad-block marker in its
+ * first byte -- and is never written back: data goes through the normal
+ * page-write path, so the driver computes ECC and sets the marker itself. */
+#define BW_RESTORE_OOB 3u
 struct bw_span {
     uint32_t offset, capacity;
     uint64_t data_offset, length;
@@ -302,6 +308,9 @@ struct bw_result {
      * never written (left with their old content). 0 means every block was
      * programmed; for skipbad this is simply the partition's bad-block count. */
     uint32_t restore_skipped;
+    /* BW_RESTORE_OOB only: spare bytes per page (64 or 128) the image carries.
+     * 0 for every other mode. Pages are (BW_PAGE_SIZE + restore_oob) apart. */
+    uint32_t restore_oob;
 };
 
 /* All offsets below are physical NAND byte offsets. These are NOT raw/OOB

@@ -119,7 +119,8 @@ static void state(struct server *s,int fd,int code) {
         if(s->task.restore) {
             append(&o,",\"restore\":{\"partition\":\"");append(&o,s->task.partition);
             append(&o,"\",\"mode\":\"");
-            append(&o,s->task.result.restore_mode==BW_RESTORE_PADBAD?"padbad":"skipbad");
+            append(&o,s->task.result.restore_mode==BW_RESTORE_PADBAD?"padbad":
+                     s->task.result.restore_mode==BW_RESTORE_SKIPBAD?"skipbad":"oob");
             append(&o,"\",\"skipped\":");number(&o,s->task.result.restore_skipped);
             append(&o,"}");
         }

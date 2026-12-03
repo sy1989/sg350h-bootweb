@@ -1384,7 +1384,7 @@ class SG350HRestoreTests(EngineHarness, unittest.TestCase):
         usercfg = next(p for p in stock if p["name"] == "usercfg")
         self.assertEqual((usercfg["offset"], usercfg["size"]), (0x4c00000, 0x800000))
         self.assertFalse(usercfg["raw"])
-        for name in ("boot", "others", "vid"):
+        for name in ("boot", "tags", "others", "vid"):
             self.assertTrue(next(p for p in stock if p["name"] == name)["raw"])
         for name in ("kernel0", "kernel1"):
             self.assertFalse(next(p for p in stock if p["name"] == name)["raw"])
@@ -1440,6 +1440,62 @@ class SG350HRestoreTests(EngineHarness, unittest.TestCase):
         self.assertEqual(nand.read(0x2200000 + 2 * es, es), blocks[1])     # compacted
         self.assertEqual(nand.read(0x2200000 + 3 * es, es), blocks[2])
         self.assertEqual(nand.read(0x2200000 + 4 * es, es), blocks[3])
+
+    def oob_image(self, blocks, oob=0x40, bad=()):
+        """Build a `nanddump --oob` style image: page data then spare, per page."""
+        out = bytearray()
+        for bi, blk in enumerate(blocks):
+            for page in range(0x20000 // 0x800):
+                out += blk[page * 0x800:(page + 1) * 0x800]
+                spare = bytearray(b"\xff" * oob)
+                if bi in bad and page == 0:
+                    spare[0] = 0x00          # factory bad-block marker
+                out += spare
+        return bytes(out)
+
+    def test_oob_dump_restores_data_and_reads_the_bad_markers_only(self):
+        es = 0x20000
+        blocks = [bytes([0xa0 + i]) * es for i in range(4)]
+        image = self.oob_image(blocks, bad={1})
+        result = self.validate(image, "env")
+        self.assertEqual(result.restore_mode, 3)   # BW_RESTORE_OOB
+        self.assertEqual(result.restore_oob, 0x40)
+        nand = self.nand()
+        nand.bad.add(0x180000 + es)
+        rc, err = self.execute_restore(image, result, nand)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(result.restore_skipped, 1)
+        self.assertEqual(nand.read(0x180000, es), blocks[0])
+        self.assertEqual(nand.read(0x180000 + 2 * es, es), blocks[2])
+        self.assertEqual(nand.read(0x180000 + 3 * es, es), blocks[3])
+
+    def test_oob_128_byte_spare_is_accepted(self):
+        es = 0x20000
+        image = self.oob_image([b"\x5a" * es] * 4, oob=0x80)
+        result = self.validate(image, "env")
+        self.assertEqual(result.restore_oob, 0x80)
+        nand = self.nand()
+        rc, err = self.execute_restore(image, result, nand)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(nand.read(0x180000, es), b"\x5a" * es)
+
+    def test_oob_marker_skips_a_block_the_chip_calls_good(self):
+        es = 0x20000
+        blocks = [bytes([0xb0 + i]) * es for i in range(4)]
+        image = self.oob_image(blocks, bad={2})
+        result = self.validate(image, "env")
+        nand = self.nand()
+        rc, err = self.execute_restore(image, result, nand)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(result.restore_skipped, 1)
+        self.assertEqual(nand.read(0x180000 + 2 * es, es), b"\xff" * es)  # erased, not written
+
+    def test_oob_lengths_must_cover_every_page(self):
+        es = 0x20000
+        image = self.oob_image([b"\xff" * es] * 4)
+        self.reject(image[:-64], "env", "not a whole-partition OOB dump")
+        self.reject(b"\xff" * (es * 4), "env", "OOB restore needs an image with", mode=3)
+        self.reject(image, "env", "exactly partition-sized", mode=1)
 
     def test_unknown_partition_and_foreign_layouts(self):
         self.reject(b"\xff" * 0x20000, "nope", "unknown partition name")
