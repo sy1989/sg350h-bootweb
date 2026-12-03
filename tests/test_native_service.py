@@ -532,8 +532,11 @@ class SG350HRestoreServiceTests(unittest.TestCase):
         boot = next(p for p in body["partitions"] if p["name"] == "boot")
         self.assertFalse(boot["writable"])
         self.assertEqual(boot["protected"], [{"offset": 0, "size": 0x180000}])
+        # Only the U-Boot code region is closed; others (which holds the
+        # running bootweb window) is an ordinary writable partition now.
         others = next(p for p in body["partitions"] if p["name"] == "others")
-        self.assertEqual(others["protected"], [{"offset": 0x100000, "size": 0x400000}])
+        self.assertTrue(others["writable"])
+        self.assertEqual(others["protected"], [])
 
     def test_layouts_lists_both_sg350h_tables(self):
         """The left column switches 原厂 / ZWRT without a page reload, so the

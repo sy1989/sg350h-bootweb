@@ -1109,7 +1109,7 @@ class HttpTests(unittest.TestCase):
             try:
                 code, page = request("GET", "/")
                 self.assertEqual(code, 200)
-                self.assertLessEqual(len(page), 49152)
+                self.assertLessEqual(len(page), 57344)
                 code, data = request("GET", "/api/state")
                 state = json.loads(data)
                 self.assertFalse(state["can_confirm"])
@@ -1884,17 +1884,16 @@ class SG350HRestoreTests(EngineHarness, unittest.TestCase):
         self.assertEqual(nand.events, [])
 
     def test_protected_spans_are_refused_before_touching_nand(self):
-        # "others" overlaps the bootweb window; "boot" overlaps the locked
-        # U-Boot code region. Both must be refused with zero flash events.
-        for partition, size, layout in (("others", 0x600000, "sg350h-stock"),
-                                        ("boot", 0x200000, "sg350h-stock")):
-            image = b"\x00" * size
-            result = self.validate(image, partition, layout=layout, mode=1)
-            nand = self.nand()
-            rc, err = self.execute_restore(image, result, nand, layout)
-            self.assertNotEqual(rc, 0)
-            self.assertIn("protected/overflowing target rejected", err)
-            self.assertEqual(nand.events, [])
+        # Only the vendor boot loader (0x0..0x180000) is closed now, so a full
+        # "boot" restore still overlaps it and must be refused with zero flash
+        # events. "others" no longer overlaps anything and is covered below.
+        image = b"\x00" * 0x200000
+        result = self.validate(image, "boot", layout="sg350h-stock", mode=1)
+        nand = self.nand()
+        rc, err = self.execute_restore(image, result, nand, "sg350h-stock")
+        self.assertNotEqual(rc, 0)
+        self.assertIn("protected/overflowing target rejected", err)
+        self.assertEqual(nand.events, [])
 
     def test_chunked_padbad_writes_only_its_slice(self):
         """One slice of a whole-flash dump: erase and write that block run only."""
@@ -1955,17 +1954,35 @@ class SG350HRestoreTests(EngineHarness, unittest.TestCase):
         self.assertTrue(zwrt["env"]["writable"])
         self.assertTrue(zwrt["kernel1"]["writable"])
         self.assertTrue(zwrt["tags"]["writable"])
-        self.assertFalse(zwrt["others"]["writable"])
-        self.assertEqual(zwrt["others"]["protected"], [{"offset": 0x100000, "size": 0x400000}])
+        # 2026-12-03: everything above 0x180000 is writable, including the
+        # window this service is installed in (it runs from RAM).
+        self.assertTrue(zwrt["others"]["writable"])
+        self.assertEqual(zwrt["others"]["protected"], [])
         stock = {p["name"]: p for p in self.core.partitions("sg350h-stock")}
-        self.assertFalse(stock["others"]["writable"])
+        self.assertTrue(stock["others"]["writable"])
+        self.assertTrue(stock["vid"]["writable"])
         self.assertTrue(stock["osgi0"]["writable"])
+        self.assertEqual(stock["boot"]["protected"], [{"offset": 0, "size": 0x180000}])
 
-    def test_chunk_inside_a_protected_block_fails_before_erasing(self):
-        """A hand-built slice must not reach the bootweb window either."""
+    def test_the_running_image_window_is_writable(self):
+        """Operator decision 2026-12-03: only 0x0..0x180000 stays closed, so a
+        slice at others+0x100000 (0x4300000, where this service lives on flash)
+        goes through. It is safe because the code executes from RAM; what the
+        operator loses is the page after the next boot, not the unit."""
         es = 0x20000
         image = b"\x33" * es
         result = self.validate(image, "others", mode=1, offset=0x100000)
+        nand = self.nand()
+        rc, err = self.execute_restore(image, result, nand)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(nand.read(0x4300000, 4), b"3333")
+
+    def test_a_slice_inside_the_uboot_code_is_refused(self):
+        """The one remaining hole: erasing the boot loader loses the only
+        on-flash writer, so even a single aligned block is rejected."""
+        es = 0x20000
+        image = b"\x33" * es
+        result = self.validate(image, "boot", mode=1, offset=0x20000)
         nand = self.nand()
         rc, err = self.execute_restore(image, result, nand)
         self.assertNotEqual(rc, 0)
@@ -2014,7 +2031,7 @@ class WholeFlashSliceTests(unittest.TestCase):
         self.assertEqual(out["kinds"]["pad"], {"oob": 0, "stride": 0x800})
         self.assertEqual(out["kinds"]["partition"], None)      # not a whole dump
         pad = out["pad"]
-        self.assertEqual(pad["total"], 0x10000000 - 0x180000 - 0x400000)
+        self.assertEqual(pad["total"], 0x10000000 - 0x180000)
         parts = {p["name"]: p for p in state["partitions"]}
         spans = []
         for q in pad["requests"]:
@@ -2027,8 +2044,6 @@ class WholeFlashSliceTests(unittest.TestCase):
             self.assertEqual(q["imgStart"], start)
             self.assertEqual(q["imgLen"], q["len"])
             self.assertFalse(start < 0x180000, "U-Boot code must never be planned")
-            self.assertFalse(start < 0x4700000 and start + q["len"] > 0x4300000,
-                             "bootweb window must never be planned")
             spans.append((start, start + q["len"]))
         spans.sort()
         for (a, b), (c, d) in zip(spans, spans[1:]):

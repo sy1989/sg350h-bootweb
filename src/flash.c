@@ -31,22 +31,28 @@ struct region {uint32_t offset,size;};
 static unsigned protected_regions(uint32_t layout,struct region r[4]) {
     if(layout==BW_LAYOUT_F7005) {r[0].offset=0;r[0].size=0x700000;return 1;}
     if(layout==BW_LAYOUT_SG350H||layout==BW_LAYOUT_SG350H_STOCK) {
-        /* SG350H write policy. Both layouts share the physical boot
-         * partition: the vendor U-Boot code (BTL + u-boot.bin, 0x0..0x180000)
-         * is LOCKED by default -- bricking it loses the only on-flash writer.
-         * The 512 KiB env block (0x180000..0x200000) stays writable: changing
-         * bootcmd to chain-load bootweb is the main reason to write the boot
-         * partition at all. A build may lift the U-Boot lock deliberately
-         * with -DBW_ALLOW_UBOOT_WRITE=1 (tools/build.py --allow-uboot-write).
-         * The running recovery image window inside "others" (0x4300000..
-         * 0x4700000) is protected in every configuration so bootweb cannot
-         * erase itself; the vendor tag/VID blocks and all system partitions
-         * stay writable. */
+        /* SG350H write policy (2026-12-03, operator decision): the ONLY
+         * standing protection is the vendor boot loader itself -- BTL +
+         * u-boot.bin at 0x0..0x180000, bricking it loses the only on-flash
+         * writer. Everything above it is writable: the 512 KiB env tail of
+         * "boot" (where bootcmd lives), "others" including the running
+         * bootweb window at 0x4300000, the parameter tags, the GN25L95
+         * calibration block and every system partition.
+         *
+         * The recovery image window used to be protected so that bootweb could
+         * not erase itself. Writing it is in fact safe: the service executes
+         * from RAM at 0x93000000, so its flash copy is plain data. What it
+         * costs is the page itself -- a whole-dump restore puts the backup's
+         * bytes back at 0x4300000, and bootweb has to be reinstalled after
+         * that. The bootcmd chain ends with the vendor command, so the unit
+         * still starts instead of bricking.
+         * A build may lift the U-Boot lock deliberately with
+         * -DBW_ALLOW_UBOOT_WRITE=1 (tools/build.py --allow-uboot-write). */
         unsigned n=0;
 #if !BW_ALLOW_UBOOT_WRITE
         r[n].offset=0;r[n].size=BW_ENV_SG350H_OFFSET;n++;
 #endif
-        r[n].offset=BW_SG350H_BOOTWEB_OFFSET;r[n].size=BW_SG350H_BOOTWEB_SIZE;n++;
+        (void)n;
         return n;
     }
     r[0].offset=0;r[0].size=0x300000;

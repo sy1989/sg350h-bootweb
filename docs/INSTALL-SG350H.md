@@ -70,14 +70,14 @@ python tools/mk_sg350h_img.py            # -> out/bootweb-sg350h.img
 |---|---|---|---|
 | BTL + U-Boot 代码 | 0x0..0x180000 | **锁定** | 刷坏它就失去唯一的写入器 |
 | env（含 bootcmd） | 0x180000..0x200000 | 可写* | 改 bootcmd 是写 boot 分区的主要目的 |
-| bootweb 自身窗口 | 0x4300000..0x4700000 | **锁定** | 防止恢复镜像擦掉自己 |
+| bootweb 自身窗口 | 0x4300000..0x4700000 | 可写* | 服务从 RAM 运行；覆盖后重启就回不到本页，需重刷 |
 | 其余分区 | — | 可写* | kernel0/kernel1/osgi/usercfg/… |
 
 \* 「可写」指校验层不阻止。写版固件（`--vendor-write`）已通过发现式擦写路径实现这些分区的裸分区恢复、bootcmd 编辑与重建 UBI；只读版（`--vendor-ram`）只做校验与读。
 
 页面恢复时这些范围是**按分区**发布给浏览器的（`/api/state` 的 `partitions[].writable` 与
 `protected`）：整片 dump 被切成 ≤16 MiB 的片，`boot` 只会排它尾部 512 KiB（即 `env`），
-`others` 只排首位各 1 MiB，中间 4 MiB 的 bootweb 窗口一块都不碰。含保护区的整段请求在擦除前被拒绝，
+`others` 整段 6 MiB 都可写，包括 0x4300000 处的 bootweb。只有含 U-Boot 代码区的请求在擦除前被拒绝，
 不会写一半再失败。
 
 每张分区卡片带勾选框：选中整片 dump 时未锁定分区自动全勾；灰显分区的「解锁」和「一键解锁（不勾选）」
@@ -199,7 +199,7 @@ bootm 0x93000000; <原命令>`，确认后写入——否则下次开机跑的�
 | `out/bootweb-sg350h.img` | `tools/build.py --zig ... --sg350h --vendor-ram` | 无（全只读） | 评估/只读探针 |
 | `out/bootweb-sg350h-upgrade.img` | 同上 + `--vendor-write` | bootweb 窗口 + 裸分区恢复（受保护表限制） | 日常使用，支持网页自升级与分区恢复 |
 
-`--vendor-write` 打开擦/写回调后，SG350H 有两条独立的写路径：**自升级**只碰 0x4300000..0x4700000；**裸分区恢复**（`/api/upload/restore/...`）按分区写，但被 `allowed()` 挡在 U-Boot 代码区（0x0..0x180000）和运行中的 bootweb 窗口之外。整包 `bw_execute()` 对两种 SG350H 布局仍然一律拒绝。擦/写入口来自运行时发现的 `mtd->_erase`(0x70)/`_write_oob`(0xa0)，指针只做了映像范围校验——**首次自升级请接好串口**，万一写 ABI 偏移不符，暂存槽会先失败、运行槽不受影响。
+`--vendor-write` 打开擦/写回调后，SG350H 有两条独立的写路径：**自升级**只碰 0x4300000..0x4700000；**裸分区恢复**（`/api/upload/restore/...`）按分区写，只被 `allowed()` 挡在 U-Boot 代码区（0x0..0x180000）之外。整包 `bw_execute()` 对两种 SG350H 布局仍然一律拒绝。擦/写入口来自运行时发现的 `mtd->_erase`(0x70)/`_write_oob`(0xa0)，指针只做了映像范围校验——**首次自升级请接好串口**，万一写 ABI 偏移不符，暂存槽会先失败、运行槽不受影响。
 
 自升级流程（POST /api/upgrade，网页「bootweb 自升级」控件）：
 

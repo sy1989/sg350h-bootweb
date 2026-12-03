@@ -74,10 +74,10 @@ class SparseNand:
     def writable(self, off, size):
         if self.sg350h:
             if self.sg350h_restore:
-                # env (0x180000) onwards, minus the bootweb window
-                if off < 0x180000:
-                    return False
-                return not (off < 0x4700000 and off + size > 0x4300000)
+                # env (0x180000) onwards; only the U-Boot code region is
+                # closed (protected_regions()). The bootweb window is a plain
+                # writable span now: the service runs from RAM.
+                return off >= 0x180000
             return 0x4300000 <= off and off + size <= 0x4700000  # bootweb window
         if self.f7005:
             return (0x700000 <= off and off + size <= 0x1700000 or

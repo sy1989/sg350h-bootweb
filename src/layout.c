@@ -65,8 +65,8 @@ static const struct bw_layout_info table[BW_LAYOUT_COUNT] = {
      * dtb_offset 0: the stock DTB lives inside the kernel0 FIT.
      * write_floor 0: the operator decision for this board is that every
      * partition may be rewritten, including the BTL/U-Boot body and the env;
-     * the only standing protection is the bootweb window inside "others",
-     * enforced by protected_regions(). Root is not one span (the system is
+     * the only standing protection is the vendor boot loader region
+     * 0x0..0x180000, enforced by protected_regions(). Root is not one span (the system is
      * spread over osgi0/osgi1/plugin_data), so root_capacity stays 0 and no
      * root writer exists yet. */
     {BW_LAYOUT_SG350H_STOCK, BW_SG350H_BOOT_OFFSET, 0x20000u, BW_BASE_SG350H,
@@ -97,9 +97,11 @@ const struct bw_layout_info *bw_layout_info(uint32_t layout) {
  * block inside kernel1 does not make the slot unrestorable).
  * "env" is not a DT partition: it is the writable 512 KiB sub-range of boot
  * and the main reason to restore anything in the boot partition at all
- * (bootcmd changes). Restoring "others" or "boot" still cannot reach the
- * bootweb window or the locked U-Boot code region: allowed() rejects those
- * spans at execute time. */
+ * (bootcmd changes). Restoring "others" also rewrites 0x4300000, where this
+ * very service lives on flash: the code runs from RAM, so the write is safe,
+ * but the next boot starts the restored bytes instead of bootweb -- see
+ * docs/SAFETY-AND-FORMATS.md. Only the U-Boot code region 0x0..0x180000 is
+ * refused by allowed() at execute time. */
 static const struct bw_partition sg350h_parts[] = {
     {"boot", BW_SG350H_BOOT_OFFSET, BW_SG350H_BOOT_SIZE, BW_PART_RAW_ADDR},
     {"env", BW_ENV_SG350H_OFFSET, BW_ENV_SG350H_SIZE, 0},

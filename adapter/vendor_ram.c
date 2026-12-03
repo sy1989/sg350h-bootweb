@@ -257,9 +257,10 @@ typedef void (*bw_do_reset_fn)(void *cmdtp, int flag, int argc,
  * "others"), so the backstop here is the single rule "nothing below 0x180000":
  * 0x0..0x180000 carries the BTL and u-boot.bin, the only on-flash writer this
  * board has, and losing it needs the TTL recovery procedure. Per-partition
- * protection -- including the bootweb slot 0x4300000..0x4700000, which no
- * package or single-partition restore may ever erase -- lives in
- * protected_regions() in src/flash.c and is re-checked before every erase.
+ * protection -- the bootweb slot 0x4300000..0x4700000 is an ordinary writable
+ * span now, because the service runs from RAM and can rewrite its own flash
+ * copy -- lives in protected_regions() in src/flash.c and is re-checked before
+ * every erase.
  * The erase/page-write entries come from the discovered mtd_info (validated by
  * the BTL fingerprint gate through the read path); bw_execute() still refuses
  * both SG350H layouts outright, so the package writer cannot reach any of

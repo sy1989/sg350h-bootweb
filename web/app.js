@@ -7,6 +7,16 @@ function applyTheme(mode){const dark=mode==='dark'||(mode!=='light'&&!matchMedia
 let savedTheme=null;try{savedTheme=localStorage.getItem(themeKey);}catch(e){}
 applyTheme(savedTheme);
 $('theme').onclick=()=>{const next=document.documentElement.dataset.theme==='light'?'dark':'light';try{localStorage.setItem(themeKey,next);}catch(e){}applyTheme(next);};
+/* Basic view hides the partition cards. On the vendor table the whole-dump
+ * restore already covers every partition (U-Boot code excluded), and on ZWRT
+ * there is exactly one system partition to write (kernel1) plus the UBI
+ * rebuild -- fifteen identical cards were noise, not information. 高级模式
+ * brings the per-partition cards back for a single kernel/usercfg/plugin
+ * image; the choice is remembered per browser. */
+const advKey='bootweb-advanced';let advanced=false;try{advanced=localStorage.getItem(advKey)==='1';}catch(e){}
+$('advMode').checked=advanced;
+$('advMode').onchange=()=>{advanced=$('advMode').checked;try{localStorage.setItem(advKey,advanced?'1':'0');}catch(e){}
+drawnSig='';drawParts(true);detectWhole();buttons();};
 const layoutNote=v=>v.layout==='f7005'?'（u-boot/others/parameter tags/kernel/ubi）':v.layout==='d840n-ubi'?'（boot/bootweb/kernel/dtb/ubi）':v.layout==='sg350h'||v.layout==='sg350h-stock'?'（左侧可切原厂/ZWRT 两张表）':'';
 const mb=n=>Math.round(n/1048576);
 const isSG=()=>state&&(state.layout==='sg350h'||state.layout==='sg350h-stock');
@@ -33,39 +43,46 @@ let tables=null,tableTried=false,tableId='',drawnSig='',cards=[],opened={},check
 let envTried=false,autoKey='',lastPhase='',missLogged=false;
 const tableParts=()=>{const id=tableId||runningTable();const t=tables&&tables.find(x=>x.id===id);
 return t?t.partitions:((state&&state.partitions)||[]);};
+/* What the current mode puts on screen: ZWRT keeps kernel1 (the system slot),
+ * the vendor table keeps nothing but the whole-dump block. */
+const BASIC={stock:[],zwrt:['kernel1']};
+const visibleParts=()=>{if(advanced)return tableParts();
+const list=BASIC[tableNow()]||[];return tableParts().filter(p=>list.indexOf(p.name)>=0);};
 function fillTableSel(){const s=$('ptable'),cur=tableId;while(s.firstChild)s.removeChild(s.firstChild);
 const o=document.createElement('option');o.value='';o.textContent='跟随设备当前布局';s.appendChild(o);
 for(const t of tables||[]){const x=document.createElement('option');x.value=t.id;
 x.textContent=t.id==='stock'?'原厂 14 分区表':'ZWRT 7 分区表（concat UBI）';s.appendChild(x);}
 if(cur&&[...s.options].some(o=>o.value===cur))s.value=cur;}
 async function loadTables(){tableTried=true;try{const r=await fetch('/api/layouts',{cache:'no-store'});if(!r.ok)throw Error('HTTP '+r.status);tables=(await r.json()).tables||[];fillTableSel();}catch(e){log('分区表列表不可用：'+e.message);}}
-/* Partitions the operator must unlock first. boot holds the U-Boot code and
- * env, others holds the running bootweb window, tags/vid are per-unit vendor
- * data read at fixed offsets -- a wrong write there is not recoverable by
- * re-flashing the same file. The device still refuses the protected blocks
- * themselves even after unlocking; this gate is about the rest of the span. */
-const LOCK={boot:'含 U-Boot 代码区（0x0–0x180000）与 env，写坏只能串口救砖',
-            others:'含正在运行的 bootweb 窗口（0x4300000–0x4700000）',
-            tags:'原厂 jffs2 参数，按固定偏移读取，写错移位',
-            vid:'光模块校准数据，每台不同，写错丢失校准'};
+/* Partitions the operator must unlock first. Only "boot" is left: it holds the
+ * U-Boot code (0x0..0x180000) that the device refuses in every configuration,
+ * so the rest of that span (the env block) still needs an explicit unlock.
+ * Everything else -- others incl. the running bootweb window, tags, vid, all
+ * system partitions -- is writable without a gate (operator decision
+ * 2026-12-03); the per-device data in tags/vid is called out in the
+ * whole-restore confirmation instead. */
+const LOCK={boot:'含 U-Boot 代码区（0x0–0x180000），写坏只能串口救砖'};
 const lockWhy=p=>LOCK[p.name]||(!p.writable?'含受保护块':'');
 const locked=p=>!opened[p.name]&&!!lockWhy(p);
-function unlock(p){if(!confirm('危险操作：'+p.name+' 属于受保护分区。\n'+lockWhy(p)+'。\n\n解锁后设备仍会拒绝写受保护块（U-Boot 代码区、bootweb 窗口），但其余内容写错可能导致无法开机，只能靠串口救砖。\n\n确认解锁本次会话？'))return;
+function unlock(p){if(!confirm('危险操作：'+p.name+' 属于受保护分区。\n'+lockWhy(p)+'。\n\n解锁后设备仍会拒绝写 U-Boot 代码区（0x0–0x180000），但这段其余内容写错可能导致无法开机，只能靠串口救砖。\n\n确认解锁本次会话？'))return;
 opened[p.name]=1;checked[p.name]=false;log('已解锁 '+p.name+'（未勾选）：仅本次页面会话有效');drawParts(true);}
 /* Unlocking is a view gate, not a selection: after this the operator still has
  * to tick the partition, so a stray "unlock all" can never queue a write. */
 function unlockAll(){const list=tableParts().filter(p=>locked(p));
 if(!list.length)return log('没有需要解锁的分区');
-if(!confirm('危险操作：将解锁 '+list.length+' 个受保护分区：'+list.map(p=>p.name).join('、')+'。\n\n解锁不会勾选它们；只有勾选后「一键恢复」才会写入。设备仍会拒绝保护区内的块（U-Boot 代码区、bootweb 窗口）。\n\n确认解锁本次会话？'))return;
+if(!confirm('危险操作：将解锁 '+list.length+' 个受保护分区：'+list.map(p=>p.name).join('、')+'。\n\n解锁不会勾选它们；只有勾选后「一键恢复」才会写入。设备仍会拒绝 U-Boot 代码区（0x0–0x180000）。\n\n确认解锁本次会话？'))return;
 for(const p of list){opened[p.name]=1;checked[p.name]=false;}
 log('已解锁 '+list.length+' 个分区（未勾选）');drawParts(true);}
 function cardPick(c){const f=c.file.files[0];if(!f){c.note.textContent='';c.note.className='pd';buttons();return;}
 const k=BWCore.fileKind(f.size,c.p,geom(),Math.min((state&&state.upload_capacity)||16*1024*1024,maxUpload));c.kind=k;
 c.note.textContent=f.name+' · '+(f.size/1048576).toFixed(2)+' MiB — '+k.note;c.note.className='pd '+(k.ok?'good':'bad');buttons();}
-function drawParts(force){const parts=tableParts();const id=tableId||runningTable();
-const sig=id+'|'+parts.map(p=>p.name+(opened[p.name]?'+':'')).join(',');
+function drawParts(force){const parts=visibleParts();const id=tableId||runningTable();
+const sig=id+'|'+(advanced?'adv':'basic')+'|'+parts.map(p=>p.name+(opened[p.name]?'+':'')).join(',');
 if(!force&&sig===drawnSig)return;drawnSig=sig;
 const box=$('cards'),nav=$('pnav');box.textContent='';nav.textContent='';cards=[];
+nav.hidden=!parts.length;
+/* Basic view has nothing else in this section: open the block it does show. */
+if(!advanced&&wholeVisible())$('wholeBox').open=true;
 $('pnote').textContent=id?(id===runningTable()?'与设备当前运行的分区表一致。':'与设备当前运行的分区表不同：写入按此表校验；两张表物理重叠（原厂 kernel0 = ubiconcat0，usercfg…plugin = ubiconcat1）。'):'';
 for(const p of parts){const lock=locked(p),el=document.createElement('div'),ph=document.createElement('div');
 const pick=document.createElement('input'),b=document.createElement('b'),sz=document.createElement('span');
@@ -75,6 +92,7 @@ el.id='pc-'+p.name;el.className='pc'+(lock?' locked':'');
 ph.className='ph';pick.type='checkbox';pick.className='pick';pick.disabled=lock;
 pick.checked=!lock&&(checked[p.name]!==undefined?checked[p.name]:!!whole);
 pick.setAttribute('aria-label','选择 '+p.name+' 参与一键恢复');
+pick.hidden=!advanced;   /* ticking only exists with the bulk row */
 pick.onchange=e=>{checked[p.name]=e.target.checked;buttons();};
 pick.onclick=e=>e.stopPropagation();
 b.textContent=p.name;sz.className='sz';
@@ -107,7 +125,7 @@ let n=0;for(const c of cards){if(c.el.classList.contains('locked'))continue;
 checked[c.p.name]=true;if(c.pick)c.pick.checked=true;n++;}
 $('bulkNote').textContent='整片备份已自动勾选 '+n+' 个可写分区';buttons();}
 function detectWhole(){const f=$('rfile').files[0];whole=f&&wholeVisible()?wholeKind(f.size):null;
-$('wholeBox').open=!!(f&&wholeVisible());
+if(f&&wholeVisible())$('wholeBox').open=true;
 if(!f){$('wsum').textContent='';autoKey='';buttons();return;}
 if(!wholeVisible()){$('wsum').textContent='整片备份是原厂 14 分区表的照片，当前表不是原厂表：先在上面切到「原厂 14 分区表」，或改用分区卡片逐个恢复（ZWRT 还可以用下面的「重建 UBI」）。';autoKey='';buttons();return;}
 if(!whole){$('wsum').textContent='不是整片备份（'+f.size+' 字节）：单分区文件请在上方对应分区卡片里上传。';autoKey='';buttons();return;}
@@ -127,6 +145,14 @@ const bootcmdMissing=()=>!!(state&&state.bootcmd&&state.bootcmd.checked&&!state.
 function buttons(){const ready=state&&state.state==='ready';const canUpg=state&&state.can_upgrade&&isSG();
 const rIdle=state&&['idle','success','failed'].includes(state.state);
 const picked=cards.filter(c=>c.pick&&c.pick.checked&&!c.pick.disabled);
+/* Basic view: no cards, so the only restore entry is the whole-dump button,
+ * and it must not be pressable before a dump is actually recognised. */
+$('cards').classList.toggle('hidden',!cards.length);
+$('bulkRow').classList.toggle('hidden',!advanced);
+$('cardHint').classList.toggle('hidden',!advanced);
+$('restoreWholeBtn').classList.toggle('hidden',advanced);
+$('restoreWholeBtn').disabled=sending||!rIdle||!whole;
+$('wholeNote').textContent=advanced?'':(whole?'已识别：写回 '+(tableParts().length-1)+' 个分区':'选好文件后按钮才可用');
 $('unlockAll').disabled=sending||!isSG()||!cards.some(c=>c.el.classList.contains('locked'));
 $('restoreAll').disabled=sending||!rIdle||!picked.length;
 $('bulkNote').textContent=picked.length?'已勾选 '+picked.length+' 个分区':'勾选分区后可一键恢复';
@@ -135,6 +161,7 @@ $('bootcmdWrite').disabled=sending||!state||!state.can_env;
 $('wholeBox').classList.toggle('hidden',!wholeVisible());
 if(!wholeVisible()&&whole){whole=null;autoKey='';$('wsum').textContent='';}
 $('ubiBox').classList.toggle('hidden',!ubiVisible());$('ubiReset').disabled=sending||!state||!state.can_ubi||!rIdle;
+if(!advanced&&ubiVisible())$('ubiBox').open=true;
 $('ubiNote').textContent=ubiVisible()&&state&&!state.can_ubi?'当前构建不能写（RAM 版），请用 --vendor-write 版本':(state&&state.ubi_skipped?'上次跳过 '+state.ubi_skipped+' 个坏块':'');
 for(const c of cards){const lock=c.el.classList.contains('locked');
  if(c.p.name==='env'){c.btn.disabled=sending||!state||!state.can_env;continue;}
@@ -211,7 +238,9 @@ const plan=buildPlan([p],whole,true,file.size);
 if(!plan.length)throw Error(p.name+'：全部落在受保护区间，未写入');
 await runPlan(plan,file,prefix);}
 async function restoreOne(c){const file=c.file&&c.file.files[0];
-if(!file)return restoreWhole(c);return restoreFile(c,file);}
+if(file)return restoreFile(c,file);
+if(wholeVisible()&&whole)return restoreWhole(c);
+throw Error(c.p.name+' 没有镜像：请在该分区卡片里选择文件'+(wholeVisible()?'，或先选整片备份':''));}
 async function restoreFile(c,file){const p=c.p;
 const g=geom(),cap=Math.min((state&&state.upload_capacity)||16*1024*1024,maxUpload);
 const k=BWCore.fileKind(file.size,p,g,cap),pick=c.mode.value,mode=pick||k.mode;
@@ -267,6 +296,27 @@ try{for(let i=0;i<parts.length;i++){const c=parts[i];$('status').textContent='�
 catch(e){log('一键恢复停止：'+e.message+'（已完成的保持，未开始的未动）');}
 sending=false;buttons();refresh();}
 $('restoreAll').onclick=restoreAll;$('unlockAll').onclick=unlockAll;
+/* Basic view: the whole dump IS the operation -- no ticking and no cards.
+ * Order is the vendor table's offset order; `env` is skipped because the
+ * `boot` span already covers its 512 KiB tail; the U-Boot code region simply
+ * produces no slices and is reported as skipped. */
+async function restoreWholeAll(){const file=$('rfile').files[0];
+if(!wholeVisible())return log('整片备份只按原厂 14 分区表切片：请先把左侧切到「原厂 14 分区表」');
+if(!file||!whole)return log('请先选择整片备份文件');
+const list=tableParts().filter(p=>p.name!=='env');
+const prefix=(tableId&&tableId!==runningTable())?tableId+'/':'';
+if(!confirm('恢复整片备份：按原厂 14 分区表写回 '+list.length+' 个分区，U-Boot 代码区（0x0–0x180000）除外。\n\n会覆盖 kernel0/kernel1/usercfg/…/plugin、parameter tags 与 VID 校准块（每机不同），0x4300000 处的 bootweb 也会被还原成备份里的内容——完成后要重新刷 bootweb 才能再进本页。\n\n任一分区失败即停止，已完成的不回滚。确认继续？'))return;
+sending=true;buttons();
+try{for(let i=0;i<list.length;i++){const p=list[i];
+ $('status').textContent='整片恢复 '+(i+1)+'/'+list.length+'：'+p.name;
+ const plan=buildPlan([p],whole,true,file.size);
+ if(!plan.length){log(p.name+'：全部落在 U-Boot 代码区，跳过');continue;}
+ await runPlan(plan,file,prefix);
+ log('已完成 '+p.name+'（'+(i+1)+'/'+list.length+'）');}
+ log('整片恢复结束：共 '+list.length+' 个分区。重启后需要重新安装 bootweb。');}
+catch(e){log('整片恢复停止：'+e.message+'（已完成的保持，未开始的未动）');}
+sending=false;buttons();refresh();}
+$('restoreWholeBtn').onclick=restoreWholeAll;
 async function loadBootcmd(){if(!isSG())return;
 try{const r=await fetch('/api/bootcmd',{cache:'no-store'});const v=await r.json();
  if(!r.ok)throw Error(v.error||('HTTP '+r.status));
