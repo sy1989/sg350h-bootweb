@@ -284,11 +284,38 @@ fw_printenv bootcmd
 不装包也能看，直接读 flash 里 env 开头 2 KiB：
 
 ```
-dd if=/dev/mtd0 bs=1024 skip=384 count=2 2>/dev/null | tr '\0' '\n' | head -40
+dd if=/dev/mtd0 bs=1024 skip=1536 count=2 2>/dev/null | tr '\0' '\n' | head -40
 ```
 
-`0x180000/1024 = 384`，`mtd0` 是 `boot` 分区（编号以 `/proc/mtd` 为准）。env 单副本 512 KiB，开头 4 字节 CRC，
-后面就是 `key=value` 用 NUL 隔开的序列，`tr '\0' '\n'` 就能逐行看；bootcmd 通常在最前面几只。
+`0x180000/1024 = 1536`（不是 384，384 KiB 只是 0x60000，落在 u-boot.bin 中间），`mtd0` 是 `boot` 分区
+（编号以 `/proc/mtd` 为准）。env 单副本 512 KiB，开头 4 字节 CRC，后面就是 `key=value` 用 NUL 隔开的序列，
+`tr '\0' '\n'` 就能逐行看；bootcmd 通常在最前面几只。
+
+先看头部 16 字节对位，比读整段可靠：`baudrate` 是第一条变量，所以 `0x180000` 必然是
+
+```
+cb 32 12 8f 62 61 75 64 72 61 74 65 3d 31 31 35     .2..baudrate=115
+```
+
+即 4 字节小端 CRC（本机 `0x8f1232cb`，校验范围 `0x180004..0x200000`，含尾部 0x00 填充）+ `baudrate=115200`。
+不是这个形状就说明读错了位置：`mtd -p` 走的是带 OOB 的原始读，文字会被 64 字节 spare 区插花，看着像指令乱码。
+
+### 别把 u-boot.bin 里的字符串当成第二份 env
+
+按 128 KiB 块扫 `bootcmd|ethaddr|mtdparts|baudrate` 会命中三块，只有最后一块是真的：
+
+| 块 | 实际偏移 | 内容 |
+| --- | --- | --- |
+| 0x80000 | 0x8D3C8 | u-boot.bin 里编译进去的**默认 env**（`bootcmd=zxboot`、`baudrate`、`ipaddr`、`serverip`，无 `ethaddr`） |
+| 0xA0000 | 0x95300 | u-boot 命令帮助字符串（`bootcmd` 命令名、`No CLI available`） |
+| 0x180000 | 0x18009A | 真正的 env 里的 `bootcmd=zxboot` |
+
+区分方法：u-boot.bin 只占 `0x20000..0x0E0000`（上面全是 0xFF），所以 0x80000/0xA0000 在代码段中间；
+真 env 在 `0x180000`。另外 env CRC 只对 `0x180000` 这一块按 512 KiB 算法算得上，对 0x10000/0x20000 等
+长度都对不上——`bw_env_set()` 用的就是这个长度，不用改。
+
+顺带一个兜底：那份内置默认 env 的 `bootcmd` 也是 `zxboot`，所以就算把 env 写成坏 CRC，U-Boot 仍会退回
+默认 env 启动原厂系统（代价是默认 env 没有 `ethaddr`，网口 MAC 会变成随机值）。
 
 ### 一个不要用的口子
 
