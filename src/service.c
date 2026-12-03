@@ -56,7 +56,7 @@ static void env_state(struct server *s,struct output *o) {
 }
 static void state(struct server *s,int fd,int code) {
     static const char *states[]={"idle","receiving","validating","ready","queued","writing","success","failed","cancelled"};
-    static const char *layouts[]={"d840n-ubi","f7005","sg350h"};
+    static const char *layouts[]={"d840n-ubi","f7005","sg350h","sg350h-stock"};
     struct output o;unsigned i;const struct bw_layout_info *li;bw_zero(&o,sizeof(o));
     /* Report the board actually detected at runtime, not the compile-time
      * default: an F7005 build used to claim skyworth_sk-d840n here, which made
@@ -195,7 +195,11 @@ int bw_serve(struct bw_platform *p) {
          /* SG350H keeps its DTB inside the kernel1 FIT, so there is no
           * standalone DTB slot to probe yet: the build names the layout
           * (layout 2) and every write stays locked. */
-         if(p->layout!=BW_LAYOUT_SG350H)return -1;
+         /* The same RAM image must serve a unit still running the vendor
+          * firmware and one already converted to ZWRT: both tables are the
+          * SG350H flash, only the partition names differ. Every write stays
+          * locked in this build either way. */
+         if(p->layout!=BW_LAYOUT_SG350H&&p->layout!=BW_LAYOUT_SG350H_STOCK)return -1;
 #else
          return -1;
 #endif
@@ -224,7 +228,7 @@ int bw_serve(struct bw_platform *p) {
         char env_error[BW_ERROR_SIZE];env_error[0]=0;
         s.env_known=!bw_env_check_at(&s.writer,BW_ENV_F7005_OFFSET,p->scratch,
                                      p->scratch_capacity,&s.env,0,env_error);
-    } else if(p->layout==BW_LAYOUT_SG350H) {
+    } else if(p->layout==BW_LAYOUT_SG350H||p->layout==BW_LAYOUT_SG350H_STOCK) {
         /* The SG350H env is 512 KiB at 0x180000 with the CRC over the whole
          * block and no envver. bw_env_check_at() only knows the 128 KiB D840N
          * block, so neither its verdict nor its repair template applies here;

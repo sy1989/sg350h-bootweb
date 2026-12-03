@@ -31,6 +31,16 @@ static unsigned protected_regions(uint32_t layout,struct region r[4]) {
         r[3].offset=BW_SG350H_VID_OFFSET;r[3].size=BW_SG350H_VID_SIZE;
         return 4;
     }
+    if(layout==BW_LAYOUT_SG350H_STOCK) {
+        /* Operator decision for the vendor layout: every partition may be
+         * rewritten, including BTL/U-Boot and the 512 KiB env. The one thing
+         * that must survive is the running recovery image, which lives in the
+         * unused tail of "others"; the rest of that partition (the
+         * BootImageNum tag block) stays writable so a restore can repoint the
+         * boot slot. */
+        r[0].offset=BW_SG350H_BOOTWEB_OFFSET;r[0].size=BW_SG350H_BOOTWEB_SIZE;
+        return 1;
+    }
     r[0].offset=0;r[0].size=0x300000;
     return 1;
 }
@@ -67,6 +77,8 @@ int bw_execute(const void *v,size_t n,const char *base,uint32_t layout,const str
      * needs a PEB mapper across two physical ranges separated by kernel1. */
     if(layout==BW_LAYOUT_SG350H)
         return bw_fail(error,"SG350H layout is validation-only; the concat UBI writer is not implemented");
+    if(layout==BW_LAYOUT_SG350H_STOCK)
+        return bw_fail(error,"SG350H vendor layout is validation-only; the 14-partition restore writer is not implemented");
     if(!(p->capabilities&BW_CAP_NATIVE_LAYOUT))
         return bw_fail(error,"native layout gate is locked");
     if(bw_validate_runtime(data,n,layout,&r,error))return -1;

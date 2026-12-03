@@ -25,6 +25,35 @@ SG350H_PARTS = [("boot", 0x0, 0x200000, True),
                 ("ubiconcat1", 0x4c00000, 0xb300000, False),
                 ("GN25L95_datas", 0xff00000, 0x100000, True)]
 SG350H_UBI = 0xd300000
+# Stock (vendor firmware) 256 MiB table, byte for byte from the vendor env
+# mtdparts variable and /part@256 in the stock kernel0 DTB. "whole" is the
+# aggregate node and is never a write target. Device order is the vendor
+# order, which is NOT ascending by offset.
+SG350H_STOCK_PARTS = [("whole", 0x0, 0x10000000),
+                      ("boot", 0x0, 0x200000),
+                      ("parameter tags", 0x4800000, 0x400000),
+                      ("kernel0", 0x200000, 0x2000000),
+                      ("middleware", 0x5400000, 0x400000),
+                      ("usercfg", 0x4c00000, 0x800000),
+                      ("kernel1", 0x2200000, 0x2000000),
+                      ("others", 0x4200000, 0x600000),
+                      ("wlan", 0x5800000, 0x400000),
+                      ("phoneapp0", 0x5c00000, 0x200000),
+                      ("osgi0", 0x6000000, 0x1e00000),
+                      ("plugin_data", 0x9c00000, 0x6300000),
+                      ("osgi1", 0x7e00000, 0x1e00000),
+                      ("phoneapp1", 0x5e00000, 0x200000),
+                      ("GN25L95_datas", 0xff00000, 0x100000)]
+# The 128 MiB SKU sibling table (9 nodes); recognised but not validated.
+SG350H_STOCK_PARTS_128 = [("whole", 0x0, 0x8000000),
+                          ("boot", 0x0, 0x200000),
+                          ("parameter tags", 0x7500000, 0x300000),
+                          ("kernel0", 0x200000, 0x3200000),
+                          ("kernel1", 0x3400000, 0x3200000),
+                          ("usercfg", 0x6600000, 0xa00000),
+                          ("others", 0x7000000, 0x100000),
+                          ("wlan", 0x7100000, 0x400000),
+                          ("GN25L95_datas", 0x7c00000, 0x400000)]
 # whole-flash child first, then the third-party 5-partition table; DT order is
 # the /dev/mtdN numbering, exactly as zx279133-zte-f7005mv3.dts declares it.
 # The env stays at 0x280000 but is not a node; bootweb lives in the last
@@ -256,6 +285,61 @@ def fdt_sg350h(*, board="star,sg350h", bootargs=None, changes=None, labels=None,
                         56 + len(tree), 40, 17, 16, 0, len(strings), len(tree)) + bytes(16) + tree + strings)
 
 
+def fdt_sg350h_stock(*, board="zte,133", changes=None, labels=None,
+                     tables=1, sibling_128=True, drop_dynamic=False):
+    """Vendor (stock firmware) SG350H DTB: the flash map is published as a
+    `dynamic-partitions` container under the NAND controller, pointing by
+    phandle at /part@256 (whole + 14 partitions) and, optionally, the 128 MiB
+    /part@128 sibling. Node names are not stable across vendor drops, so the
+    validator selects the 256 MiB table by its `whole` reg size."""
+    strings = bytearray()
+    offsets = {}
+
+    def prop(name, value):
+        if name not in offsets:
+            offsets[name] = len(strings)
+            strings.extend(name.encode() + b"\0")
+        return struct.pack(">III", 3, len(value), offsets[name]) + value + bytes(-len(value) % 4)
+
+    def node(name, properties, children=()):
+        text = name.encode() + b"\0"
+        return (struct.pack(">I", 1) + text + bytes(-len(text) % 4) +
+                b"".join(prop(*p) for p in properties.items()) +
+                b"".join(children) + struct.pack(">I", 2))
+
+    def table(name, phandle, parts):
+        kids = []
+        for label, off, size in parts:
+            off, size = (changes or {}).get(label, (off, size))
+            # The vendor DTB names partition nodes after their label (e.g.
+            # partition@boot), not the offset: whole and boot both start at 0,
+            # and duplicate node paths would trip the duplicate-property gate.
+            kids.append(node("partition@" + label.replace(" ", ""), {
+                "label": (labels or {}).get(label, label).encode() + b"\0",
+                "reg": struct.pack(">II", off, size)}))
+        return node(name, {"phandle": struct.pack(">I", phandle),
+                           "#address-cells": struct.pack(">I", 1),
+                           "#size-cells": struct.pack(">I", 1)}, kids)
+
+    containers = []
+    if not drop_dynamic:
+        for name in ("partitions", "partitions")[:max(1, tables)]:
+            containers.append(node(name, {
+                "compatible": b"dynamic-partitions\0",
+                "partitions": struct.pack(">II", 0x30, 0x31),
+                "partition-names": b"256MiB\000128MiB\0"}))
+    nand = node("nand@01000000", {}, containers)
+    nodes = [node("aliases", {"serial0": b"/soc/serial@10d0d000\0"}),
+             node("soc", {}, [nand]),
+             table("part@256", 0x30, SG350H_STOCK_PARTS)]
+    if sibling_128:
+        nodes.append(table("part@128", 0x31, SG350H_STOCK_PARTS_128))
+    tree = node("", {"compatible": board.encode() + b"\0zte,zx279133\0"}, nodes)
+    tree += struct.pack(">I", 9)
+    return (struct.pack(">10I", 0xd00dfeed, 56 + len(tree) + len(strings), 56,
+                        56 + len(tree), 40, 17, 16, 0, len(strings), len(tree)) + bytes(16) + tree + strings)
+
+
 def ubi(length=0x20000):
     """One PEB-aligned UBI stream: EC header magic followed by erased pages."""
     data = bytearray(b"\xff" * length)
@@ -302,6 +386,11 @@ def meta_sg350h():
     return meta(board=SG350H_BOARD, devices=("star,sg350h",))
 
 
+def meta_sg350h_stock():
+    """Vendor firmware identifies the platform as zte,133."""
+    return meta(board=SG350H_BOARD, devices=("zte,133",))
+
+
 def trailer(data, payload, kind=1):
     body = data + payload
     return body + struct.pack(">IIB3xI", 0x46577830, zlib.crc32(body) ^ 0xffffffff, kind, len(payload) + 16)
@@ -322,6 +411,13 @@ def sys_parts_sg350h(**dtb):
     bootweb extracts it from the FIT exactly like a stock sysupgrade.bin."""
     return {"CONTROL": ("BOARD=" + SG350H_BOARD + "\n").encode(),
             "kernel": fit(dtb=fdt_sg350h(**dtb)), "rootfs.ubi": ubi()}
+
+
+def sys_parts_sg350h_stock(**dtb):
+    """Vendor firmware: the DTB is one image inside the kernel0 FIT, so the
+    package carries kernel+root only and bootweb extracts the map."""
+    return {"CONTROL": ("BOARD=" + SG350H_BOARD + "\n").encode(),
+            "kernel": fit(dtb=fdt_sg350h_stock(**dtb)), "rootfs.ubi": ubi()}
 
 
 def system(parts=None, *, metadata=None, metadata_raw=None,

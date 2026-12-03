@@ -21,10 +21,11 @@ from host.core import Core, EnvStatus, LAYOUTS, Result, Task, ValidationError
 from host.simulator import SparseNand
 from fixtures import (BOARD, F7005_BOARD, F7005_PREFIX, PREFIX, SG350H_BOARD,
                       SG350H_PREFIX, UBI_BOOTARGS, boot, fdt_f7005, fdt_d840nubi,
-                      fdt_sg350h, fit, meta, meta_f7005, meta_sg350h, nand_seed,
-                      nand_seed_f7005, root, squashfs, sys_parts_f7005,
-                      sys_parts_d840nubi, sys_parts_sg350h, system, tar, trailer,
-                      ubi, uimage)
+                      fdt_sg350h, fdt_sg350h_stock, fit, meta, meta_f7005,
+                      meta_sg350h, meta_sg350h_stock, nand_seed, nand_seed_f7005,
+                      root, squashfs, sys_parts_f7005, sys_parts_d840nubi,
+                      sys_parts_sg350h, sys_parts_sg350h_stock, system, tar,
+                      trailer, ubi, uimage)
 
 
 class ValidatorTests(unittest.TestCase):
@@ -120,8 +121,9 @@ class ValidatorTests(unittest.TestCase):
         p = sys_parts_d840nubi()
         p["dtb"] = fdt_f7005()
         self.reject(system(p), "wrong FDT board")
-        # Only ids 0 (D840N), 1 (F7005) and 2 (SG350H) exist; every other id fails.
-        for layout in (3, 4, 5, 0xffffffff):
+        # Ids 0 (D840N), 1 (F7005), 2 (SG350H/ZWRT) and 3 (SG350H/stock) exist;
+        # every other id fails.
+        for layout in (4, 5, 0xffffffff):
             rc, message = self.raw(system(), layout)
             self.assertNotEqual(rc, 0, layout)
             self.assertIn("unsupported partition layout id", message)
@@ -689,6 +691,109 @@ class SG350HTests(EngineHarness, unittest.TestCase):
     def test_execute_refuses_the_layout_before_touching_nand(self):
         nand = SparseNand(b"B" * 0x200000, layout="sg350h")
         rc, error = self.execute(self.package(), nand, "sg350h")
+        self.assertNotEqual(rc, 0)
+        self.assertIn("validation-only", error)
+        self.assertEqual(nand.events, [])
+
+
+class SG350HStockTests(EngineHarness, unittest.TestCase):
+    """Layout 3: the vendor 14-partition table of stock firmware. The DTB is a
+    dynamic-partitions container pointing at /part@256; bootweb selects that
+    table by the `whole` reg size and ignores the 128 MiB sibling. Like layout
+    2 this is validation-only, so nothing can reach an erase."""
+
+    WRITER = "14-partition restore writer is not implemented"
+
+    def package(self, replace=None, metadata=None, **kwargs):
+        parts = sys_parts_sg350h_stock()
+        parts.update(replace or {})
+        # Same CONTROL board as layout 2, but the vendor package identifies the
+        # platform as zte,133.
+        return system(parts, prefix=SG350H_PREFIX,
+                      metadata=meta_sg350h_stock() if metadata is None
+                      else metadata, **kwargs)
+
+    def kernel(self, **kwargs):
+        return {"kernel": fit(dtb=fdt_sg350h_stock(**kwargs))}
+
+    def reject(self, data, message, **kwargs):
+        with self.assertRaises(ValidationError) as raised:
+            self.core.validate(data, layout="sg350h-stock", **kwargs)
+        if message:
+            self.assertIn(message, str(raised.exception))
+        return raised.exception
+
+    def test_recognises_the_table_then_refuses_to_write(self):
+        # Reaching the refusal proves CONTROL, metadata, the FIT container and
+        # the dynamic-partitions tree all passed their gates.
+        self.reject(self.package(), self.WRITER)
+        # Both controller views publish the same dynamic-partitions container.
+        self.reject(self.package(self.kernel(tables=2)), self.WRITER)
+        # The 128 MiB sibling is allowed to be absent (256 MiB SKUs may not
+        # ship it) and a raw squashfs root still parses as a root member.
+        self.reject(self.package(self.kernel(sibling_128=False)), self.WRITER)
+        self.reject(self.package({"rootfs.ubi": squashfs(300000)}), self.WRITER)
+
+    def test_rejects_wrong_board_or_wrong_table(self):
+        self.reject(self.package(self.kernel(board="zte,f7005mv3")), "wrong FDT board")
+        for case in (dict(changes={"boot": (0x0, 0x400000)}),
+                     dict(changes={"kernel0": (0x200000, 0x1000000)}),
+                     dict(changes={"kernel1": (0x2200000, 0x1000000)}),
+                     dict(changes={"usercfg": (0x4c00000, 0x400000)}),
+                     dict(changes={"osgi0": (0x6000000, 0x1000000)}),
+                     dict(changes={"plugin_data": (0x9c00000, 0x6200000)}),
+                     dict(changes={"GN25L95_datas": (0xff00000, 0x200000)}),
+                     dict(labels={"plugin_data": "plugin"}),
+                     dict(drop_dynamic=True)):
+            with self.subTest(case=case):
+                self.reject(self.package(self.kernel(**case)), "FDT")
+
+    def test_the_two_sg350h_parsers_do_not_cross(self):
+        # A vendor DTB has no fixed-partitions node; a ZWRT DTB has no "whole"
+        # labelled child. Each layout only accepts its own tree.
+        with self.assertRaises(ValidationError) as raised:
+            self.core.validate(self.package(metadata=meta_sg350h()),
+                               layout="sg350h")
+        self.assertIn("FDT", str(raised.exception))
+        self.reject(self.package(self.kernel(sibling_128=False)), self.WRITER)
+        with self.assertRaises(ValidationError) as raised:
+            self.core.validate(system(
+                {"CONTROL": ("BOARD=" + SG350H_BOARD + "\n").encode(),
+                 "kernel": fit(dtb=fdt_sg350h()), "rootfs.ubi": ubi()},
+                prefix=SG350H_PREFIX, metadata=meta_sg350h_stock()),
+                layout="sg350h-stock")
+        self.assertIn("FDT", str(raised.exception))
+
+    def test_other_tables_reject_this_dtb(self):
+        for prefix, parts, layout in ((PREFIX, sys_parts_d840nubi(), "d840n-ubi"),
+                                      (F7005_PREFIX, sys_parts_f7005(), "f7005")):
+            parts["dtb"] = fdt_sg350h_stock()
+            with self.assertRaises(ValidationError) as raised:
+                self.core.validate(system(parts, prefix=prefix), layout=layout)
+            self.assertIn("FDT", str(raised.exception))
+
+    def test_metadata_and_control_must_match_the_table(self):
+        # The stock table requires zte,133 in supported_devices; the ZWRT
+        # device id alone does not satisfy it.
+        self.reject(self.package(metadata=meta_sg350h()), "missing supported device identifiers")
+        self.reject(self.package(metadata=meta()), "wrong metadata board/target")
+        parts = sys_parts_sg350h_stock()
+        parts["CONTROL"] = b"BOARD=other\n"
+        self.reject(system(parts, prefix=SG350H_PREFIX,
+                           metadata=meta_sg350h_stock()), "CONTROL board")
+
+    def test_capacities_follow_the_measured_table(self):
+        # kernel0 is one 32 MiB slot; the embedded DTB must stay under 1 MiB.
+        self.reject(self.package({"kernel": fit(payload=b"x" * 0x2000001,
+                                                dtb=fdt_sg350h_stock())}), "capacity")
+
+    def test_uboot_packages_are_rejected_on_layout_three(self):
+        self.reject(boot(self.core.base_for("sg350h-stock")),
+                    "U-Boot updates are not supported")
+
+    def test_execute_refuses_the_layout_before_touching_nand(self):
+        nand = SparseNand(b"B" * 0x200000, layout="sg350h-stock")
+        rc, error = self.execute(self.package(), nand, "sg350h-stock")
         self.assertNotEqual(rc, 0)
         self.assertIn("validation-only", error)
         self.assertEqual(nand.events, [])

@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 #include "internal.h"
-/* Three tables.
+/* Four tables.
  *
  * BW_LAYOUT_D840N (V13, docs/PARTITION-UBI-D840N-20261117.md §2):
  *   boot 2M@0x0 (layer2 + env; read-only after migration),
@@ -28,10 +28,18 @@
  * root span: root_capacity stays 0 and BW_SG350H_UBICONCAT* carry the halves.
  * This table is registered for recognition and FDT/package validation only;
  * the concat-aware writer does not exist yet, so package.c rejects layout 2
- * and bw_execute() refuses it outright. */
+ * and bw_execute() refuses it outright.
+ *
+ * BW_LAYOUT_SG350H_STOCK (vendor firmware, root compatible "zte,133"):
+ *   the 14-partition 256 MiB table measured from the stock env mtdparts and
+ *   confirmed against /part@256 in the stock kernel0 DTB. It covers the same
+ *   flash as layout 2 with different names, so both must be recognised: a unit
+ *   still running the vendor firmware boots bootweb out of "others" and must
+ *   be able to flash either layout. Also validation-only for now. */
 static const char *const d840n_devices[] = {"skyworth,sk-d840n", "zte,133", 0};
 static const char *const f7005_devices[] = {"zte,f7005mv3", 0};
 static const char *const sg350h_devices[] = {"star,sg350h", 0};
+static const char *const sg350h_stock_devices[] = {"zte,133", 0};
 static const struct bw_layout_info table[BW_LAYOUT_COUNT] = {
     {BW_LAYOUT_D840N, BW_STAGE2_START, BW_STAGE2_SIZE, BW_BASE_V13,
      BW_DTB_D840N_OFFSET, BW_KERNEL_D840N_OFFSET,
@@ -49,6 +57,20 @@ static const struct bw_layout_info table[BW_LAYOUT_COUNT] = {
      BW_SG350H_UBICONCAT0_OFFSET, 0u, 0, 0,
      BW_BOARD_SG350H, "SG350H", BW_FDT_SG350H, "rootfs.ubi",
      sg350h_devices},
+    /* Stock vendor table for the same hardware. The two layouts overlap
+     * physically (stock kernel0 == ubiconcat0, stock usercfg..plugin_data ==
+     * ubiconcat1), so this is an alternative target, not an addition.
+     * dtb_offset 0: the stock DTB lives inside the kernel0 FIT.
+     * write_floor 0: the operator decision for this board is that every
+     * partition may be rewritten, including the BTL/U-Boot body and the env;
+     * the only standing protection is the bootweb window inside "others",
+     * enforced by protected_regions(). Root is not one span (the system is
+     * spread over osgi0/osgi1/plugin_data), so root_capacity stays 0 and no
+     * root writer exists yet. */
+    {BW_LAYOUT_SG350H_STOCK, BW_SG350H_BOOT_OFFSET, 0x20000u, BW_BASE_SG350H,
+     0u, 0u, BW_SG350H_STOCK_KERNEL0_OFFSET, 0u, 0, 0,
+     BW_BOARD_SG350H, "SG350H (stock)", BW_FDT_SG350H_STOCK, "rootfs.ubi",
+     sg350h_stock_devices},
 };
 const struct bw_layout_info *bw_layout_info(uint32_t layout) {
     return layout < BW_LAYOUT_COUNT ? &table[layout] : 0;

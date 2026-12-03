@@ -22,6 +22,11 @@
  * the device tree keeps star,sg350h as the first compatible string. */
 #define BW_BOARD_SG350H "star_sg350h"
 #define BW_FDT_SG350H "star,sg350h"
+/* The vendor kernel (stock firmware) ships a different DTB: its root
+ * compatible is the platform id "zte,133" and the flash map is published as
+ * /soc/nand@01000000/partitions (compatible "dynamic-partitions") pointing at
+ * /part@256 or /part@128 by phandle. See the BW_SG350H_STOCK_* block. */
+#define BW_FDT_SG350H_STOCK "zte,133"
 /* The installed-stage2 fingerprint has no default: it must be supplied by the
  * build (BW_INSTALLED_BASE for device/RAM builds, BW_TEST_BASE for tests).
  * Host tools take it from the selected layout's table entry instead. */
@@ -88,7 +93,8 @@
  * BW_SG350H_* block). Older D840N generations are intentionally not
  * recognised; such a unit must be re-flashed with the current table first. */
 enum bw_layout { BW_LAYOUT_D840N = 0, BW_LAYOUT_F7005 = 1,
-                 BW_LAYOUT_SG350H = 2, BW_LAYOUT_COUNT = 3 };
+                 BW_LAYOUT_SG350H = 2, BW_LAYOUT_SG350H_STOCK = 3,
+                 BW_LAYOUT_COUNT = 4 };
 /* SG350H (ZX279133, ZWRT/ImmortalWrt) physical NAND table, measured from the
  * installed sg350h-inner.dtb (the /soc/nand-controller@1000000 and
  * /soc/spi@10d0f000 views describe the same flash; boot mode picks one):
@@ -136,6 +142,63 @@ enum bw_layout { BW_LAYOUT_D840N = 0, BW_LAYOUT_F7005 = 1,
  * that template (that would erase 512 KiB of vendor variables). */
 #define BW_ENV_SG350H_OFFSET 0x180000u
 #define BW_ENV_SG350H_SIZE 0x80000u
+/* SG350H stock (ZTE/STAR vendor) table for the 256 MiB SKU. Two independent
+ * sources agree byte for byte: the vendor env mtdparts variable at
+ * boot+0x180000 and /part@256 in the stock kernel0 FIT DTB.
+ *   boot 2M@0x0            BTL + U-Boot + 512 KiB env
+ *   kernel0 32M@0x200000   480B ZTE header + FIT(kernel + 6 DTBs), no rootfs
+ *   kernel1 32M@0x2200000  second slot, same container format
+ *   others 6M@0x4200000    BootImageNum tag @+0, ZXICVID @+0x580000
+ *   parameter tags 4M@0x4800000
+ *   usercfg 8M@0x4c00000
+ *   middleware 4M@0x5400000
+ *   wlan 4M@0x5800000
+ *   phoneapp0 2M@0x5c00000
+ *   phoneapp1 2M@0x5e00000
+ *   osgi0 30M@0x6000000
+ *   osgi1 30M@0x7e00000
+ *   plugin_data 99M@0x9c00000
+ *   GN25L95_datas 1M@0xff00000
+ * The stock and ZWRT tables overlap physically: stock kernel0 occupies exactly
+ * the ubiconcat0 range and stock usercfg..plugin_data cover ubiconcat1, so
+ * flashing one layout overwrites the other's system area. boot, others,
+ * parameter tags, kernel1 and GN25L95_datas are identical in both. The DTB
+ * also carries a /part@128 sibling (7 partitions, 128 MiB SKU) that is not
+ * validated; the 256 MiB table is selected by its "whole" reg size. */
+#define BW_SG350H_STOCK_KERNEL0_OFFSET BW_SG350H_UBICONCAT0_OFFSET
+#define BW_SG350H_STOCK_KERNEL0_SIZE 0x2000000u
+#define BW_SG350H_STOCK_KERNEL1_OFFSET BW_SG350H_KERNEL1_OFFSET
+#define BW_SG350H_STOCK_KERNEL1_SIZE 0x2000000u
+#define BW_SG350H_STOCK_OTHERS_OFFSET BW_SG350H_OTHERS_OFFSET
+#define BW_SG350H_STOCK_OTHERS_SIZE BW_SG350H_OTHERS_SIZE
+#define BW_SG350H_STOCK_TAGS_OFFSET BW_SG350H_TAGS_OFFSET
+#define BW_SG350H_STOCK_TAGS_SIZE BW_SG350H_TAGS_SIZE
+#define BW_SG350H_STOCK_USERCFG_OFFSET 0x4c00000u
+#define BW_SG350H_STOCK_USERCFG_SIZE 0x800000u
+#define BW_SG350H_STOCK_MIDDLEWARE_OFFSET 0x5400000u
+#define BW_SG350H_STOCK_MIDDLEWARE_SIZE 0x400000u
+#define BW_SG350H_STOCK_WLAN_OFFSET 0x5800000u
+#define BW_SG350H_STOCK_WLAN_SIZE 0x400000u
+#define BW_SG350H_STOCK_PHONEAPP0_OFFSET 0x5c00000u
+#define BW_SG350H_STOCK_PHONEAPP0_SIZE 0x200000u
+#define BW_SG350H_STOCK_PHONEAPP1_OFFSET 0x5e00000u
+#define BW_SG350H_STOCK_PHONEAPP1_SIZE 0x200000u
+#define BW_SG350H_STOCK_OSGI0_OFFSET 0x6000000u
+#define BW_SG350H_STOCK_OSGI0_SIZE 0x1e00000u
+#define BW_SG350H_STOCK_OSGI1_OFFSET 0x7e00000u
+#define BW_SG350H_STOCK_OSGI1_SIZE 0x1e00000u
+#define BW_SG350H_STOCK_PLUGIN_OFFSET 0x9c00000u
+#define BW_SG350H_STOCK_PLUGIN_SIZE 0x6300000u
+#define BW_SG350H_STOCK_VID_OFFSET BW_SG350H_VID_OFFSET
+#define BW_SG350H_STOCK_VID_SIZE BW_SG350H_VID_SIZE
+/* Stock "whole" aggregate: not a real partition, never written. */
+#define BW_SG350H_STOCK_WHOLE_SIZE 0x10000000u
+/* Where bootweb itself lives: the unused tail of "others". The vendor only
+ * writes a 120-byte tag block at +0 and the ZXICVID block at +0x580000, so a
+ * 4 MiB window at +1 MiB is free in both layouts. Writing "others" must keep
+ * this range intact or the running recovery image erases itself. */
+#define BW_SG350H_BOOTWEB_OFFSET 0x4300000u
+#define BW_SG350H_BOOTWEB_SIZE 0x400000u
 /* Per-layout platform constants. D840N V13 is boot/bootweb/kernel/dtb/ubi with
  * the boot partition read-only, so the fingerprint window is stage2 (V13
  * content) and nothing below the kernel partition may be written. F7005MV3 is

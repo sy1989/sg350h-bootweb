@@ -165,6 +165,13 @@ static int validate(const void *v,size_t n,const char *base,uint32_t layout,stru
             if(m[1].len>BW_SG350H_KERNEL1_SIZE||m[2].len>0x100000||
                m[3].len>BW_SG350H_UBI_SIZE)
                 return bw_fail(error,"image exceeds fixed partition capacity");
+        } else if(layout==BW_LAYOUT_SG350H_STOCK) {
+            /* Vendor firmware: kernel0 and kernel1 are 32 MiB slots holding a
+             * 480-byte ZTE header plus a FIT; the DTB is one image inside that
+             * FIT. The system itself is spread over osgi0/osgi1/plugin_data,
+             * so the root member has no single capacity to check yet. */
+            if(m[1].len>BW_SG350H_STOCK_KERNEL0_SIZE||m[2].len>0x100000)
+                return bw_fail(error,"image exceeds fixed partition capacity");
         } else {
             if(m[1].len>BW_KERNEL_D840N_CAPACITY||m[2].len>0x100000||
                m[3].len>li->root_capacity)
@@ -191,6 +198,15 @@ static int validate(const void *v,size_t n,const char *base,uint32_t layout,stru
              * PEB mapper. Until that exists no plan is produced, so no erase
              * can be reached from a package. */
             return bw_fail(error,"SG350H partition table recognised; the concat UBI/root writer is not implemented in this build");
+        if(layout==BW_LAYOUT_SG350H_STOCK)
+            /* The vendor table is understood and the uploaded DTB has been
+             * checked against it, but restoring the stock firmware means
+             * writing up to 14 independent partition images (kernel0,
+             * usercfg, middleware, wlan, phoneapp0/1, osgi0/1, plugin_data,
+             * ...). That multi-image restore format and its writer do not
+             * exist yet, so no plan is produced and no erase can be reached
+             * from a package. */
+            return bw_fail(error,"SG350H vendor partition table recognised; the 14-partition restore writer is not implemented in this build");
         if(layout==BW_LAYOUT_F7005) {
             /* No on-flash DTB slot: the FIT carries the DTB the kernel boots
              * with, and the DTB parsed above is only the layout gate. */

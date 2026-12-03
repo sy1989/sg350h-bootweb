@@ -328,6 +328,79 @@ static int sg350h(struct tree *t,char *error) {
     if(!phys)return bw_fail(error,"FDT carries no NAND partition table");
     return 0;
 }
+/* --- layout 3: SG350H vendor firmware table ------------------------------
+ * The stock DTB describes the flash completely differently from ZWRT:
+ *   /soc/nand@01000000/partitions  compatible "dynamic-partitions"
+ *                                  partitions = <phandle of /part@256>,
+ *                                               <phandle of /part@128>
+ *   /part@256/partition@*          15 nodes (whole + 14 partitions), 256 MiB
+ *   /part@128/partition@*          7 nodes, the 128 MiB SKU (not validated)
+ * There are no mtd aliases and /chosen carries the vendor cmdline. The two
+ * SKUs are told apart by the "whole" reg size, so the 256 MiB table is
+ * selected by structure rather than by node name (/part@256 is not stable
+ * across vendor drops). Every node of that table is checked against the
+ * measured env mtdparts values. */
+struct stocktab {char path[4][384];unsigned count;};
+static int stock_tables(void *v,const char *path,const char *name,const uint8_t *p,size_t n) {
+    struct stocktab *d=v;size_t i,len,cut=0;
+    if(!name||!bw_string(name,"label"))return 0;
+    if(n!=6||!bw_equal(p,"whole",5)||p[5])return 0;
+    len=slen(path);
+    for(i=0;i<len;i++)if(path[i]=='/')cut=i;
+    if(!cut||cut>=sizeof(d->path[0]))return 0;
+    for(i=0;i<d->count;i++)
+        if(slen(d->path[i])==cut&&bw_equal(d->path[i],path,cut))return 0;
+    if(d->count==4)return -1;
+    bw_copy(d->path[d->count],path,cut);
+    d->path[d->count][cut]=0;
+    d->count++;
+    return 0;
+}
+static int dynamic_partitions(void *v,const char *path,const char *name,const uint8_t *p,size_t n) {
+    unsigned *count=v;(void)path;
+    if(name&&bw_string(name,"compatible")&&string_list_count(p,n,"dynamic-partitions")==1)(*count)++;
+    return 0;
+}
+static int sg350h_stock(struct tree *t,char *error) {
+    static const char *names[15]={"whole","boot","parameter tags","kernel0",
+        "middleware","usercfg","kernel1","others","wlan","phoneapp0","osgi0",
+        "plugin_data","osgi1","phoneapp1","GN25L95_datas"};
+    static const uint32_t offs[15]={0,0x0,0x4800000,0x200000,0x5400000,0x4c00000,
+        0x2200000,0x4200000,0x5800000,0x5c00000,0x6000000,0x9c00000,
+        0x7e00000,0x5e00000,0xff00000};
+    static const uint32_t sizes[15]={0x10000000,0x200000,0x400000,0x2000000,
+        0x400000,0x800000,0x2000000,0x600000,0x400000,0x200000,0x1e00000,
+        0x6300000,0x1e00000,0x200000,0x100000};
+    struct stocktab tb;struct discovery d;struct query q;
+    unsigned i,j,dyn=0,phys=0;
+    bw_zero(&tb,sizeof(tb));
+    if(get(t,"","compatible",&q)||!q.found||!string_list(q.value,q.size,BW_FDT_SG350H_STOCK))
+        return bw_fail(error,"wrong FDT board");
+    if(walk(t,dynamic_partitions,&dyn)||!dyn)
+        return bw_fail(error,"FDT carries no dynamic-partitions node");
+    if(walk(t,stock_tables,&tb)||!tb.count)
+        return bw_fail(error,"FDT carries no vendor partition table");
+    for(i=0;i<tb.count;i++) {
+        bw_zero(&d,sizeof(d));
+        bw_copy(d.parent,tb.path[i],slen(tb.path[i])+1);
+        if(walk(t,children,&d))return bw_fail(error,"invalid/ambiguous FDT partition tree");
+        if(d.count!=15)continue;   /* the 128 MiB sibling table has 7 nodes */
+        if(get(t,tb.path[i],"#address-cells",&q)||!q.found||q.size!=4||bw_be32(q.value)!=1||
+           get(t,tb.path[i],"#size-cells",&q)||!q.found||q.size!=4||bw_be32(q.value)!=1)
+            return bw_fail(error,"unsupported FDT partition cells");
+        for(j=0;j<15;j++) {
+            if(get(t,d.children[j],"label",&q)||!q.found||q.size!=slen(names[j])+1||
+               !bw_equal(q.value,names[j],q.size))
+                return bw_fail(error,"FDT partition order/label changed");
+            if(get(t,d.children[j],"reg",&q)||!q.found||q.size!=8||
+               bw_be32(q.value)!=offs[j]||bw_be32(q.value+4)!=sizes[j])
+                return bw_fail(error,"FDT layout mismatch (vendor 14-partition table)");
+        }
+        phys++;
+    }
+    if(!phys)return bw_fail(error,"FDT carries no 256 MiB vendor partition table");
+    return 0;
+}
 /* --- FIT (Flattened Image Tree) gate -------------------------------------
  * Package members may carry the vendor's native .itb container. This only
  * proves that the buffer is a structurally valid FIT with at least one image
@@ -427,7 +500,7 @@ int bw_fit_dtb(const uint8_t *data,size_t length,const uint8_t **out,size_t *out
     return 0;
 }
 int bw_fdt_layout(const uint8_t *data,size_t length,uint32_t layout,char *error) {
-    /* Three tables exist. The FDT only validates the DTB that is about to be
+    /* Four tables exist. The FDT only validates the DTB that is about to be
      * written; it never selects the layout (the vendor probe uses the layout
      * declared in the build/env, because during a first install no DTB exists
      * at all). */
@@ -438,6 +511,7 @@ int bw_fdt_layout(const uint8_t *data,size_t length,uint32_t layout,char *error)
         return bw_fail(error,"invalid/ambiguous FDT partition tree");
     if(layout==BW_LAYOUT_F7005)return f7005(&t,error);
     if(layout==BW_LAYOUT_SG350H)return sg350h(&t,error);
+    if(layout==BW_LAYOUT_SG350H_STOCK)return sg350h_stock(&t,error);
     return d840nubi(&t,error);
 }
 int bw_fdt_detect(const uint8_t *data,size_t length,uint32_t *layout) {
@@ -446,5 +520,6 @@ int bw_fdt_detect(const uint8_t *data,size_t length,uint32_t *layout) {
     if(!bw_fdt_layout(data,length,BW_LAYOUT_D840N,error)){*layout=BW_LAYOUT_D840N;return 0;}
     if(!bw_fdt_layout(data,length,BW_LAYOUT_F7005,error)){*layout=BW_LAYOUT_F7005;return 0;}
     if(!bw_fdt_layout(data,length,BW_LAYOUT_SG350H,error)){*layout=BW_LAYOUT_SG350H;return 0;}
+    if(!bw_fdt_layout(data,length,BW_LAYOUT_SG350H_STOCK,error)){*layout=BW_LAYOUT_SG350H_STOCK;return 0;}
     return -1;
 }
