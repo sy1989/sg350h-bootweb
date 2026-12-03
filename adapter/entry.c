@@ -90,6 +90,7 @@ static void bw_gate_putc(char c) {
 }
 static void bw_gate_puts(const char *s) { while (*s) bw_gate_putc(*s++); }
 
+#if !BW_PLATFORM_SG350H
 static uint64_t bw_gate_milliseconds(void *context) {
     uint64_t frq, v;
     (void)context;
@@ -104,11 +105,14 @@ static void bw_gate_poll(void *context) {
     (void)context;
     while (spin--) __asm__ volatile("nop");
 }
+#endif /* !BW_PLATFORM_SG350H */
+#if !BW_PLATFORM_SG350H
 static int bw_reset_pressed(void *context) {
     volatile uint32_t *data = (volatile uint32_t *)BW_RESET_DATA;
     (void)context;
     return (*data & BW_RESET_BIT) ? 0 : 1;  /* active-low: 0 = pressed */
 }
+#endif
 
 /* ---- Status LEDs (F7005MV3) ------------------------------------------
  * The four panel LAN lamps (LAN1/2.5G .. LAN4) are gpio4 offsets 2..5,
@@ -181,6 +185,7 @@ static void bw_led_service_ready(void) {
     bw_led_apply(1);
 }
 #else
+#if !BW_PLATFORM_SG350H
 static int bw_led_ready;
 static void bw_led_apply(int on) { (void)on; }
 static int bw_led_init(void) { return 0; }
@@ -188,8 +193,23 @@ static void bw_led_cb(void *context, int on) { (void)context; (void)on; }
 static void bw_led_off(void) { }
 static void bw_led_restore(void) { }
 static void bw_led_service_ready(void) { }
+#else
+/* SG350H: the LED GPIOs have not been bench-measured, so these four stubs
+ * exist only to make bootweb_entry's calls compile away to nothing. The
+ * gate-only helpers (bw_led_apply/bw_led_cb/bw_led_ready) are not compiled. */
+static int bw_led_init(void) { return 0; }
+static void bw_led_off(void) { }
+static void bw_led_restore(void) { }
+static void bw_led_service_ready(void) { }
+#endif
 #endif
 
+/* SG350H bring-up: the Reset key sits on gpio0 line0 (vendor DTS keys@restore,
+ * ZWRT button-reset), but this board's pinctrl mapping for that bank has not
+ * been bench-verified, and the iron law forbids touching an unverified GPIO
+ * mux. Service entry is therefore only via `bootm 0x93000000 serve`; the gate
+ * gate below is compiled out and no GPIO register is read or written. */
+#if !BW_PLATFORM_SG350H
 static int bw_reset_gate(void) {
     volatile uint32_t *pinmux = (volatile uint32_t *)BW_RESET_PINMUX;
     uint32_t orig = *pinmux;
@@ -255,6 +275,7 @@ static int bw_reset_gate(void) {
     *pinmux = orig;             /* restore the Reset pin mux after sampling */
     return rc == 1 ? 1 : 0;     /* 1 = held 3s, else normal boot */
 }
+#endif /* !BW_PLATFORM_SG350H */
 
 int bootweb_entry(int argc,char *const argv[]) {
     struct bw_platform p;unsigned char *b;int gate,force,i;
@@ -288,7 +309,11 @@ int bootweb_entry(int argc,char *const argv[]) {
      * factory-sentinel or broken env can fail safe into the service too.
      * F7005MV3 uses gpio0 line4 (pin3) and the D840N uses gpio0 line0
      * (pin14); bw_reset_gate() selects the right pair at compile time. */
+#if BW_PLATFORM_SG350H
+    gate=force;                 /* serve flag only; no unverified GPIO is touched */
+#else
     gate=force?1:bw_reset_gate();
+#endif
     if(gate)bw_led_service_ready();   /* 3 short blinks, then steady on */
     if(bw_vendor_probe(&p)) {
         if(!gate) { bw_led_off(); bw_led_restore(); }
@@ -299,7 +324,13 @@ int bootweb_entry(int argc,char *const argv[]) {
      * unknown and never repairs it (see service.c).  Probing 0x180000 here
      * would read U-Boot's own image, fail the CRC and force the web service on
      * every normal boot. */
-    if(!gate&&p.layout==BW_LAYOUT_F7005) {
+    if(!gate&&(p.layout==BW_LAYOUT_F7005||
+               p.layout==BW_LAYOUT_SG350H||
+               p.layout==BW_LAYOUT_SG350H_STOCK)) {
+        /* F7005MV3: its env template is unknown. SG350H: the env is the 512 KiB
+         * vendor block whose service policy is not wired yet, so the image
+         * serves only on the explicit `serve` flag and every unattended boot
+         * stays a normal boot. */
         bw_led_off(); bw_led_restore();
         return 0;
     }

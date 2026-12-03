@@ -53,7 +53,9 @@ static const struct bw_layout_info table[BW_LAYOUT_COUNT] = {
     /* dtb_offset 0: the ZWRT DTB is carried inside the kernel1 FIT (FIT @
      * kernel1+0x1e0), there is no standalone DTB partition to probe. */
     {BW_LAYOUT_SG350H, BW_SG350H_BOOT_OFFSET, 0x20000u, BW_BASE_SG350H,
-     0u, BW_SG350H_KERNEL1_OFFSET,
+     /* write_floor 0: the env block at 0x180000 must stay writable (bootcmd
+      * changes); the U-Boot code region is guarded by protected_regions(). */
+     0u, 0u,
      BW_SG350H_UBICONCAT0_OFFSET, 0u, 0, 0,
      BW_BOARD_SG350H, "SG350H", BW_FDT_SG350H, "rootfs.ubi",
      sg350h_devices},

@@ -15,8 +15,14 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from host.platform import ACCEPT, CLOSE, INIT, LISTEN, NOW, POLL, RECV, SEND, Platform
 from host.simulator import SparseNand
-from fixtures import (F7005_PREFIX, fdt_f7005, fdt_d840nubi, nand_seed, nand_seed_f7005,
-                      sys_parts_f7005, system)
+from fixtures import (F7005_PREFIX, SG350H_PREFIX, fdt_f7005, fdt_d840nubi, meta_sg350h,
+                      meta_sg350h_stock, nand_seed, nand_seed_f7005, sys_parts_f7005,
+                      sys_parts_sg350h, sys_parts_sg350h_stock, system)
+
+# The SG350H test build gates on the fake BTL hash: sha256(b"D"*0x20000),
+# see tools/build.py fake_sg350h. The rest of the simulated boot seed stays
+# erased; the DTB probe at 0x1300000 must find no FDT so the preset survives.
+SG350H_SEED = b"D" * 0x20000 + b"\xff" * 0x1e0000
 
 
 class MemoryHTTP:
@@ -24,12 +30,14 @@ class MemoryHTTP:
         self.lib = lib
         self.layout = layout
         f7005 = layout == "f7005"
-        self.nand = SparseNand(nand_seed_f7005() if f7005 else nand_seed(),
-                               capabilities=capabilities, progress=self.progress,
+        sg350h = layout == "sg350h"
+        seed = nand_seed_f7005() if f7005 else SG350H_SEED if sg350h else nand_seed()
+        self.nand = SparseNand(seed, capabilities=capabilities, progress=self.progress,
                                layout="f7005" if f7005 else "d840n")
-        # D840N is identified by the installed DTB at 0x1300000. F7005 has no
-        # on-flash marker: the build fixes the layout, so the test presets it.
-        if not f7005:
+        # D840N is identified by the installed DTB at 0x1300000. F7005 and the
+        # SG350H have no on-flash marker the prober can use: the build/test
+        # presets their layout id (1 and 2).
+        if not f7005 and not sg350h:
             self.nand.place(0x1300000, fdt_d840nubi())
         self.upload = C.create_string_buffer(2 * 1024**2)
         self.scratch = C.create_string_buffer(0x20000)
@@ -45,7 +53,7 @@ class MemoryHTTP:
                           INIT(self.reboot), INIT(self.stop))
         self.platform = Platform(self.nand.port, None, C.addressof(self.upload), len(self.upload),
                                  C.addressof(self.scratch), len(self.scratch), self.token.encode(),
-                                 1 if f7005 else 0, *self.callbacks)
+                                 1 if f7005 else 2 if sg350h else 0, *self.callbacks)
 
     def add(self, method, path, body=b"", *, declared=None, host="192.168.9.1", origin=None,
             token=None, disconnect_reply=False):
@@ -298,3 +306,82 @@ class NativeServiceTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
+
+
+class SG350HServiceTests(unittest.TestCase):
+    """The cross-target upload routes. The SG350H service DLL presets layout 2;
+    /api/upload/stock and /api/upload/zwrt re-validate one package against the
+    other partition table. Every SG350H write is refused (writers not
+    implemented), so no erase/write may ever reach the simulated NAND."""
+
+    @classmethod
+    def setUpClass(cls):
+        suffix = ".dll" if sys.platform == "win32" else ".so"
+        path = ROOT / ".build" / ("bootweb-service-test-sg350h" + suffix)
+        if not path.is_file():
+            raise unittest.SkipTest("build with --test-service for the SG350H service DLL")
+        cls.lib = C.CDLL(str(path))
+        cls.lib.bw_test_build.restype = C.c_int
+        if cls.lib.bw_test_build() != 1:
+            raise RuntimeError("refusing a non-synthetic native service test library")
+        cls.lib.bw_serve.argtypes, cls.lib.bw_serve.restype = [C.POINTER(Platform)], C.c_int
+
+    def zwrt(self):
+        return system(sys_parts_sg350h(), prefix=SG350H_PREFIX)
+
+    def stock(self):
+        return system(sys_parts_sg350h_stock(), prefix=SG350H_PREFIX,
+                      metadata=meta_sg350h_stock())
+
+    def test_state_reports_layout2_and_refuses_default_upload(self):
+        transport = MemoryHTTP(self.lib, layout="sg350h")
+        transport.add("GET", "/api/state")
+        transport.add("POST", "/api/upload", self.zwrt())
+        self.assertEqual(transport.run(), 0)
+        first, second = transport.responses
+        self.assertEqual(first["body"]["layout"], "sg350h")
+        self.assertEqual(first["body"]["board"], "star_sg350h")
+        self.assertEqual(second["status"], 409)
+        self.assertIn("writer is not implemented", second["body"]["error"])
+        self.assertEqual(transport.nand.events, [])
+
+    def test_cross_target_switches_validation_table_both_ways(self):
+        transport = MemoryHTTP(self.lib, layout="sg350h")
+        transport.add("POST", "/api/upload/stock", self.stock())   # gates pass -> refuse
+        transport.add("GET", "/api/state")                         # layout now sg350h-stock
+        transport.add("POST", "/api/upload/zwrt", self.zwrt())     # back to layout 2
+        transport.add("GET", "/api/state")
+        transport.add("POST", "/api/cancel")
+        self.assertEqual(transport.run(), 0)
+        r = transport.responses
+        self.assertIn("14-partition restore writer is not implemented", r[0]["body"]["error"])
+        self.assertEqual(r[1]["body"]["layout"], "sg350h-stock")
+        self.assertIn("concat UBI/root writer is not implemented", r[2]["body"]["error"])
+        self.assertEqual(r[3]["body"]["layout"], "sg350h")
+        self.assertEqual(r[4]["status"], 200)
+        self.assertEqual(transport.nand.events, [])
+
+    def test_cross_target_rejects_wrong_package_and_non_sg350h_layout(self):
+        # A ZWRT package posted to the stock target fails the stock FDT gate;
+        # a stock package posted to the ZWRT target fails the ZWRT gate.
+        transport = MemoryHTTP(self.lib, layout="sg350h")
+        transport.add("POST", "/api/upload/stock", self.zwrt())
+        transport.add("POST", "/api/upload/zwrt", self.stock())
+        self.assertEqual(transport.run(), 0)
+        for response in transport.responses:
+            self.assertEqual(response["status"], 409)
+            self.assertNotIn("writer is not implemented", response["body"]["error"])
+        # On the D840N/F7005 service build the override is rejected outright.
+        main_suffix = ".dll" if sys.platform == "win32" else ".so"
+        main = C.CDLL(str(ROOT / ".build" / ("bootweb-service-test" + main_suffix)))
+        main.bw_test_build.restype = C.c_int
+        self.assertEqual(main.bw_test_build(), 1)
+        main.bw_serve.argtypes, main.bw_serve.restype = [C.POINTER(Platform)], C.c_int
+        transport = MemoryHTTP(main)
+        transport.add("POST", "/api/upload/stock", self.zwrt())
+        self.assertEqual(transport.run(), 0)
+        self.assertEqual(transport.responses[0]["status"], 409)
+        self.assertIn("target override requires the SG350H layout",
+                      transport.responses[0]["body"]["error"])
+        self.assertEqual(transport.nand.events, [])

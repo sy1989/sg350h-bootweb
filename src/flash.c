@@ -1,4 +1,10 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
+/* -DBW_ALLOW_UBOOT_WRITE=1 lifts the default lock on the SG350H vendor
+ * U-Boot code region (0x0..0x180000). Default is locked; only opt-in builds
+ * may rewrite the boot loader itself. */
+#ifndef BW_ALLOW_UBOOT_WRITE
+#define BW_ALLOW_UBOOT_WRITE 0
+#endif
 #include "internal.h"
 static void kick(const struct bw_port *p) {if(p->watchdog)p->watchdog(p->context);}
 static void progress(const struct bw_port *p,const char *s,uint32_t n,uint32_t total) {
@@ -24,22 +30,24 @@ struct region {uint32_t offset,size;};
  * the jffs2 parameter tags and the GN25L95 calibration block). */
 static unsigned protected_regions(uint32_t layout,struct region r[4]) {
     if(layout==BW_LAYOUT_F7005) {r[0].offset=0;r[0].size=0x700000;return 1;}
-    if(layout==BW_LAYOUT_SG350H) {
-        r[0].offset=BW_SG350H_BOOT_OFFSET;r[0].size=BW_SG350H_BOOT_SIZE;
-        r[1].offset=BW_SG350H_OTHERS_OFFSET;r[1].size=BW_SG350H_OTHERS_SIZE;
-        r[2].offset=BW_SG350H_TAGS_OFFSET;r[2].size=BW_SG350H_TAGS_SIZE;
-        r[3].offset=BW_SG350H_VID_OFFSET;r[3].size=BW_SG350H_VID_SIZE;
-        return 4;
-    }
-    if(layout==BW_LAYOUT_SG350H_STOCK) {
-        /* Operator decision for the vendor layout: every partition may be
-         * rewritten, including BTL/U-Boot and the 512 KiB env. The one thing
-         * that must survive is the running recovery image, which lives in the
-         * unused tail of "others"; the rest of that partition (the
-         * BootImageNum tag block) stays writable so a restore can repoint the
-         * boot slot. */
-        r[0].offset=BW_SG350H_BOOTWEB_OFFSET;r[0].size=BW_SG350H_BOOTWEB_SIZE;
-        return 1;
+    if(layout==BW_LAYOUT_SG350H||layout==BW_LAYOUT_SG350H_STOCK) {
+        /* SG350H write policy. Both layouts share the physical boot
+         * partition: the vendor U-Boot code (BTL + u-boot.bin, 0x0..0x180000)
+         * is LOCKED by default -- bricking it loses the only on-flash writer.
+         * The 512 KiB env block (0x180000..0x200000) stays writable: changing
+         * bootcmd to chain-load bootweb is the main reason to write the boot
+         * partition at all. A build may lift the U-Boot lock deliberately
+         * with -DBW_ALLOW_UBOOT_WRITE=1 (tools/build.py --allow-uboot-write).
+         * The running recovery image window inside "others" (0x4300000..
+         * 0x4700000) is protected in every configuration so bootweb cannot
+         * erase itself; the vendor tag/VID blocks and all system partitions
+         * stay writable. */
+        unsigned n=0;
+#if !BW_ALLOW_UBOOT_WRITE
+        r[n].offset=0;r[n].size=BW_ENV_SG350H_OFFSET;n++;
+#endif
+        r[n].offset=BW_SG350H_BOOTWEB_OFFSET;r[n].size=BW_SG350H_BOOTWEB_SIZE;n++;
+        return n;
     }
     r[0].offset=0;r[0].size=0x300000;
     return 1;

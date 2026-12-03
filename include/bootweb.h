@@ -206,8 +206,10 @@ enum bw_layout { BW_LAYOUT_D840N = 0, BW_LAYOUT_F7005 = 1,
  * window no longer exist under our feet, so the installed-code fingerprint is
  * the first read-only erase block and the partition DTB lives at
  * kernel+0xF00000. SG350H (ZWRT) also uses the first read-only erase block but
- * stores its DTB inside the kernel1 FIT, so dtb_offset is 0 and the write floor
- * is kernel1; its root is not a single span (see BW_SG350H_UBICONCAT*). */
+ * stores its DTB inside the kernel1 FIT, so dtb_offset is 0; the U-Boot code
+ * region is locked by protected_regions() while the env block stays writable
+ * (bootcmd changes), and its root is not a single span (see
+ * BW_SG350H_UBICONCAT*). */
 struct bw_layout_info {
     uint32_t layout;
     uint32_t base_offset, base_size; /* installed-code fingerprint window */

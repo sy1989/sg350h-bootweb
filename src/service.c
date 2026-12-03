@@ -117,7 +117,26 @@ static void serve_one(struct server *s,int fast) {
     }
     if(fast||s->task.state==BW_QUEUED||s->task.state==BW_WRITING) {reject(s,fd,"task busy");goto close;}
     if(!bw_equal(r.token,s->task.token,65)) {reject(s,fd,"invalid request token");goto close;}
-    if(bw_string(r.path,"/api/upload")) {
+    if(bw_string(r.path,"/api/upload")||bw_string(r.path,"/api/upload/stock")||
+       bw_string(r.path,"/api/upload/zwrt")) {
+        if(!bw_string(r.path,"/api/upload")) {
+            /* Cross-target upload for the SG350H: the same image serves a unit
+             * on the vendor firmware and one on ZWRT, so the page can pick
+             * which partition table validates the package. This only changes
+             * the VALIDATION target -- the SG350H refusal in bw_execute()
+             * still rejects every write until the writers are implemented. */
+            uint32_t lay=bw_string(r.path,"/api/upload/stock")?BW_LAYOUT_SG350H_STOCK:BW_LAYOUT_SG350H;
+            if(s->task.layout!=BW_LAYOUT_SG350H&&s->task.layout!=BW_LAYOUT_SG350H_STOCK) {
+                reject(s,fd,"target override requires the SG350H layout");goto close;}
+            if(s->task.state==BW_RECEIVING||s->task.state==BW_QUEUED||
+               s->task.state==BW_WRITING) {
+                reject(s,fd,"another task exists; explicit cancel required");goto close;}
+            /* Copy base/token to the stack first: they live inside the task
+             * that bw_task_init() zeroes before copying them back. */
+            {char base[65],tok[65];bw_copy(base,s->task.base,65);bw_copy(tok,s->task.token,65);
+             if(bw_task_init(&s->task,s->task.buffer,s->task.capacity,base,lay,tok)) {
+                 reject(s,fd,"target switch failed");goto close;}}
+        }
         if(bw_task_begin(&s->task,(size_t)r.length,++s->next_id)) {reject(s,fd,s->task.error);goto close;}
         deadline=s->p->milliseconds(s->p->context)+300000u;
         while(s->task.received<s->task.expected) {

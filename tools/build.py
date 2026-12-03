@@ -61,9 +61,15 @@ def main():
                         help="expected SHA256 of the SG350H read-only 0x0..0x20000 BTL block. "
                              "Empty keeps the value measured on the reference unit")
     parser.add_argument("--sg350h", action="store_true",
-                        help="select the SG350H (layout 2) validation-only build: partition "
-                             "table/FDT/package gates only, no adapter and no write path "
-                             "(BW_PLATFORM_SG350H=1)")
+                        help="select the SG350H platform (layouts 2/3, picked at runtime): "
+                             "with --vendor-ram this is the real device image using the "
+                             "F7005-style runtime discovery (read-only, empty write window); "
+                             "without it the build is validation-only")
+    parser.add_argument("--allow-uboot-write", action="store_true",
+                        help="SG350H only: lift the default lock on the vendor U-Boot code "
+                             "region 0x0..0x180000 (BW_ALLOW_UBOOT_WRITE=1). The 512 KiB env "
+                             "block stays writable either way; the bootweb window inside "
+                             "others is protected in every configuration")
     parser.add_argument("--f7005-write-test", action="store_true",
                         help="ALSO enable the F7005 erase/page-write path and run a single-block "
                              "erase/write/verify/erase test inside the kernel window, choosing "
@@ -74,6 +80,8 @@ def main():
         args.vendor_ram = True
     if args.f7005_write_test and not (args.vendor_ram and (args.f7005 or args.f7005_base)):
         parser.error("--f7005-write-test requires --vendor-ram --f7005")
+    if args.allow_uboot_write and not args.sg350h:
+        parser.error("--allow-uboot-write only applies to --sg350h")
     zig = args.zig.resolve()
     if not zig.is_file():
         parser.error("provide --zig; no compiler was found")
@@ -115,6 +123,13 @@ def main():
                         '-DBW_TEST_BASE_SG350H="' + fake_sg350h + '"',
                         '-DBW_TEST_BASE_V13="' + fake + '"', "-DBW_PLATFORM_F7005=1",
                         "-o", str(build / ("bootweb-service-test" + suffix))], check=True)
+        # Same harness for the SG350H: the test presets layout 2 (no on-flash
+        # partition DTB) and the cross-target routes /api/upload/{stock,zwrt}.
+        subprocess.run([*command, str(ROOT / "src/service.c"), '-DBW_TEST_BASE="' + fake + '"',
+                        '-DBW_TEST_BASE_F7005="' + fake_f7005 + '"',
+                        '-DBW_TEST_BASE_SG350H="' + fake_sg350h + '"',
+                        '-DBW_TEST_BASE_V13="' + fake + '"', "-DBW_PLATFORM_SG350H=1",
+                        "-o", str(build / ("bootweb-service-test-sg350h" + suffix))], check=True)
     if not args.host_only or args.test_net:
         lwip = args.lwip_dir.resolve()
         net_sources = lwip_sources(lwip)
@@ -133,8 +148,12 @@ def main():
             define = ["-DBW_VENDOR_RAM_ENABLE=1",
                       '-DBW_INSTALLED_BASE="' + INSTALLED_STAGE2 + '"',
                       '-DBW_BASE_F7005="' + args.f7005_base + '"', *sg_base, *platform]
+            if args.allow_uboot_write and not args.sg350h:
+                parser.error("--allow-uboot-write only applies to --sg350h")
             if args.f7005 or args.f7005_base:
                 define.append("-DBW_PLATFORM_F7005=1")
+            if args.allow_uboot_write:
+                define.append("-DBW_ALLOW_UBOOT_WRITE=1")
             if args.vendor_write:
                 define.append("-DBW_VENDOR_WRITE_ENABLE=1")
                 name = "bootweb-write"
@@ -147,14 +166,18 @@ def main():
                 name += "-f7005"
             if args.sg350h:
                 name += "-sg350h"
+                if args.allow_uboot_write:
+                    name += "-ubootwrite"
             attach = [str(ROOT / "adapter/vendor_ram.c"), *define]
         else:
             attach = [str(ROOT / "adapter/vendor_unverified.c"), *sg_base, *platform]
             name = "bootweb-unadapted" + ("-sg350h" if args.sg350h else "")
         elf = build / (name + ".elf")
         ld = ROOT / "adapter/standalone.ld"
-        if args.f7005 or args.f7005_base:
-            ld = build / "standalone-f7005.ld"
+        if args.f7005 or args.f7005_base or args.sg350h:
+            # Both boards load bootweb at 0x93000000 (F7005: vendor bootcmd;
+            # SG350H: docs/INSTALL-SG350H.md install procedure).
+            ld = build / "standalone-93000000.ld"
             ld.write_text(
                 (ROOT / "adapter/standalone.ld").read_text(encoding="utf-8")
                 .replace("0x98000000", "0x93000000"), encoding="utf-8")

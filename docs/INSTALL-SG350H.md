@@ -1,0 +1,94 @@
+# SG350H bootweb 安装与使用（TTL 串口 + TFTP）
+
+bootweb 的 SG350H 镜像落在 **others 分区空闲尾部 0x4300000..0x4700000（4 MiB）**，
+原厂只在 others 开头写 120 字节 tag、在 0x580000 写 ZXICVID 块，这段窗口两套布局
+（原厂 14 分区 / ZWRT 7 分区）都不使用，写入它不会影响系统启动。
+
+## 构建镜像
+
+```
+python tools/build.py --zig .build/toolchain/zig-x86_64-windows-0.14.1/zig.exe \
+    --sg350h --vendor-ram
+python tools/mk_sg350h_img.py            # -> ../out/bootweb-sg350h.img
+```
+
+- 链接/加载地址 0x93000000，legacy uImage，type standalone。
+- 只读 attach：mtd_info / eth0 / RX hook 全部运行时发现（与 F7005 同一路线），
+  BTL 块 0x0..0x20000 的 SHA256 必须等于实测指纹
+  `2ddcc300c1116a019e66a3cff88c836002dd6c26ed37f11cd2b26607c3656b39`，不匹配则拒绝启动服务。
+- 运行时自动识别当前布局：读 0x200000 首页，`UBI#` → ZWRT（layout 2），否则原厂（layout 3）。
+  页面上也可以用「写入目标」切换校验表（/api/upload/stock、/api/upload/zwrt）。
+- **所有写入 fail-closed**：本版没有 SG350H 写入器，erase/write 恒 -1；
+  保护区策略见下。
+
+## 写入策略（默认构建）
+
+| 区域 | 范围 | 默认 | 说明 |
+|---|---|---|---|
+| BTL + U-Boot 代码 | 0x0..0x180000 | **锁定** | 刷坏它就失去唯一的写入器 |
+| env（含 bootcmd） | 0x180000..0x200000 | 可写* | 改 bootcmd 是写 boot 分区的主要目的 |
+| bootweb 自身窗口 | 0x4300000..0x4700000 | **锁定** | 防止恢复镜像擦掉自己 |
+| 其余分区 | — | 可写* | kernel0/kernel1/osgi/usercfg/… |
+
+\* 「可写」指校验层不阻止；实际擦写要等 SG350H 写入 ABI 实测后由写入器实现。
+需要真正解锁 U-Boot 代码区的人自行编译：
+
+```
+python tools/build.py --zig <zig> --sg350h --vendor-ram --allow-uboot-write
+```
+
+## 首次刷入（原厂 U-Boot 控制台）
+
+前置：TTL 115200 8N1；电脑 TFTP 服务器（如 tftpd64），放 `bootweb-sg350h.img`；
+网线接光猫 LAN 口，U-Boot env 已有 `ipaddr`/`serverip`（默认 192.168.1.x 段，
+用 `printenv` 核对，必要时 `setenv ipaddr ...; setenv serverip ...`）。
+
+```
+# 1. 上传到 RAM
+tftpboot 0x93000000 bootweb-sg350h.img
+
+# 2. 擦除 others 空闲尾部（不要动 0x4200000..0x4300000 的 tag 与 0x4780000 的 VID 块）
+nand erase 0x4300000 0x400000
+
+# 3. 写入（长度用镜像实际值，mk_sg350h_img.py 会打印，页对齐）
+nand write 0x93000000 0x4300000 0x24000
+
+# 4. 试运行（不改动 bootcmd）
+nand read 0x93000000 0x4300000 0x24000
+bootm 0x93000000 serve
+```
+
+`serve` 参数强制进入服务模式（SG350H 构建不采样 Reset 键：该板 gpio0 line0 的
+pinctrl 映射未实测，铁律禁止碰未验证的 GPIO mux）。服务起来后串口会打印
+`attach-readonly-net-ready`、MAC 与 token；恢复地址 192.168.9.1，电脑静态
+192.168.9.2。普通 `bootm 0x93000000`（无 serve）只做只读探测后正常返回。
+
+## 改 bootcmd（可选，刷入验证成功后再做）
+
+改 env 里的 bootcmd 让每次开机自动进入 bootweb（F7005 同款链式写法）：
+
+```
+setenv bootcmd 'nand read 0x93000000 0x4300000 0x24000; bootm 0x93000000; zxboot'
+saveenv
+```
+
+- `; zxboot` 兜底：bootweb 3 秒内未被满足即返回，原厂系统照常启动。
+- 只想手动进入时不要改 bootcmd，保留 `bootweb` 变量即可：
+  `setenv bootweb 'nand read 0x93000000 0x4300000 0x24000; bootm 0x93000000 serve'`，`saveenv`。
+- env 为单副本 512 KiB（0x180000 起，CRC 覆盖整块）；写坏只会打印
+  `*** Warning - bad CRC, using default environment` 后继续启动，不会变砖。
+
+## 回退
+
+- others 分区没有任何校验，重新 `nand erase 0x4300000 0x400000` 即可移除 bootweb。
+- bootcmd 改坏进不了系统：TTL 打断后 `setenv bootcmd zxboot; saveenv` 即还原。
+- 本安装流程完全不触碰 boot/kernel/others 头部/parameter tags/GN25L95 之外的分区。
+
+## 首次真机 bring-up 检查单
+
+1. 串口应有 `[bootweb] uboot gd=0x…`、`reloc off=… addr=…`——若 gd 不在
+   0x9E000000..0xA0000000，说明这台机器 DRAM 顶端不同，把日志发回来重新校准门限。
+2. `[bootweb] mtd candidates=` 至少 1，`rd rc=0`，BTL sha256 与上面指纹一致。
+3. `[bootweb] sg350h layout id=2`（ZWRT）或 `3`（原厂）。
+4. `eth0 mac=…` 与机身标签一致；电脑 ping 192.168.9.1 通。
+5. 打开 http://192.168.9.1/，设备信息页应显示 SG350H 与对应布局说明。

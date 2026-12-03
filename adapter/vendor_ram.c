@@ -58,10 +58,39 @@
 #ifndef BW_PLATFORM_F7005
 #define BW_PLATFORM_F7005 0
 #endif
+#ifndef BW_PLATFORM_SG350H
+#define BW_PLATFORM_SG350H 0
+#endif
+#if (BW_PLATFORM_F7005) + (BW_PLATFORM_SG350H) > 1
+#error "pick exactly one platform"
+#endif
+/* F7005MV3 and SG350H share the runtime-discovery attach. The SG350H vendor
+ * U-Boot (2021.01, 2024-10-14) is unencrypted so static addresses are
+ * theoretically recoverable, but none of the eth_current/nand_info/RX-hook
+ * slots have been measured offline yet; until they are, the attach uses the
+ * same DRAM discovery validated on F7005MV3 hardware (same 2021.01 vendor
+ * family, same link base 0x88000000, same BW_UB_IMAGE_MAGIC). Measured static
+ * addresses can replace the discovery later without changing the service. */
+#if BW_PLATFORM_F7005 || BW_PLATFORM_SG350H
+#define BW_USE_DISCOVERY 1
+#else
+#define BW_USE_DISCOVERY 0
+#endif
+/* Layout 4 (F7005MV3) has no vendor stage2 window: secure boot owns everything
+ * below 0x280000, so the installed-code fingerprint is the first read-only
+ * erase block and every writable window moves to the rebuilt table. */
 #if BW_PLATFORM_F7005
 #define BW_PROBE_START 0x0u
 #define BW_PROBE_SIZE  0x20000u
 #define BW_PROBE_BASE  BW_BASE_F7005
+#elif BW_PLATFORM_SG350H
+/* The SG350H fingerprint is the BTL block 0x0..0x20000 (measured on the
+ * reference unit, BW_BASE_SG350H). It is identical under the vendor firmware
+ * and under ZWRT: neither ever writes the boot partition, so one image serves
+ * both states and a firmware switch cannot bypass the gate. */
+#define BW_PROBE_START 0x0u
+#define BW_PROBE_SIZE  0x20000u
+#define BW_PROBE_BASE  BW_BASE_SG350H
 #else
 #define BW_PROBE_START BW_STAGE2_START
 #define BW_PROBE_SIZE  BW_STAGE2_SIZE
@@ -211,6 +240,19 @@ typedef void (*bw_do_reset_fn)(void *cmdtp, int flag, int argc,
 #define BW_ROOT_END    0x10000000u
 #define BW_ENV_START   0u
 #define BW_ENV_END     0u
+#elif BW_PLATFORM_SG350H
+/* No SG350H write window at all: the erase/page-write ABI of this vendor
+ * U-Boot has not been measured, so bw_write_in_window() can never succeed and
+ * every mutating callback stays a hard -1 even in a write-enabled build.
+ * The first bootweb install goes through the resident U-Boot console
+ * (tftpboot + nand erase/nand write, docs/INSTALL-SG350H.md); a web-driven
+ * writer is added only after the window and ABI are measured on hardware. */
+#define BW_WRITE_START 0u
+#define BW_WRITE_END   0u
+#define BW_ROOT_START  0u
+#define BW_ROOT_END    0u
+#define BW_ENV_START   0u
+#define BW_ENV_END     0u
 #else
 /* Rebuilt d840n-ubi table: kernel 16 MiB @0x300000, dtb 1 MiB @0x1300000,
  * ubi 236 MiB @0x1400000. The write window is one contiguous run from the
@@ -231,7 +273,7 @@ static void bw_copy_bytes(void *dst, const void *src, size_t n) {
     const unsigned char *s = src;
     while (n--) *d++ = *s++;
 }
-#if BW_VENDOR_WRITE_ENABLE && !BW_PLATFORM_F7005
+#if BW_VENDOR_WRITE_ENABLE && !BW_USE_DISCOVERY
 static void bw_zero_bytes(void *dst, size_t n) {
     unsigned char *d = dst;
     while (n--) *d++ = 0;
@@ -378,7 +420,7 @@ static uint64_t bw_milliseconds(void *context) {
 /* Captured by bootweb_entry (adapter/entry.c) before any compiled body in this
  * image could repurpose x18. */
 extern uintptr_t bw_entry_x18;
-#if !BW_PLATFORM_F7005
+#if !BW_USE_DISCOVERY
 static void *bw_ub_addr(uintptr_t link) { return (void *)(link + bw_ub_delta); }
 #endif
 static int bw_ptr_in_uboot(uintptr_t p) {
@@ -429,10 +471,9 @@ static int bw_ub_init(void) {
     return 0;
 }
 
-#if BW_PLATFORM_F7005
-/* ---- runtime discovery for the F7005 vendor U-Boot ----
- * No symbol table or link addresses can be recovered offline (the flashed
- * image is secure-boot encrypted and the build differs from D840N), so locate
+#if BW_USE_DISCOVERY
+/* ---- runtime discovery for the vendor U-Boot (F7005MV3, SG350H) ----
+ * No measured static symbol table is available for these vendor builds, so locate
  * the live struct mtd_info that nand_init() left in DRAM. Two independent
  * read-only probes: (a) find the "spi-nand0" string, then the qwords that
  * point at it (the mtd_info name field); (b) fingerprint size/erasesize/
@@ -576,8 +617,8 @@ static int bw_f7005_is_bad(void *context, uint32_t block) {
                          (uint64_t)block * BW_ERASE_SIZE, 0, 0, 0, 0, &bw_gd_ptr);
     return rc < 0 ? -1 : (rc ? 1 : 0);
 }
-#if BW_PLATFORM_F7005 && BW_VENDOR_WRITE_ENABLE
-/* /api/reboot on the F7005.  The read-only attach keeps bw_no_reboot; only the
+#if BW_USE_DISCOVERY && BW_VENDOR_WRITE_ENABLE
+/* /api/reboot (PSCI SYSTEM_RESET).  The read-only attach keeps bw_no_reboot; only the
  * write build (the one that can actually change flash) unlocks a real reset. */
 static int bw_f7005_reboot(void *context) {
     (void)context;
@@ -588,7 +629,7 @@ static int bw_f7005_reboot(void *context) {
     return -1;
 }
 #endif
-#if BW_PLATFORM_F7005 && (BW_F7005_WRITE_TEST || BW_VENDOR_WRITE_ENABLE)
+#if BW_USE_DISCOVERY && (BW_F7005_WRITE_TEST || BW_VENDOR_WRITE_ENABLE)
 /* Write entries from the same DRAM dump: _erase@0x70, _write_oob@0xa0.
  * _read/_write (0x80/0x88) are NULL for SPI NAND, so every page goes through
  * the oob path and the controller generates ECC. */
@@ -706,7 +747,7 @@ static int bw_f7005_write_test(void) {
     return rc;
 }
 #endif /* BW_F7005_WRITE_TEST */
-#endif /* BW_PLATFORM_F7005 && (WRITE_TEST || VENDOR_WRITE) */
+#endif /* discovery write helpers */
 static int bw_f7005_read_test(void) {
     uint64_t fn = *(volatile uint64_t *)((uintptr_t)bw_mtd + BW_MTD_READ_OOB);
     uint64_t bad = *(volatile uint64_t *)((uintptr_t)bw_mtd + BW_MTD_BLOCK_BAD);
@@ -763,7 +804,7 @@ static int bw_discover_mtd(void) {
 #endif
 
 /* ---- read-only NAND through the measured ECC path ---- */
-#if !BW_PLATFORM_F7005
+#if !BW_USE_DISCOVERY
 static int bw_nand_init(void) {
     uintptr_t slot = (uintptr_t)bw_ub_addr(BW_UB_NAND_INFO0);
     struct bw_ub_mtd *mtd = *(struct bw_ub_mtd **)slot;
@@ -821,9 +862,10 @@ static int bw_write_in_window(uint32_t offset, uint32_t length) {
     if (offset >= BW_ENV_START && end <= BW_ENV_END) return 1;
     return 0;
 }
-#if BW_PLATFORM_F7005
-/* F7005 has no linked write symbols: these wrap the self-discovered erase and
- * _write_oob entries, still bounded by the same window checks. */
+#if BW_USE_DISCOVERY
+/* Discovered write symbols: these wrap the self-discovered erase and
+ * _write_oob entries, still bounded by the same window checks. The SG350H
+ * window is empty, so the window check fails closed on that board. */
 static int bw_f7005_erase_checked(void *context, uint32_t block) {
     (void)context;
     if (!bw_mtd || (block & (BW_ERASE_SIZE - 1u)) || block >= BW_FLASH_SIZE) return -1;
@@ -872,7 +914,7 @@ static int bw_ub_reboot(void *context) {
     bw_ub_call((uintptr_t)fn, 0, 0, 0, 0, 0, 0, &bw_gd_ptr);
     return -1; /* do_reset does not return; keep a defined fallback. */
 }
-#endif /* !BW_PLATFORM_F7005 */
+#endif /* !BW_USE_DISCOVERY */
 #endif
 
 /* ---- Ethernet: measured driver callbacks, RAM-only RX hook for one recv ---- */
@@ -901,7 +943,7 @@ void bw_rx_hook_c(void *address, int length) {
     bw_copy_bytes(copy, address, (size_t)length); /* copy before DMA buffer reuse */
     if (bw_rx.receive) bw_rx.receive(bw_rx.context, copy, (size_t)length);
 }
-#if BW_PLATFORM_F7005
+#if BW_USE_DISCOVERY
 /* The vendor recv() hands each received frame to an optional callback that is
  * loaded from a page-relative 8-byte slot, with a compiled-in default:
  *   adrp Xn, page
@@ -953,14 +995,21 @@ static uintptr_t bw_eth_scan_hook_slot(void) {
             return page + (uintptr_t)(((ins >> 10) & 0xFFFu) * 8u);
         }
     }
+#if BW_PLATFORM_F7005
     return (uintptr_t)bw_eth->recv + BW_ETH_HOOK_FROM_RECV;
+#else
+    /* The fallback offset is an F7005MV3 measurement; guessing it on a
+     * different vendor build could clobber arbitrary U-Boot data. Fail
+     * closed instead: bw_eth_poll_frames() refuses to install a hook. */
+    return 0;
+#endif
 }
 static uintptr_t bw_eth_hook_slot(void) { return bw_eth_scan_hook_slot(); }
 #else
 static uintptr_t bw_eth_hook_slot(void) { return (uintptr_t)bw_ub_addr(BW_UB_ETH_RX_HOOK); }
 #endif
 static int bw_eth_init(void) {
-#if BW_PLATFORM_F7005
+#if BW_USE_DISCOVERY
     /* The vendor image exposes no eth_current symbol, so locate the unique
      * eth0 eth_device by name and require all four driver callbacks to point
      * into the relocated U-Boot. Measured 2026-11-17: state=1 (halted by the
@@ -1040,6 +1089,7 @@ static int bw_eth_poll_frames(void *context, void (*receive)(void *, const void 
     (void)context;
     if (!bw_eth || !receive) return -1;
     hook = (uintptr_t *)bw_eth_hook_slot();
+    if (!hook) return -1; /* structural scan found no RX hook slot */
     saved = *hook;
 #if BW_VENDOR_DEBUG
     if (!rxhook_logged) {
@@ -1170,6 +1220,9 @@ int bw_vendor_probe(struct bw_platform *p) {
     p->token[0] = 0;
 #if BW_PLATFORM_F7005
     p->layout = BW_LAYOUT_F7005;
+#elif BW_PLATFORM_SG350H
+    /* Refined by the runtime stock/ZWRT probe below. */
+    p->layout = BW_LAYOUT_SG350H;
 #else
     p->layout = BW_LAYOUT_D840N;
 #endif
@@ -1198,17 +1251,55 @@ int bw_vendor_probe(struct bw_platform *p) {
     bw_log_hex(BW_UB_LINK_BASE + bw_ub_delta, 8);
     bw_log_text("\r\n");
 
-#if BW_PLATFORM_F7005
-    /* Self-discovery route: the vendor image yields no symbol addresses, so
-     * locate struct mtd_info by geometry and use its own read_oob/isbad
-     * callbacks. Writes stay locked (capabilities=0, erase/write_page are the
-     * bw_no_* stubs), and the 24 MiB upload buffer serves the DTB probe and
-     * the in-RAM package task. */
+#if BW_USE_DISCOVERY
+    /* Self-discovery route: the vendor image yields no measured symbol
+     * addresses, so locate struct mtd_info by geometry and use its own
+     * read_oob/isbad callbacks. Writes stay locked on the SG350H (empty
+     * window), and the 24 MiB upload buffer serves the DTB probe and the
+     * in-RAM package task. */
+#if !BW_PLATFORM_SG350H
     (void)base;
+#endif
     if (bw_discover_mtd()) {
         bw_progress(p, "discover-rejected: mtd_info not found in DRAM", 0, 0);
         return -1;
     }
+#if BW_PLATFORM_SG350H
+    /* Fingerprint gate: the BTL block 0x0..0x20000 is constant across the
+     * vendor firmware and ZWRT (neither writes the boot partition), so the
+     * same image is gated on both. Fail closed on any mismatch: the console
+     * always logs the measured hash so a new unit can be re-measured and
+     * rebuilt with --sg350h-base. */
+    if (bw_f7005_read(0, BW_PROBE_START, bw_upload, BW_PROBE_SIZE)) {
+        bw_progress(p, "probe-rejected: BTL block read failed", 0, 0);
+        return -1;
+    }
+    bw_sha256(bw_upload, BW_PROBE_SIZE, base);
+    bw_log_text("[bootweb] nand: read ok, base sha256=");
+    bw_log_text(base);
+    bw_log_text("\r\n");
+    if (!BW_PROBE_BASE[0] || !bw_same_text(base, BW_PROBE_BASE)) {
+        bw_progress(p, "probe-rejected: installed BTL hash mismatch/unmeasured", 0, 0);
+        return -1;
+    }
+    /* Runtime layout pick, same image for stock and ZWRT: page 0 of
+     * 0x200000 is the stock kernel0 (ZTE header 99..44..55..aa..) under the
+     * vendor firmware and PEB 0 of ubiconcat0 (UBI# EC header) under ZWRT.
+     * A wrong guess only selects which package validator rejects the
+     * upload, so it fails closed either way. */
+    if (bw_f7005_read(0, BW_SG350H_UBICONCAT0_OFFSET, bw_scratch, BW_PAGE_SIZE)) {
+        bw_progress(p, "probe-rejected: layout probe read failed", 0, 0);
+        return -1;
+    }
+    if (bw_scratch[0] == 'U' && bw_scratch[1] == 'B' &&
+        bw_scratch[2] == 'I' && bw_scratch[3] == '#')
+        p->layout = BW_LAYOUT_SG350H;
+    else
+        p->layout = BW_LAYOUT_SG350H_STOCK;
+    bw_log_text("[bootweb] sg350h layout id=");
+    bw_log_hex((uint32_t)p->layout, 1);
+    bw_log_text("\r\n");
+#endif
 #if BW_F7005_WRITE_TEST
     (void)bw_f7005_write_test();
 #endif
@@ -1221,7 +1312,11 @@ int bw_vendor_probe(struct bw_platform *p) {
     p->nand.erase = bw_f7005_erase_checked;
     p->nand.write_page = bw_f7005_write_checked;
     p->reboot = bw_f7005_reboot;
+#if BW_PLATFORM_SG350H
+    bw_progress(p, "attach-write-gated: SG350H window empty, all writes fail closed", 0, 0);
+#else
     bw_progress(p, "attach-readwrite: kernel+dtb+root install unlocked", 0, 0);
+#endif
 #else
     bw_progress(p, "attach-readonly: mtd discovered, writes locked", 0, 0);
 #endif
