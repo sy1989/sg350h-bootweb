@@ -14,9 +14,12 @@ $('theme').onclick=()=>{const next=document.documentElement.dataset.theme==='lig
  * brings the per-partition cards back for a single kernel/usercfg/plugin
  * image; the choice is remembered per browser. */
 const advKey='bootweb-advanced';let advanced=false;try{advanced=localStorage.getItem(advKey)==='1';}catch(e){}
-/* Auto-fix bootcmd after a self-upgrade, opt-in and remembered per browser.
- * Checking the box is the authorization to write env -- no second prompt. */
-const fixKey='bootweb-bootcmd-autofix';let autoFix=false;try{autoFix=localStorage.getItem(fixKey)==='1';}catch(e){}
+/* Auto-fix bootcmd after a self-upgrade: on by default (an upgrade that leaves
+ * bootcmd pointing at 0x4300000 without the chain is the common way to lose the
+ * page), remembered per browser once the operator touches the box. Checking it
+ * is the authorization to write env -- no second prompt. */
+const fixKey='bootweb-bootcmd-autofix';let autoFix=true;
+try{const s=localStorage.getItem(fixKey);if(s!==null)autoFix=s==='1';}catch(e){}
 $('advMode').checked=advanced;
 $('autoFix').checked=autoFix;
 $('autoFix').onchange=()=>{autoFix=$('autoFix').checked;try{localStorage.setItem(fixKey,autoFix?'1':'0');}catch(e){}};
@@ -350,8 +353,8 @@ async function refresh(){if(polling)return;polling=true;try{const r=await fetch(
  * so a typo never reaches flash. Default 0x4300000 is what bootcmd loads.
  * The upper bound DEPENDS ON THE CHOSEN IMAGE: 4 MiB end minus the blocks the
  * image occupies, so the tail of the image never crosses 0x4700000. Until a
- * file is chosen there is no meaningful bound and the address field stays
- * hidden behind the page-level advanced toggle. */
+ * file is chosen there is no meaningful bound, and the field is greyed out
+ * unless the page-level advanced switch is on. */
 const UPG_START=0x4300000,UPG_END=0x4700000,UPG_BLOCK=0x20000,UPG_HDR=64;
 function upgMaxAddr(){const f=$('upgfile').files[0];if(!f)return null;
  const payload=f.size-UPG_HDR;if(payload<1)return null;
@@ -367,11 +370,14 @@ function upgradeTarget(){
  if(addr%UPG_BLOCK)return {error:'地址须按 128 KiB（0x20000）对齐'};
  return {path:'/api/upgrade/'+addr,addr:addr};}
 function upgAddrRefresh(){const max=upgMaxAddr();
- $('upgAddrHint').textContent=max===null?'先选镜像后显示可写上限（4 MiB 末尾减去镜像占用）':
-  '可写范围 '+hex(UPG_START)+'~'+hex(max)+'，写别处不改变下次启动镜像';}
+ $('upgAddrHint').textContent=max===null?'上限选好文件后计算':'上限 '+hex(max);}
 $('board').oninput=buttons;$('agree').onchange=buttons;
 $('upgfile').onchange=()=>{upgAddrRefresh();buttons();};
-$('upgAdv').onchange=()=>{$('upgAddrLine').hidden=!$('upgAdv').checked;$('envBox').hidden=!$('upgAdv').checked;upgAddrRefresh();buttons();};
+/* The field is always on screen; only the advanced switch makes it editable
+ * (and only then does the parenthetical about the bound mean anything). */
+$('upgAdv').onchange=()=>{const on=$('upgAdv').checked;
+ if(!on)$('upgAddr').value='0x4300000';   /* the non-advanced target is always 0x4300000 */
+ $('upgAddrLbl').hidden=!on;$('upgAddr').disabled=!on;$('envBox').hidden=!on;upgAddrRefresh();buttons();};
 $('upgAddr').oninput=buttons;
 $('ptable').onchange=()=>{tableId=$('ptable').value;showView(view);drawParts(true);detectWhole();buttons();};
 $('rpick').onclick=()=>$('rfile').click();

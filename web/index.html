@@ -43,8 +43,8 @@ env 不在分区刷写里：改 bootcmd、整块备份/刷写 env 在「bootweb 
 <section id="viewTools" class="hidden"><h2>bootweb 与 env <label class="adv" id="upgAdvBox" title="指定 bootweb 写入地址，并打开 env 块备份与刷写"><input id="upgAdv" type="checkbox">高级模式</label></h2>
 <details open><summary>bootweb 自升级（写 0x4300000，写完回读校验）</summary>
 <label for="upgfile">bootweb 镜像（.img）</label><input id="upgfile" type="file" accept=".img,.bin">
-<label id="upgAddrLine" for="upgAddr" hidden>目标地址（十六进制，128 KiB 对齐，下限 <code>0x4300000</code>，上限见下；选好镜像后按 4 MiB 窗口末尾减去镜像占用空间算出）
-<input id="upgAddr" type="text" value="0x4300000" spellcheck="false" size="12"><span id="upgAddrHint" class="hint"></span></label>
+<label id="upgAddrLine" for="upgAddr">目标地址<span id="upgAddrLbl" hidden>（十六进制，128 KiB 对齐，下限 <code>0x4300000</code>，<span id="upgAddrHint">上限选好文件后计算</span>）</span>
+<input id="upgAddr" type="text" value="0x4300000" spellcheck="false" size="12" disabled></label>
 <div class="row"><button id="upgrade" type="button" disabled>升级 bootweb</button><span id="upgNote" class="hint"></span></div>
 <label class="chk"><input id="autoFix" type="checkbox">升级后自动检查并补上 bootcmd 启动命令（勾选即授权写入 env，不再二次确认）</label>
 <small>校验 uImage 头/数据 CRC → 写一次 → 整块回读 SHA256。无暂存副本：写坏/断电只能 TTL+tftp 恢复。高级模式可写到 4 MiB 窗口内任意 128 KiB 对齐地址（如 <code>0x4500000</code> 存第二份），并打开 env 块；但 <strong>bootcmd 只从 0x4300000 加载</strong>，写别处不改变下次启动镜像；越界/未对齐会被拒绝。勾选自动补命令后，升级完读 bootcmd，缺 <code>0x4300000 → 0x93000000</code> 就接到原命令前面兜底；env CRC 异常时不写。</small></details>
