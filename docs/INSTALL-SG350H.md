@@ -87,7 +87,8 @@ python tools/mk_sg350h_img.py            # -> out/bootweb-sg350h.img
 
 「整片写」是左栏独立的一页，固定按**原厂分区表**切片，与当前选中的表无关：分区按原厂 DTB 顺序列出并标
 `mtd0`（整片视图）~`mtd14`（GN25L95_datas），编号取自 `src/fdt.c:366` 的校验表，不是内部表行号；
-env 是 boot 尾部子区、不单独占 mtd，也不随整片写：整块读写在「bootweb 与 env」页。默认跳过整个 boot 分区（0x0..0x200000，含 U-Boot 代码与 env）；
+env 是 boot 尾部子区、不单独占 mtd，也不随整片写：整块读写在「bootweb 与 env」页的「高级模式」里。
+选中 ZWRT 表时这一页不出现（它固定按原厂表切片），左栏只剩「分区刷写」与「bootweb 与 env」。默认跳过整个 boot 分区（0x0..0x200000，含 U-Boot 代码与 env）；
 「同时写入 boot 分区」勾选框仅在固件报 `can_uboot_write=true` 时可用，否则灰色禁用——勾选才把这段一起写。
 
 需要真正解锁 U-Boot 代码区的人自行编译（放开后才会在 `/api/state` 报告 `can_uboot_write`）：
@@ -163,7 +164,7 @@ saveenv
   `*** Warning - bad CRC, using default environment` 后继续启动，不会变砖。
 
 也可以直接在页面上改（写版固件）：左栏「bootweb 与 env」页的 bootcmd 段，文本框里就是当前值，下面显示这一块的
-CRC 结论；改完点「写入 bootcmd」。同一页的 bootenv 段可整块读写 512 KiB env 镜像（写入后回读校验）。设备只替换 `bootcmd` 一个变量，`ethaddr`、`mtdparts` 等厂商变量逐字节
+CRC 结论；改完点「写入 bootcmd」。同一页「高级模式」里的 bootenv 段可整块读写 512 KiB env 镜像（写入后回读校验）。设备只替换 `bootcmd` 一个变量，`ethaddr`、`mtdparts` 等厂商变量逐字节
 保留，整块 CRC 重算后回读校验。**CRC 本来就不对的块会拒绝写入**——先整块恢复 `env`，不要在坏块上叠写。
 串口 `setenv` 仍然是最后的兜底。
 

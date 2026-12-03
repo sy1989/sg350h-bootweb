@@ -22,17 +22,23 @@ $('autoFix').checked=autoFix;
 $('autoFix').onchange=()=>{autoFix=$('autoFix').checked;try{localStorage.setItem(fixKey,autoFix?'1':'0');}catch(e){}};
 $('advMode').onchange=()=>{advanced=$('advMode').checked;try{localStorage.setItem(advKey,advanced?'1':'0');}catch(e){}
 drawnSig='';drawParts(true);detectWhole();buttons();};
-/* The left column switches between two pages: the partition work and the
- * bootweb/bootcmd corner. The device serves one document, so this is a display
- * switch, not a navigation -- nothing is lost when switching back. */
+/* The left column switches between three pages: the partition work, the whole
+ * dump, and the bootweb/env corner. The device serves one document, so this is
+ * a display switch, not a navigation -- nothing is lost when switching back. */
 let view='parts';
-function showView(v){view=v;
+/* The table dropdown is the one control every page needs -- it decides what a
+ * write is checked against -- so it stays at the top of the column; only the
+ * jump list under it belongs to the partition page. The whole-flash page
+ * slices the vendor table, so it does not exist while ZWRT is selected. */
+const wholeAvail=()=>tableNow()!=='zwrt';
+function showView(v){
+if(v==='whole'&&!wholeAvail())v='parts';
+view=v;
 $('restoreSel').classList.toggle('hidden',!isSG()||v!=='parts');
 $('viewWhole').classList.toggle('hidden',!isSG()||v!=='whole');
 $('viewTools').classList.toggle('hidden',!isSG()||v!=='tools');
-/* The partition list belongs to the partition page only: the other two pages
- * are not addressed by it. */
-$('sideTable').classList.toggle('hidden',v!=='parts');
+$('pnav').hidden=v!=='parts';
+$('vWhole').classList.toggle('hidden',!wholeAvail());
 $('vParts').classList.toggle('on',v==='parts');$('vWhole').classList.toggle('on',v==='whole');$('vTools').classList.toggle('on',v==='tools');
 if(v==='tools')loadBootcmd();}
 $('vParts').onclick=()=>showView('parts');$('vWhole').onclick=()=>showView('whole');$('vTools').onclick=()=>showView('tools');
@@ -124,12 +130,18 @@ const k=BWCore.fileKind(f.size,c.p,geom(),Math.min((state&&state.upload_capacity
 if(!c.modeTouched&&k.ok&&k.mode)c.mode.value=k.mode;
 c.note.textContent=f.name+' · '+(f.size/1048576).toFixed(2)+' MiB — '+k.note+(c.mode.value&&c.mode.value!==k.mode?'（手动'+c.mode.value+'）':'');c.note.className='pd '+(k.ok?'good':'bad');buttons();
 await scanOthers(c,f);buttons();}
-function drawParts(force){const parts=visibleParts();const id=tableId||runningTable();
+function drawParts(force){const id=tableId||runningTable();
+/* Cards and the jump list follow mtd order (flash layout order), not the API
+ * table's grouping -- the mtd numbers are printed on them, so they must read
+ * in sequence. visibleParts() already returns a fresh array. */
+const parts=visibleParts().sort((a,b)=>mtdOf(id,a.name)[0]-mtdOf(id,b.name)[0]);
 const sig=id+'|'+(showAll()?'all':'one')+'|'+parts.map(p=>p.name+(opened[p.name]?'+':'')).join(',');
 if(!force&&sig===drawnSig)return;drawnSig=sig;
 const box=$('cards'),nav=$('pnav');box.textContent='';nav.textContent='';cards=[];
-nav.hidden=!parts.length;
-$('pnote').textContent=id?(id===runningTable()?'与设备当前运行的分区表一致。':'与设备当前运行的分区表不同：写入按此表校验；两张表物理重叠（原厂 kernel0 = ubiconcat0，usercfg…plugin = ubiconcat1）。'):'';
+/* The jump list is redrawn on every refresh, so it has to re-apply the page
+ * gate too, or a refresh would bring it back on the other pages. */
+nav.hidden=view!=='parts'||!parts.length;
+$('pnote').textContent=id?(id===runningTable()?'与设备当前运行的分区表一致。':'与设备当前运行的表不同：写入按此表校验；两表物理重叠（kernel0=ubiconcat0，usercfg…plugin=ubiconcat1）。'):'';
 for(const p of parts){const lock=locked(p),el=document.createElement('div'),ph=document.createElement('div');
 const pick=document.createElement('input'),b=document.createElement('b'),sz=document.createElement('span');
 /* mtd number/label from the authoritative DTB order, not the internal table's
@@ -280,6 +292,9 @@ $('upgrade').disabled=sending||!canUpg||!$('upgfile').files[0]||!!upgradeTarget(
 $('upgNote').textContent=!isSG()?'':(!state||!state.can_upgrade?'当前构建不能写（RAM 版），请用 --vendor-write 版本':'');
 $('advBox').hidden=!(isSG()&&tableNow()==='zwrt');
 $('restoreSel').classList.toggle('hidden',!isSG()||view!=='parts');$('viewWhole').classList.toggle('hidden',!isSG()||view!=='whole');$('viewTools').classList.toggle('hidden',!isSG()||view!=='tools');
+/* The device layout can change under us (a restore reboots into another
+ * table), so re-check the whole-flash page here too. */
+$('vWhole').classList.toggle('hidden',!wholeAvail());if(view==='whole'&&!wholeAvail())showView('parts');
 /* U-Boot whole-flash tick is greyed out unless THIS build lifted the lock. */
 const canUboot=!!(state&&state.can_uboot_write);
 $('includeUboot').disabled=!canUboot;
@@ -350,9 +365,9 @@ function upgAddrRefresh(){const max=upgMaxAddr();
   '可写范围 '+hex(UPG_START)+'~'+hex(max)+'，写别处不改变下次启动镜像';}
 $('board').oninput=buttons;$('agree').onchange=buttons;
 $('upgfile').onchange=()=>{upgAddrRefresh();buttons();};
-$('upgAdv').onchange=()=>{$('upgAddrLine').hidden=!$('upgAdv').checked;upgAddrRefresh();buttons();};
+$('upgAdv').onchange=()=>{$('upgAddrLine').hidden=!$('upgAdv').checked;$('envBox').hidden=!$('upgAdv').checked;upgAddrRefresh();buttons();};
 $('upgAddr').oninput=buttons;
-$('ptable').onchange=()=>{tableId=$('ptable').value;drawParts(true);detectWhole();buttons();};
+$('ptable').onchange=()=>{tableId=$('ptable').value;showView(view);drawParts(true);detectWhole();buttons();};
 $('rpick').onclick=()=>$('rfile').click();
 $('rfile').onchange=()=>{$('wbw').checked=false;$('wbwLine').hidden=true;detectWhole();};
 function showFile(){const f=$('file').files[0];if(!f){$('uploadText').textContent='';$('uploadText').className='';return;}const bad=f.size<1536||f.size>maxUpload;$('uploadText').textContent=f.name+' · '+(f.size/1048576).toFixed(1)+' MiB'+(bad?'（超出上限 '+mb(maxUpload)+' MiB）':'');$('uploadText').className=bad?'bad':'good';buttons();}

@@ -39,7 +39,7 @@ aside select{width:100%;padding:8px 10px;background:var(--panel-2);color:inherit
 .adv input{margin:0;accent-color:var(--accent)}
 .adv:has(input:checked){color:var(--fg);border-color:var(--accent)}
 /* display:grid/flex on these ids beats .hidden, so spell the ids out. */
-#cards.hidden,#bulkRow.hidden,#pnav[hidden]{display:none}
+#cards.hidden,#bulkRow.hidden,#pnav[hidden],#vnav button.hidden,#envBox[hidden]{display:none}
 #wholeBox .row{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-top:8px}
 #wholeBox .row button{margin:0}
 /* "others" card: the image itself decides whether bootweb survives. */
