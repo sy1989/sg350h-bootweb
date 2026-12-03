@@ -19,10 +19,12 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from host.core import Core, EnvStatus, LAYOUTS, Result, Task, ValidationError
 from host.simulator import SparseNand
-from fixtures import (BOARD, F7005_BOARD, F7005_PREFIX, PREFIX, UBI_BOOTARGS, boot,
-                      fdt_f7005, fdt_d840nubi, fit, meta, meta_f7005, nand_seed,
-                      nand_seed_f7005, root, squashfs, sys_parts_f7005, sys_parts_d840nubi,
-                      system, tar, trailer, ubi, uimage)
+from fixtures import (BOARD, F7005_BOARD, F7005_PREFIX, PREFIX, SG350H_BOARD,
+                      SG350H_PREFIX, UBI_BOOTARGS, boot, fdt_f7005, fdt_d840nubi,
+                      fdt_sg350h, fit, meta, meta_f7005, meta_sg350h, nand_seed,
+                      nand_seed_f7005, root, squashfs, sys_parts_f7005,
+                      sys_parts_d840nubi, sys_parts_sg350h, system, tar, trailer,
+                      ubi, uimage)
 
 
 class ValidatorTests(unittest.TestCase):
@@ -54,6 +56,16 @@ class ValidatorTests(unittest.TestCase):
         self.assertEqual(self.core.validate(system(format=tarfile.GNU_FORMAT)).count, 3)
         # The default layout of the binding is the rebuilt D840N V13 table.
         self.assertEqual(self.core.validate(system()).layout, 0)
+
+    def test_sg350h_table_is_registered(self):
+        # Layout 2 publishes the measured BTL fingerprint by default, recognises
+        # a star,sg350h package and stops at the missing concat writer.
+        self.assertEqual(LAYOUTS["sg350h"], 2)
+        self.assertRegex(self.core.base_for("sg350h"), r"^[0-9a-f]{64}$")
+        with self.assertRaises(ValidationError) as raised:
+            self.core.validate(system(sys_parts_sg350h(), prefix=SG350H_PREFIX),
+                               layout="sg350h")
+        self.assertIn("concat UBI/root writer is not implemented", str(raised.exception))
 
     def test_accepts_upstream_root_member_alias(self):
         # sysupgrade-tar.sh names the root member "root"; bootweb must accept it
@@ -108,8 +120,8 @@ class ValidatorTests(unittest.TestCase):
         p = sys_parts_d840nubi()
         p["dtb"] = fdt_f7005()
         self.reject(system(p), "wrong FDT board")
-        # Only ids 0 (D840N) and 1 (F7005) exist; every deleted/unknown id fails.
-        for layout in (2, 3, 4, 5, 0xffffffff):
+        # Only ids 0 (D840N), 1 (F7005) and 2 (SG350H) exist; every other id fails.
+        for layout in (3, 4, 5, 0xffffffff):
             rc, message = self.raw(system(), layout)
             self.assertNotEqual(rc, 0, layout)
             self.assertIn("unsupported partition layout id", message)
@@ -594,6 +606,91 @@ class F7005Tests(EngineHarness, unittest.TestCase):
         rc, error = self.execute(self.package(), nand, "f7005")
         self.assertNotEqual(rc, 0)
         self.assertIn("native layout gate is locked", error)
+        self.assertEqual(nand.events, [])
+
+
+class SG350HTests(EngineHarness, unittest.TestCase):
+    """Layout 2: the ZWRT 7-partition table of star,sg350h. The table, the FDT
+    gate and the package checks exist; the concat(ubiconcat0,ubiconcat1) writer
+    does not, so a package that passes every gate is still refused before any
+    erase can be reached."""
+
+    WRITER = "concat UBI/root writer is not implemented"
+
+    def package(self, replace=None, **kwargs):
+        parts = sys_parts_sg350h()
+        parts.update(replace or {})
+        return system(parts, prefix=SG350H_PREFIX, **kwargs)
+
+    def kernel(self, **kwargs):
+        return {"kernel": fit(dtb=fdt_sg350h(**kwargs))}
+
+    def reject(self, data, message, **kwargs):
+        with self.assertRaises(ValidationError) as raised:
+            self.core.validate(data, layout="sg350h", **kwargs)
+        if message:
+            self.assertIn(message, str(raised.exception))
+        return raised.exception
+
+    def test_recognises_the_table_then_refuses_to_write(self):
+        # Reaching the refusal proves CONTROL, metadata, the FIT container and
+        # the embedded 7-partition DTB all passed their gates.
+        self.reject(self.package(), self.WRITER)
+        # The installed DTB publishes the same table twice (one per controller).
+        self.reject(self.package(self.kernel(tables=2)), self.WRITER)
+        # A raw squashfs root is still parsed as a rootfs.ubi source.
+        self.reject(self.package({"rootfs.ubi": squashfs(300000)}), self.WRITER)
+
+    def test_rejects_wrong_board_or_wrong_table(self):
+        self.reject(self.package(self.kernel(board="skyworth,sk-d840n")), "wrong FDT board")
+        for case in (dict(changes={"boot": (0x0, 0x400000)}),
+                     dict(changes={"ubiconcat0": (0x200000, 0x1000000)}),
+                     dict(changes={"kernel1": (0x2200000, 0x1000000)}),
+                     dict(changes={"others": (0x4100000, 0x600000)}),
+                     dict(changes={"parameter tags": (0x4800000, 0x200000)}),
+                     dict(changes={"ubiconcat1": (0x4c00000, 0xb200000)}),
+                     dict(changes={"GN25L95_datas": (0xff00000, 0x200000)}),
+                     dict(labels={"ubiconcat0": "ubi0"}),
+                     dict(readonly=False),
+                     dict(extra=("factory", (0x1000000, 0x100000))),
+                     dict(concat_size=0xd200000)):
+            with self.subTest(case=case):
+                self.reject(self.package(self.kernel(**case)), "FDT")
+        self.reject(self.package(self.kernel(mtd_alias="mtd1")), "mtd alias")
+        self.reject(self.package(self.kernel(bootargs="root=/dev/ubiblock0_0")),
+                    "must not carry bootargs")
+
+    def test_other_tables_reject_this_dtb(self):
+        for prefix, parts, layout in ((PREFIX, sys_parts_d840nubi(), "d840n-ubi"),
+                                      (F7005_PREFIX, sys_parts_f7005(), "f7005")):
+            parts["dtb"] = fdt_sg350h()
+            with self.assertRaises(ValidationError) as raised:
+                self.core.validate(system(parts, prefix=prefix), layout=layout)
+            self.assertIn("FDT", str(raised.exception))
+
+    def test_metadata_and_control_must_match_the_table(self):
+        self.reject(self.package(metadata=meta()), "wrong metadata board/target")
+        self.reject(self.package(metadata=meta(board=SG350H_BOARD,
+                                               devices=("zte,f7005mv3",))),
+                    "missing supported device identifiers")
+        parts = sys_parts_sg350h()
+        parts["CONTROL"] = b"BOARD=other\n"
+        self.reject(system(parts, prefix=SG350H_PREFIX, metadata=meta_sg350h()),
+                    "CONTROL board")
+
+    def test_capacities_follow_the_measured_table(self):
+        # kernel1 is one 32 MiB slot; the embedded DTB must stay under 1 MiB.
+        self.reject(self.package({"kernel": fit(payload=b"x" * 0x2000001,
+                                                dtb=fdt_sg350h())}), "capacity")
+
+    def test_uboot_packages_are_rejected_on_layout_two(self):
+        self.reject(boot(self.core.base_for("sg350h")), "U-Boot updates are not supported")
+
+    def test_execute_refuses_the_layout_before_touching_nand(self):
+        nand = SparseNand(b"B" * 0x200000, layout="sg350h")
+        rc, error = self.execute(self.package(), nand, "sg350h")
+        self.assertNotEqual(rc, 0)
+        self.assertIn("validation-only", error)
         self.assertEqual(nand.events, [])
 
 

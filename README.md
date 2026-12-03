@@ -89,7 +89,9 @@ python3 tools/mk_f7005_img.py
 
 工具拒绝覆盖已有输出，拒绝全量 boot 载荷、未知基底和保护区变化。校验通过只证明格式与哈希一致，**不证明候选程序能启动，也不证明 BTL、ECC 或串口救援兼容**。
 
-只剩两张分区表：`d840n-ubi`（D840N V13 现役：boot 2M、bootweb 1M、kernel 16M、dtb 1M、ubi 236M，无 factory；5 个业务分区 + 只读 env 节点）和 `f7005`（F7005MV3：u-boot 3M、others 2M（尾部 256K 放 bootweb）、parameter tags 2M、kernel 16M、ubi 233M；5 个业务分区，whole flash 视图可选，DTB 由 FIT 携带、仅校验）。F7005 的 bootweb 链接在 `0x93000000`，上传缓冲 120 MiB；UBI 改为逐 PEB 流式生成，整包上限约 120 MiB。两边 root 镜像成员统一为 `rootfs.ubi`，同时接受官方 `sysupgrade.bin` 里的 `root` 成员（无需重打包）：root 是裸 squashfs 时，设备端按 libubigen 格式现场生成 UBI（`rootfs` 静态卷 + 空 `rootfs_data` 动态卷，首启格式化）；root 已是 `UBI#` 时原样写入。D840N 的 `current240`/`native241`/`recovery237`/`factory217` 历史表已删除；仍在使用旧表的设备必须先用当前表整机重刷。真实设备布局由 NAND 内容决定，不能通过网页或 `--layout` 开关改变。
+现在有三张分区表：`d840n-ubi`（D840N V13 现役：boot 2M、bootweb 1M、kernel 16M、dtb 1M、ubi 236M，无 factory；5 个业务分区 + 只读 env 节点）、`f7005`（F7005MV3：u-boot 3M、others 2M（尾部 256K 放 bootweb）、parameter tags 2M、kernel 16M、ubi 233M；5 个业务分区，whole flash 视图可选，DTB 由 FIT 携带、仅校验）和 `sg350h`（SG350H/ZWRT：boot 2M、ubiconcat0 32M、kernel1 32M、others 6M、parameter tags 4M、ubiconcat1 179M、GN25L95_datas 1M；7 个分区，无 mtd alias、`/chosen` 不带 bootargs，ubi0 是 ubiconcat0+ubiconcat1 的 concat 共 211 MiB）。F7005 的 bootweb 链接在 `0x93000000`，上传缓冲 120 MiB；UBI 改为逐 PEB 流式生成，整包上限约 120 MiB。两边 root 镜像成员统一为 `rootfs.ubi`，同时接受官方 `sysupgrade.bin` 里的 `root` 成员（无需重打包）：root 是裸 squashfs 时，设备端按 libubigen 格式现场生成 UBI（`rootfs` 静态卷 + 空 `rootfs_data` 动态卷，首启格式化）；root 已是 `UBI#` 时原样写入。D840N 的 `current240`/`native241`/`recovery237`/`factory217` 历史表已删除；仍在使用旧表的设备必须先用当前表整机重刷。真实设备布局由 NAND 内容决定，不能通过网页或 `--layout` 开关改变。
+
+`sg350h` 目前只做**识别与校验**：布局表、7 分区 FDT 门禁（两套控制器视图与 `/ubi-concat` 都会逐项核对）、包结构与容量（kernel1 ≤ 32 MiB、root ≤ 211 MiB）均生效，但 root 要跨 ubiconcat0/ubiconcat1 两段物理区按 PEB 重放，这一写入器尚未实现，因此 `bw_validate()` 在门禁通过后明确拒绝、`bw_execute()` 直接返回 `SG350H layout is validation-only`，任何包都不可能走到擦除。该布局的 env 是 0x180000 起 512 KiB 单副本（CRC 覆盖整块、无 envver），既不是 D840N 的 128 KiB 块也不能用它的模板修复，service 只报"未知"。构建：`tools/build.py --sg350h`（校验用，不含适配层）或 `--sg350h-base <SHA256>` 覆盖 0x0..0x20000 BTL 指纹（默认取本机实测值）。
 
 ## 源码与交付说明
 

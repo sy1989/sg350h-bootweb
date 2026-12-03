@@ -12,6 +12,19 @@ BOARD = "skyworth_sk-d840n"
 PREFIX = "sysupgrade-" + BOARD
 F7005_BOARD = "zte_f7005mv3"
 F7005_PREFIX = "sysupgrade-" + F7005_BOARD
+SG350H_BOARD = "star_sg350h"
+SG350H_PREFIX = "sysupgrade-" + SG350H_BOARD
+# ZWRT (ImmortalWrt) star,sg350h table, exactly as sg350h-inner.dtb declares it.
+# ubi0 is concat(ubiconcat0,ubiconcat1) = 211 MiB and is described under
+# /ubi-concat; kernel1 sits between the two halves. No mtd aliases, no /chosen.
+SG350H_PARTS = [("boot", 0x0, 0x200000, True),
+                ("ubiconcat0", 0x200000, 0x2000000, False),
+                ("kernel1", 0x2200000, 0x2000000, False),
+                ("others", 0x4200000, 0x600000, True),
+                ("parameter tags", 0x4800000, 0x400000, True),
+                ("ubiconcat1", 0x4c00000, 0xb300000, False),
+                ("GN25L95_datas", 0xff00000, 0x100000, True)]
+SG350H_UBI = 0xd300000
 # whole-flash child first, then the third-party 5-partition table; DT order is
 # the /dev/mtdN numbering, exactly as zx279133-zte-f7005mv3.dts declares it.
 # The env stays at 0x280000 but is not a node; bootweb lives in the last
@@ -187,6 +200,62 @@ def fdt_d840nubi(*, board="skyworth,sk-d840n", bootargs=UBI_BOOTARGS, changes=No
                         56 + len(tree), 40, 17, 16, 0, len(strings), len(tree)) + bytes(16) + tree + strings)
 
 
+def fdt_sg350h(*, board="star,sg350h", bootargs=None, changes=None, labels=None,
+               readonly=True, mtd_alias=None, tables=1, concat=True,
+               concat_size=SG350H_UBI, extra=None):
+    """ZWRT SG350H DTB: the 7-partition table published once per flash
+    controller (`tables` copies; the installed DTB carries two identical ones),
+    plus the concat view ubi0 is attached over. No mtd aliases and no /chosen
+    bootargs: the U-Boot environment supplies the cmdline."""
+    strings = bytearray()
+    offsets = {}
+
+    def prop(name, value):
+        if name not in offsets:
+            offsets[name] = len(strings)
+            strings.extend(name.encode() + b"\0")
+        return struct.pack(">III", 3, len(value), offsets[name]) + value + bytes(-len(value) % 4)
+
+    def node(name, properties, children=()):
+        text = name.encode() + b"\0"
+        return (struct.pack(">I", 1) + text + bytes(-len(text) % 4) +
+                b"".join(prop(*p) for p in properties.items()) + b"".join(children) + struct.pack(">I", 2))
+
+    def cells():
+        return {"compatible": b"fixed-partitions\0",
+                "#address-cells": struct.pack(">I", 1),
+                "#size-cells": struct.pack(">I", 1)}
+
+    children = []
+    parts = list(SG350H_PARTS)
+    if extra:
+        # extra = (label, (offset, size)): an eighth partition, not read-only.
+        parts.append((extra[0], extra[1][0], extra[1][1], False))
+    for label, off, size, ro in parts:
+        off, size = (changes or {}).get(label, (off, size))
+        props = {"label": (labels or {}).get(label, label).encode() + b"\0",
+                 "reg": struct.pack(">II", off, size)}
+        if ro and readonly:
+            props["read-only"] = b""
+        children.append(node("partition@" + format(off, "x"), props))
+    table = node("partitions", cells(), children)
+    flashes = [node(name, {}, [table]) for name in ("flash", "nand")[:max(1, tables)]]
+    extra_nodes = []
+    if concat:
+        extra_nodes.append(node("ubi-concat", {}, [node("partitions", cells(), [
+            node("partition@0", {"label": b"ubi\0",
+                                 "reg": struct.pack(">II", 0, concat_size)})])]))
+    aliases = {"serial0": b"/soc/serial@10d0d000\0"}
+    if mtd_alias:
+        aliases[mtd_alias] = b"/flash/partitions/partition@0\0"
+    chosen = {} if bootargs is None else {"bootargs": bootargs.encode() + b"\0"}
+    tree = node("", {"compatible": board.encode() + b"\0zte,sg351-sg350-v1.1\0zte,zx279133\0"},
+                [node("aliases", aliases), node("chosen", chosen)] + flashes + extra_nodes)
+    tree += struct.pack(">I", 9)
+    return (struct.pack(">10I", 0xd00dfeed, 56 + len(tree) + len(strings), 56,
+                        56 + len(tree), 40, 17, 16, 0, len(strings), len(tree)) + bytes(16) + tree + strings)
+
+
 def ubi(length=0x20000):
     """One PEB-aligned UBI stream: EC header magic followed by erased pages."""
     data = bytearray(b"\xff" * length)
@@ -229,6 +298,10 @@ def meta_f7005():
     return meta(board=F7005_BOARD, devices=("zte,f7005mv3",))
 
 
+def meta_sg350h():
+    return meta(board=SG350H_BOARD, devices=("star,sg350h",))
+
+
 def trailer(data, payload, kind=1):
     body = data + payload
     return body + struct.pack(">IIB3xI", 0x46577830, zlib.crc32(body) ^ 0xffffffff, kind, len(payload) + 16)
@@ -244,14 +317,26 @@ def sys_parts_d840nubi():
             "dtb": fdt_d840nubi(), "rootfs.ubi": ubi()}
 
 
+def sys_parts_sg350h(**dtb):
+    """No dtb member: ZWRT ships the partition DTB inside the kernel1 FIT, so
+    bootweb extracts it from the FIT exactly like a stock sysupgrade.bin."""
+    return {"CONTROL": ("BOARD=" + SG350H_BOARD + "\n").encode(),
+            "kernel": fit(dtb=fdt_sg350h(**dtb)), "rootfs.ubi": ubi()}
+
+
 def system(parts=None, *, metadata=None, metadata_raw=None,
            extras=(), directory=None, prefix=PREFIX, format=tarfile.USTAR_FORMAT):
     parts = sys_parts_d840nubi() if parts is None else parts
     # Metadata must match the CONTROL board of the package (bootweb checks it
     # against the runtime layout, not a compile-time board).
     if metadata is None and metadata_raw is None:
-        metadata = meta_f7005() if parts.get("CONTROL", b"").startswith(
-            ("BOARD=" + F7005_BOARD + "\n").encode()) else meta()
+        control = parts.get("CONTROL", b"")
+        if control.startswith(("BOARD=" + F7005_BOARD + "\n").encode()):
+            metadata = meta_f7005()
+        elif control.startswith(("BOARD=" + SG350H_BOARD + "\n").encode()):
+            metadata = meta_sg350h()
+        else:
+            metadata = meta()
     data = tar([(prefix + "/" + name, value) for name, value in parts.items()] + list(extras),
                directory=prefix + "/" if directory is None else directory, format=format)
     payload = json.dumps(metadata).encode() if metadata_raw is None else metadata_raw

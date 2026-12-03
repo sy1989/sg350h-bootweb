@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 #include "internal.h"
-/* Two tables only.
+/* Three tables.
  *
  * BW_LAYOUT_D840N (V13, docs/PARTITION-UBI-D840N-20261117.md §2):
  *   boot 2M@0x0 (layer2 + env; read-only after migration),
@@ -18,9 +18,20 @@
  * No factory partition: reset runs in userspace, so factory_size 0 makes the
  * service advertise can_factory_restore=false and the page hide those forms.
  * Secure boot validates 0x0..0x280000, so the fingerprint window is the first
- * read-only erase block and nothing may be written below the kernel. */
+ * read-only erase block and nothing may be written below the kernel.
+ *
+ * BW_LAYOUT_SG350H (ZWRT/ImmortalWrt star,sg350h):
+ *   boot 2M@0x0 (BTL + U-Boot + 512 KiB env), ubiconcat0 32M@0x200000,
+ *   kernel1 32M@0x2200000, others 6M@0x4200000, parameter tags 4M@0x4800000,
+ *   ubiconcat1 179M@0x4C00000, GN25L95_datas 1M@0xFF00000.
+ * ubi0 is concat(ubiconcat0, ubiconcat1), so there is no single contiguous
+ * root span: root_capacity stays 0 and BW_SG350H_UBICONCAT* carry the halves.
+ * This table is registered for recognition and FDT/package validation only;
+ * the concat-aware writer does not exist yet, so package.c rejects layout 2
+ * and bw_execute() refuses it outright. */
 static const char *const d840n_devices[] = {"skyworth,sk-d840n", "zte,133", 0};
 static const char *const f7005_devices[] = {"zte,f7005mv3", 0};
+static const char *const sg350h_devices[] = {"star,sg350h", 0};
 static const struct bw_layout_info table[BW_LAYOUT_COUNT] = {
     {BW_LAYOUT_D840N, BW_STAGE2_START, BW_STAGE2_SIZE, BW_BASE_V13,
      BW_DTB_D840N_OFFSET, BW_KERNEL_D840N_OFFSET,
@@ -31,6 +42,13 @@ static const struct bw_layout_info table[BW_LAYOUT_COUNT] = {
      0u, 0x700000u, 0x1700000u, 0xe900000u, 0, 0,
      BW_BOARD_F7005, "F7005MV3", BW_FDT_F7005, "rootfs.ubi",
      f7005_devices},
+    /* dtb_offset 0: the ZWRT DTB is carried inside the kernel1 FIT (FIT @
+     * kernel1+0x1e0), there is no standalone DTB partition to probe. */
+    {BW_LAYOUT_SG350H, BW_SG350H_BOOT_OFFSET, 0x20000u, BW_BASE_SG350H,
+     0u, BW_SG350H_KERNEL1_OFFSET,
+     BW_SG350H_UBICONCAT0_OFFSET, 0u, 0, 0,
+     BW_BOARD_SG350H, "SG350H", BW_FDT_SG350H, "rootfs.ubi",
+     sg350h_devices},
 };
 const struct bw_layout_info *bw_layout_info(uint32_t layout) {
     return layout < BW_LAYOUT_COUNT ? &table[layout] : 0;

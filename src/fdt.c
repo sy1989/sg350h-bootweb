@@ -246,6 +246,88 @@ static int d840nubi(struct tree *t,char *error) {
     }
     return 0;
 }
+/* Layout 2 (SG350H): ZWRT publishes the same 7-partition table under two flash
+ * nodes (nand-controller and the SPI controller; the boot-mode register picks
+ * one, both must agree) and additionally describes the concat view that ubi0 is
+ * attached over. Every table present is verified, so a DTB cannot ship one
+ * correct and one shifted copy. Like F7005 there are no mtd aliases (DT order is
+ * the /dev/mtdN numbering) and /chosen carries no bootargs: the U-Boot env owns
+ * the cmdline. No size is trusted from the image: offsets and sizes are compared
+ * against the measured table before anything is written. */
+struct sgtables {char path[4][384];unsigned count;};
+static int sg_tables(void *v,const char *path,const char *name,const uint8_t *p,size_t n) {
+    struct sgtables *d=v;int count;
+    if(!name||!bw_string(name,"compatible"))return 0;
+    count=string_list_count(p,n,"fixed-partitions");
+    if(count<0||count>1)return -1;
+    if(!count)return 0;
+    if(d->count==4)return -1;
+    bw_copy(d->path[d->count++],path,slen(path)+1);
+    return 0;
+}
+/* /ubi-concat and /ubi-concat-spi (whichever controller the kernel booted on). */
+static int concat_view(const char *path) {return bw_equal(path,"/ubi-concat",11);}
+static int sg350h(struct tree *t,char *error) {
+    static const char *names[7]={"boot","ubiconcat0","kernel1","others",
+                                 "parameter tags","ubiconcat1","GN25L95_datas"};
+    static const uint32_t offs[7]={BW_SG350H_BOOT_OFFSET,BW_SG350H_UBICONCAT0_OFFSET,
+        BW_SG350H_KERNEL1_OFFSET,BW_SG350H_OTHERS_OFFSET,BW_SG350H_TAGS_OFFSET,
+        BW_SG350H_UBICONCAT1_OFFSET,BW_SG350H_VID_OFFSET};
+    static const uint32_t sizes[7]={BW_SG350H_BOOT_SIZE,BW_SG350H_UBICONCAT0_SIZE,
+        BW_SG350H_KERNEL1_SIZE,BW_SG350H_OTHERS_SIZE,BW_SG350H_TAGS_SIZE,
+        BW_SG350H_UBICONCAT1_SIZE,BW_SG350H_VID_SIZE};
+    static const unsigned readonly[7]={1,0,0,1,1,0,1};
+    struct sgtables tb;struct discovery d;struct query q;char ancestor[384];size_t len;
+    unsigned i,j,phys=0,concat=0,mtd=0;
+    bw_zero(&tb,sizeof(tb));
+    if(walk(t,sg_tables,&tb)||tb.count<1||tb.count>4)
+        return bw_fail(error,"invalid/ambiguous FDT partition tree");
+    if(get(t,"","compatible",&q)||!q.found||!string_list(q.value,q.size,BW_FDT_SG350H))
+        return bw_fail(error,"wrong FDT board");
+    if(get(t,"/chosen","bootargs",&q)||q.found)
+        return bw_fail(error,"FDT must not carry bootargs (U-Boot env owns them)");
+    if(walk(t,no_mtd_alias,&mtd))return bw_fail(error,"unexpected mtd alias");
+    for(i=0;i<tb.count;i++) {
+        if(get(t,tb.path[i],"#address-cells",&q)||!q.found||q.size!=4||bw_be32(q.value)!=1||
+           get(t,tb.path[i],"#size-cells",&q)||!q.found||q.size!=4||bw_be32(q.value)!=1)
+            return bw_fail(error,"unsupported FDT partition cells");
+        if(!enabled(t,tb.path[i],&q))return bw_fail(error,"disabled FDT table");
+        bw_copy(ancestor,tb.path[i],slen(tb.path[i])+1);
+        for(;;) {
+            if(!enabled(t,ancestor,&q))return bw_fail(error,"disabled FDT flash ancestor");
+            len=slen(ancestor);if(!len)break;
+            while(len&&ancestor[len-1]!='/')len--;
+            ancestor[len?len-1:0]=0;
+        }
+        bw_zero(&d,sizeof(d));
+        bw_copy(d.parent,tb.path[i],slen(tb.path[i])+1);
+        if(walk(t,children,&d))return bw_fail(error,"invalid/ambiguous FDT partition tree");
+        if(concat_view(tb.path[i])) {
+            /* One 211 MiB ubi device over the two physical halves. */
+            if(++concat>2)return bw_fail(error,"FDT repeats the ubi concat view");
+            if(d.count!=1||get(t,d.children[0],"label",&q)||!q.found||q.size!=4||
+               !bw_equal(q.value,"ubi",4)||get(t,d.children[0],"reg",&q)||!q.found||
+               q.size!=8||bw_be32(q.value)!=0||bw_be32(q.value+4)!=BW_SG350H_UBI_SIZE)
+                return bw_fail(error,"FDT ubi concat view mismatch");
+            continue;
+        }
+        if(++phys>2)return bw_fail(error,"FDT repeats the NAND partition table");
+        if(d.count!=7)return bw_fail(error,"FDT must describe exactly 7 partitions");
+        for(j=0;j<7;j++) {
+            if(get(t,d.children[j],"label",&q)||!q.found||q.size!=slen(names[j])+1||
+               !bw_equal(q.value,names[j],q.size))
+                return bw_fail(error,"FDT partition order/label changed");
+            if(get(t,d.children[j],"reg",&q)||!q.found||q.size!=8||
+               bw_be32(q.value)!=offs[j]||bw_be32(q.value+4)!=sizes[j])
+                return bw_fail(error,"FDT layout mismatch (boot/ubiconcat0/kernel1/others/tags/ubiconcat1/GN25L95)");
+            if(!enabled(t,d.children[j],&q))return bw_fail(error,"disabled FDT partition");
+            if(readonly[j]&&(get(t,d.children[j],"read-only",&q)||!q.found||q.size))
+                return bw_fail(error,"FDT omits protected read-only partition");
+        }
+    }
+    if(!phys)return bw_fail(error,"FDT carries no NAND partition table");
+    return 0;
+}
 /* --- FIT (Flattened Image Tree) gate -------------------------------------
  * Package members may carry the vendor's native .itb container. This only
  * proves that the buffer is a structurally valid FIT with at least one image
@@ -345,20 +427,24 @@ int bw_fit_dtb(const uint8_t *data,size_t length,const uint8_t **out,size_t *out
     return 0;
 }
 int bw_fdt_layout(const uint8_t *data,size_t length,uint32_t layout,char *error) {
-    /* Two tables exist. The FDT only validates the DTB that is about to be
+    /* Three tables exist. The FDT only validates the DTB that is about to be
      * written; it never selects the layout (the vendor probe uses the layout
-     * declared in env, because during a first install no DTB exists at all). */
+     * declared in the build/env, because during a first install no DTB exists
+     * at all). */
     struct tree t;
     if(layout>=BW_LAYOUT_COUNT)
         return bw_fail(error,"unsupported partition layout id");
     if(open_tree(&t,data,length))
         return bw_fail(error,"invalid/ambiguous FDT partition tree");
-    return layout==BW_LAYOUT_F7005?f7005(&t,error):d840nubi(&t,error);
+    if(layout==BW_LAYOUT_F7005)return f7005(&t,error);
+    if(layout==BW_LAYOUT_SG350H)return sg350h(&t,error);
+    return d840nubi(&t,error);
 }
 int bw_fdt_detect(const uint8_t *data,size_t length,uint32_t *layout) {
     char error[BW_ERROR_SIZE];
     if(!layout)return -1;
     if(!bw_fdt_layout(data,length,BW_LAYOUT_D840N,error)){*layout=BW_LAYOUT_D840N;return 0;}
     if(!bw_fdt_layout(data,length,BW_LAYOUT_F7005,error)){*layout=BW_LAYOUT_F7005;return 0;}
+    if(!bw_fdt_layout(data,length,BW_LAYOUT_SG350H,error)){*layout=BW_LAYOUT_SG350H;return 0;}
     return -1;
 }

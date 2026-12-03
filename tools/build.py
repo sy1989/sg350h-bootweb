@@ -57,6 +57,13 @@ def main():
     parser.add_argument("--f7005-base", metavar="SHA256", default="",
                         help="expected SHA256 of the F7005 read-only 0x0..0x20000 block "
                              "(implies --f7005). Empty logs the measured value and fails closed")
+    parser.add_argument("--sg350h-base", metavar="SHA256", default="",
+                        help="expected SHA256 of the SG350H read-only 0x0..0x20000 BTL block. "
+                             "Empty keeps the value measured on the reference unit")
+    parser.add_argument("--sg350h", action="store_true",
+                        help="select the SG350H (layout 2) validation-only build: partition "
+                             "table/FDT/package gates only, no adapter and no write path "
+                             "(BW_PLATFORM_SG350H=1)")
     parser.add_argument("--f7005-write-test", action="store_true",
                         help="ALSO enable the F7005 erase/page-write path and run a single-block "
                              "erase/write/verify/erase test inside the kernel window, choosing "
@@ -77,15 +84,20 @@ def main():
     suffix = ".dll" if sys.platform == "win32" else ".so"
     fake = hashlib.sha256(b"B" * 0x160000).hexdigest()
     fake_f7005 = hashlib.sha256(b"B" * 0x20000).hexdigest()
+    fake_sg350h = hashlib.sha256(b"D" * 0x20000).hexdigest()
+    # The SG350H default fingerprint is measured (see include/bootweb.h), so an
+    # override is only forwarded when one was asked for.
+    sg_base = (['-DBW_BASE_SG350H="' + args.sg350h_base + '"'] if args.sg350h_base else [])
     host_flags = [*flags, *(["-fsanitize=undefined", "-fsanitize-trap=undefined"] if args.ubsan else [])]
     command = [str(zig), "cc", *host_flags, *map(str, SOURCES), "-shared"]
     if sys.platform != "win32":
         command += ["-fPIC"]
-    subprocess.run([*command, '-DBW_BASE_F7005="' + args.f7005_base + '"',
+    subprocess.run([*command, '-DBW_BASE_F7005="' + args.f7005_base + '"', *sg_base,
                     "-o", str(build / ("bootweb" + suffix))], check=True)
     if args.test_core:
         subprocess.run([*command, '-DBW_TEST_BASE="' + fake + '"',
                         '-DBW_TEST_BASE_F7005="' + fake_f7005 + '"',
+                        '-DBW_TEST_BASE_SG350H="' + fake_sg350h + '"',
                         '-DBW_TEST_BASE_V13="' + fake + '"', "-o",
                         str(build / ("bootweb-test" + suffix))], check=True)
     if not args.host_only or args.test_service:
@@ -100,6 +112,7 @@ def main():
         # layout 1 without an on-flash marker; D840N still probes its DTB.
         subprocess.run([*command, str(ROOT / "src/service.c"), '-DBW_TEST_BASE="' + fake + '"',
                         '-DBW_TEST_BASE_F7005="' + fake_f7005 + '"',
+                        '-DBW_TEST_BASE_SG350H="' + fake_sg350h + '"',
                         '-DBW_TEST_BASE_V13="' + fake + '"', "-DBW_PLATFORM_F7005=1",
                         "-o", str(build / ("bootweb-service-test" + suffix))], check=True)
     if not args.host_only or args.test_net:
@@ -113,10 +126,13 @@ def main():
                         str(ROOT / "src/hash.c"), "-shared", *([] if sys.platform == "win32" else ["-fPIC"]),
                         "-o", str(build / ("bootweb-net-test" + suffix))], check=True)
     if not args.host_only:
+        # Layout 2 builds are validation-only: the build names the layout because
+        # no adapter/DTB probe exists for it yet.
+        platform = ["-DBW_PLATFORM_SG350H=1"] if args.sg350h else []
         if args.vendor_ram:
             define = ["-DBW_VENDOR_RAM_ENABLE=1",
                       '-DBW_INSTALLED_BASE="' + INSTALLED_STAGE2 + '"',
-                      '-DBW_BASE_F7005="' + args.f7005_base + '"']
+                      '-DBW_BASE_F7005="' + args.f7005_base + '"', *sg_base, *platform]
             if args.f7005 or args.f7005_base:
                 define.append("-DBW_PLATFORM_F7005=1")
             if args.vendor_write:
@@ -129,10 +145,12 @@ def main():
                 name += "-wtest"
             if args.f7005 or args.f7005_base:
                 name += "-f7005"
+            if args.sg350h:
+                name += "-sg350h"
             attach = [str(ROOT / "adapter/vendor_ram.c"), *define]
         else:
-            attach = [str(ROOT / "adapter/vendor_unverified.c")]
-            name = "bootweb-unadapted"
+            attach = [str(ROOT / "adapter/vendor_unverified.c"), *sg_base, *platform]
+            name = "bootweb-unadapted" + ("-sg350h" if args.sg350h else "")
         elf = build / (name + ".elf")
         ld = ROOT / "adapter/standalone.ld"
         if args.f7005 or args.f7005_base:

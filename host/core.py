@@ -9,7 +9,7 @@ import sys
 import threading
 
 ROOT = Path(__file__).resolve().parents[1]
-LAYOUTS = {"d840n-ubi": 0, "f7005": 1}
+LAYOUTS = {"d840n-ubi": 0, "f7005": 1, "sg350h": 2}
 STATES = ("idle", "receiving", "validating", "ready", "queued", "writing", "success", "failed", "cancelled")
 MAX_UPLOAD = 0x0FA10000
 

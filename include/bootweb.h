@@ -18,6 +18,10 @@
  * constants so the D840N builds cannot drift. */
 #define BW_BOARD_F7005 "zte_f7005mv3"
 #define BW_FDT_F7005 "zte,f7005mv3"
+/* ZTE/STAR SG350H (ZX279133). The OpenWrt image names the board star_sg350h and
+ * the device tree keeps star,sg350h as the first compatible string. */
+#define BW_BOARD_SG350H "star_sg350h"
+#define BW_FDT_SG350H "star,sg350h"
 /* The installed-stage2 fingerprint has no default: it must be supplied by the
  * build (BW_INSTALLED_BASE for device/RAM builds, BW_TEST_BASE for tests).
  * Host tools take it from the selected layout's table entry instead. */
@@ -75,21 +79,72 @@
 #define BW_BASE_V13 "0909b96af91909eda0b005cc7bf89712bb60ff9dc38ecb1b0af9b9d801ed6ab7"
 #endif
 #endif
-/* Only two tables are supported. Counts below are DT nodes, not just writable
+/* Only three tables are supported. Counts below are DT nodes, not just writable
  * partitions: D840N has 5 usable partitions plus a read-only u-boot-env node
  * overlapping boot (6 nodes); F7005 has 7 usable partitions (u-boot,
  * u-boot-env, others, parameter tags, bootweb, kernel, ubi) plus the
- * "whole flash" aggregate node (8 nodes). Older D840N generations are intentionally
- * not recognised; such a unit must be re-flashed with the current table first. */
+ * "whole flash" aggregate node (8 nodes); SG350H has 7 real partitions and no
+ * alias/env node, and the kernel additionally sees the concat view (see the
+ * BW_SG350H_* block). Older D840N generations are intentionally not
+ * recognised; such a unit must be re-flashed with the current table first. */
 enum bw_layout { BW_LAYOUT_D840N = 0, BW_LAYOUT_F7005 = 1,
-                 BW_LAYOUT_COUNT = 2 };
+                 BW_LAYOUT_SG350H = 2, BW_LAYOUT_COUNT = 3 };
+/* SG350H (ZX279133, ZWRT/ImmortalWrt) physical NAND table, measured from the
+ * installed sg350h-inner.dtb (the /soc/nand-controller@1000000 and
+ * /soc/spi@10d0f000 views describe the same flash; boot mode picks one):
+ *   boot          2M @0x000000  BTL/BL2 + U-Boot + 512K env, read-only
+ *   ubiconcat0   32M @0x00200000
+ *   kernel1      32M @0x02200000 480B ZTE header + FIT + squashfs (running slot)
+ *   others        6M @0x04200000 BootImageNum tag @+0, ZXICVID @+0x580000, RO
+ *   parameter tags 4M @0x04800000 jffs2 vendor data, read-only
+ *   ubiconcat1  179M @0x04c00000
+ *   GN25L95_datas 1M @0x0ff00000 optical calibration, read-only
+ * The kernel attaches one ubi0 device over concat(ubiconcat0, ubiconcat1) =
+ * 211M (/soc/ubi-concat), so the root is NOT one contiguous span: the two
+ * halves are separated by kernel1. The layout struct cannot express that, so
+ * this table publishes the concat halves instead of a root_offset/capacity. */
+#define BW_SG350H_BOOT_OFFSET 0x0u
+#define BW_SG350H_BOOT_SIZE 0x200000u
+#define BW_SG350H_UBICONCAT0_OFFSET 0x200000u
+#define BW_SG350H_UBICONCAT0_SIZE 0x2000000u
+#define BW_SG350H_KERNEL1_OFFSET 0x2200000u
+#define BW_SG350H_KERNEL1_SIZE 0x2000000u
+#define BW_SG350H_OTHERS_OFFSET 0x4200000u
+#define BW_SG350H_OTHERS_SIZE 0x600000u
+#define BW_SG350H_TAGS_OFFSET 0x4800000u
+#define BW_SG350H_TAGS_SIZE 0x400000u
+#define BW_SG350H_UBICONCAT1_OFFSET 0x4c00000u
+#define BW_SG350H_UBICONCAT1_SIZE 0xb300000u
+#define BW_SG350H_VID_OFFSET 0xff00000u
+#define BW_SG350H_VID_SIZE 0x100000u
+/* Whole ubi0 capacity; a root image may never exceed this. */
+#define BW_SG350H_UBI_SIZE (BW_SG350H_UBICONCAT0_SIZE + BW_SG350H_UBICONCAT1_SIZE)
+/* Fingerprint window is the read-only first erase block (BTL/BL2). The U-Boot
+ * body at 0x20000..0xC22E8 stays outside it so a future recovery image can
+ * replace it without invalidating every package. Default is the value measured
+ * on this unit (vendor boot dump, 0x0..0x20000); override with
+ * -DBW_BASE_SG350H or tools/build.py --sg350h-base on another build. */
+#ifndef BW_BASE_SG350H
+#ifdef BW_TEST_BASE_SG350H
+#define BW_BASE_SG350H BW_TEST_BASE_SG350H
+#else
+#define BW_BASE_SG350H "2ddcc300c1116a019e66a3cff88c836002dd6c26ed37f11cd2b26607c3656b39"
+#endif
+#endif
+/* SG350H env: 512 KiB at 0x180000, SINGLE copy, CRC over the whole block, no
+ * envver. It is not the 128 KiB D840N block and must never be repaired from
+ * that template (that would erase 512 KiB of vendor variables). */
+#define BW_ENV_SG350H_OFFSET 0x180000u
+#define BW_ENV_SG350H_SIZE 0x80000u
 /* Per-layout platform constants. D840N V13 is boot/bootweb/kernel/dtb/ubi with
  * the boot partition read-only, so the fingerprint window is stage2 (V13
  * content) and nothing below the kernel partition may be written. F7005MV3 is
  * u-boot/env/others/bootweb/kernel/ubi where U-Boot and the vendor stage2
  * window no longer exist under our feet, so the installed-code fingerprint is
  * the first read-only erase block and the partition DTB lives at
- * kernel+0xF00000. */
+ * kernel+0xF00000. SG350H (ZWRT) also uses the first read-only erase block but
+ * stores its DTB inside the kernel1 FIT, so dtb_offset is 0 and the write floor
+ * is kernel1; its root is not a single span (see BW_SG350H_UBICONCAT*). */
 struct bw_layout_info {
     uint32_t layout;
     uint32_t base_offset, base_size; /* installed-code fingerprint window */

@@ -134,8 +134,9 @@ static int validate(const void *v,size_t n,const char *base,uint32_t layout,stru
     if(system&&fwtool(p,n,layout,&end,error))return -1;
     if(tar(p,end,system,dir,li->root_name,m,error))return -1;
     r.kind=BW_SYSTEM;r.layout=layout;r.package_bytes=n;
-    /* Neither remaining table accepts a U-Boot payload: D840N V13 keeps the
-     * env in the boot partition and F7005 is covered by secure boot. */
+    /* No table accepts a U-Boot payload: D840N V13 keeps the env in the boot
+     * partition, F7005 is covered by secure boot and SG350H's BTL/stage2 lives
+     * in the read-only boot partition. */
     if(!system)return bw_fail(error,"U-Boot updates are not supported");
     if(system) {
         size_t at=0;const char *pre="BOARD=",*b=li->board;
@@ -157,6 +158,13 @@ static int validate(const void *v,size_t n,const char *base,uint32_t layout,stru
         if(layout==BW_LAYOUT_F7005) {
             if(m[1].len>0x1000000||m[3].len>li->root_capacity)
                 return bw_fail(error,"image exceeds fixed partition capacity");
+        } else if(layout==BW_LAYOUT_SG350H) {
+            /* One 32 MiB kernel1 slot; the root must fit the whole ubi0, i.e.
+             * both concat halves (211 MiB) even though it is written in two
+             * physical ranges. */
+            if(m[1].len>BW_SG350H_KERNEL1_SIZE||m[2].len>0x100000||
+               m[3].len>BW_SG350H_UBI_SIZE)
+                return bw_fail(error,"image exceeds fixed partition capacity");
         } else {
             if(m[1].len>BW_KERNEL_D840N_CAPACITY||m[2].len>0x100000||
                m[3].len>li->root_capacity)
@@ -176,6 +184,13 @@ static int validate(const void *v,size_t n,const char *base,uint32_t layout,stru
             m[2].off=(size_t)(dtb-p);m[2].len=dtb_len;
         }
         if(bw_fdt_layout(p+m[2].off,m[2].len,layout,error))return -1;
+        if(layout==BW_LAYOUT_SG350H)
+            /* The table is understood and the uploaded DTB has been checked
+             * against it, but replaying a whole 211 MiB ubi0 across
+             * ubiconcat0/ubiconcat1 (which kernel1 separates) needs a concat
+             * PEB mapper. Until that exists no plan is produced, so no erase
+             * can be reached from a package. */
+            return bw_fail(error,"SG350H partition table recognised; the concat UBI/root writer is not implemented in this build");
         if(layout==BW_LAYOUT_F7005) {
             /* No on-flash DTB slot: the FIT carries the DTB the kernel boots
              * with, and the DTB parsed above is only the layout gate. */

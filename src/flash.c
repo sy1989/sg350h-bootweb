@@ -14,13 +14,23 @@ static int hash_flash(const struct bw_port *p,uint32_t off,uint32_t n,uint8_t *s
     bw_hash_end(&s,hash);return 0;
 }
 struct region {uint32_t offset,size;};
-/* Everything that must survive a flash operation. Both remaining tables keep a
- * single contiguous boot range: F7005 holds u-boot, the env erase window,
- * others (including bootweb), the stock parameter tags below 0x700000; D840N V13
- * holds layer2+env and the standalone bootweb below 0x300000. Nothing in
- * either range is writable through a package. */
+/* Everything that must survive a flash operation. D840N V13 holds layer2+env
+ * and the standalone bootweb below 0x300000; F7005 holds u-boot, the env erase
+ * window, others (including bootweb) and the stock parameter tags below
+ * 0x700000. Nothing in either range is writable through a package.
+ * SG350H has no such contiguous boot range: kernel1 sits between the two UBI
+ * concat halves, so the read-only partitions are listed one by one (boot with
+ * BTL/U-Boot/env, others with the BootImageNum tag and the ZXICVID selector,
+ * the jffs2 parameter tags and the GN25L95 calibration block). */
 static unsigned protected_regions(uint32_t layout,struct region r[4]) {
     if(layout==BW_LAYOUT_F7005) {r[0].offset=0;r[0].size=0x700000;return 1;}
+    if(layout==BW_LAYOUT_SG350H) {
+        r[0].offset=BW_SG350H_BOOT_OFFSET;r[0].size=BW_SG350H_BOOT_SIZE;
+        r[1].offset=BW_SG350H_OTHERS_OFFSET;r[1].size=BW_SG350H_OTHERS_SIZE;
+        r[2].offset=BW_SG350H_TAGS_OFFSET;r[2].size=BW_SG350H_TAGS_SIZE;
+        r[3].offset=BW_SG350H_VID_OFFSET;r[3].size=BW_SG350H_VID_SIZE;
+        return 4;
+    }
     r[0].offset=0;r[0].size=0x300000;
     return 1;
 }
@@ -52,6 +62,11 @@ int bw_execute(const void *v,size_t n,const char *base,uint32_t layout,const str
         return bw_fail(error,"incomplete verified NAND adapter/scratch");
     if((p->capabilities&BW_REQUIRED)!=BW_REQUIRED)return bw_fail(error,"RAM/network/ECC/backup evidence gates are locked");
     if(!li)return bw_fail(error,"unsupported partition layout id");
+    /* Layout 2 is recognised (partition table, FDT gate, package validation)
+     * but has no writer yet: its root is concat(ubiconcat0,ubiconcat1), which
+     * needs a PEB mapper across two physical ranges separated by kernel1. */
+    if(layout==BW_LAYOUT_SG350H)
+        return bw_fail(error,"SG350H layout is validation-only; the concat UBI writer is not implemented");
     if(!(p->capabilities&BW_CAP_NATIVE_LAYOUT))
         return bw_fail(error,"native layout gate is locked");
     if(bw_validate_runtime(data,n,layout,&r,error))return -1;
