@@ -224,6 +224,11 @@ bootm 0x93000000; <原命令>`，确认后写入（读长度是旧的 0x40000 �
 
 **ZWRT 起来以后，从 Linux 侧写不进 `others`，也改不了 bootcmd。** 这不是权限问题，是设备树把这几块注册成只读分区了。
 
+> 例外：`tools/sg350h-kexec/` 那条路能写，而且不用接 TTL。它不改 flash 里的 DTB，只把 kexec
+> 进去的那个内核看到的 live FDT 里 `read-only` 这个属性名改掉（等长替换，结构不动），于是
+> initramfs 里 `/dev/mtd0`、`/dev/mtd3` 就是可写的，写 bootweb + env 后自动重启回原系统。
+> 下面的只读分析和 U-Boot 路线仍然成立，留作兜底。
+
 `zx279133-star-sg350h.dts` 的分区表里，`boot`、`others`、`parameter tags`、`GN25L95_datas` 四个节点都带
 `read-only;`（并行 NAND 与 SPI-NAND 两份表各写了一遍）。`ofpart` 解析器把它翻成 `mask_flags = MTD_WRITEABLE`，
 `add_mtd_partitions()` 再把这一位从分区 flags 里清掉，于是：
