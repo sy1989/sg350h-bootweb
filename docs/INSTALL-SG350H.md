@@ -366,6 +366,24 @@ cb 32 12 8f 62 61 75 64 72 61 74 65 3d 31 31 35     .2..baudrate=115
 光模块校准表。所以：整片备份必须把它收进来；恢复别人的备份等于把自己的 SN/MAC/校准换成别人的；
 bootweb 与固件包都不写它。
 
+### 为什么 bootweb 不放这里
+
+`others+0x100000` 那 512 KiB 实测全 `0xFF`，`parameter tags` 前面 3.75 MiB 也全空，两个位置都放得下，
+选 `others` 是因为风险不对称：
+
+- **解锁面**：`tools/unlock` 的补丁只放开 `boot` 与 `others`，`parameter tags`、`GN25L95_datas` 保持
+  `read-only`（`read-only` 从 8 处降到 4 处，`prepare.sh` 会断言这个数字）。把 bootweb 放这里就必须
+  把这个分区也解锁，等于为了一个随时能从 `out/` 重刷的 512 KiB 固件，把不可再生的 SN/MAC/校准
+  暴露成可写。
+- **隔离**：bootweb 在 `others+0x100000..+0x180000`，离 `+0x0` 的参数头 1 MiB、离 `+0x580000` 的
+  ZXICVID 4 MiB。擦除按 128 KiB 块走，只要 offset 算对就碰不到这两处。
+- **失败代价**：bootweb 写坏只是落回 `zxboot` 兜底（bootcmd 链尾固定有它），重刷镜像即可；这块写坏
+  没有任何原始数据能重建，只能靠整片 dump 回写。
+- **工具生态**：原厂参数库借的是 JFFS2 的记录格式，将来若有人按 JFFS2 语义做 GC/整理，会把不相干的
+  数据当垃圾收走；`others` 没有这个隐患。
+
+真要多一层保险，做第二份 bootweb（`others+0x200000`，同样实测空白）比借这个分区可靠。
+
 
 ## 回退
 
