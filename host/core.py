@@ -125,6 +125,11 @@ class Core:
             "bw_env_check": ([C.POINTER(Port), C.c_void_p, C.c_size_t, C.POINTER(EnvStatus), C.c_void_p], C.c_int),
             "bw_env_check_at": ([C.POINTER(Port), C.c_uint32, C.c_void_p, C.c_size_t, C.POINTER(EnvStatus), C.c_int, C.c_void_p], C.c_int),
             "bw_env_repair": ([C.POINTER(Port), C.c_char_p, C.c_void_p, C.c_size_t, C.c_void_p], C.c_int),
+            "bw_env_check_block": ([C.POINTER(Port), C.c_uint32, C.c_uint32, C.c_void_p, C.c_size_t, C.POINTER(EnvStatus), C.c_void_p], C.c_int),
+            "bw_env_get": ([C.POINTER(Port), C.c_uint32, C.c_uint32, C.c_char_p, C.c_void_p, C.c_size_t, C.c_void_p, C.c_size_t, C.c_void_p], C.c_int),
+            "bw_env_set": ([C.POINTER(Port), C.c_uint32, C.c_uint32, C.c_char_p, C.c_char_p, C.c_void_p, C.c_size_t, C.c_void_p], C.c_int),
+            "bw_ubi_reset": ([C.POINTER(Port), C.c_void_p, C.c_void_p, C.c_size_t, C.c_void_p], C.c_int),
+            "bw_ubi_format_range": ([C.POINTER(Port), C.c_uint32, C.c_uint32, C.c_uint32, C.c_int, C.c_void_p, C.c_size_t, C.c_void_p, C.c_uint32, C.c_void_p, C.c_void_p], C.c_int),
             "bw_task_init": ([C.POINTER(Task), C.c_void_p, C.c_size_t, C.c_char_p, C.c_uint32, C.c_char_p], C.c_int),
             "bw_task_begin": ([C.POINTER(Task), C.c_size_t, C.c_uint64], C.c_int),
             "bw_task_feed": ([C.POINTER(Task), C.c_void_p, C.c_size_t], C.c_int),
@@ -187,6 +192,53 @@ class Core:
             a, b = max(a, offset), min(b, offset + size)
             out.append({"offset": a - offset, "size": b - a})
         return out
+
+    def env_check_block(self, offset=0x180000, size=0x80000, *, port=None):
+        """CRC verdict for an SG350H-style block (512 KiB, no envver)."""
+        status, error = EnvStatus(), C.create_string_buffer(192)
+        scratch = C.create_string_buffer(0x10000)
+        rc = self.lib.bw_env_check_block(C.byref(port), offset, size, scratch,
+                                         len(scratch), C.byref(status), error)
+        if rc:
+            raise ValidationError(error.value.decode() or "env check failed")
+        return status
+
+    def env_get(self, key, offset=0x180000, size=0x80000, *, port=None):
+        out, error = C.create_string_buffer(1025), C.create_string_buffer(192)
+        scratch = C.create_string_buffer(0x10000)
+        rc = self.lib.bw_env_get(C.byref(port), offset, size, key.encode(), out,
+                                 len(out), scratch, len(scratch), error)
+        if rc:
+            raise ValidationError(error.value.decode() or "env get failed")
+        return out.value.decode()
+
+    def env_set(self, key, value, offset=0x180000, size=0x80000, *, port=None):
+        work, error = C.create_string_buffer(0x20000), C.create_string_buffer(192)
+        rc = self.lib.bw_env_set(C.byref(port), offset, size, key.encode(),
+                                 value.encode(), work, len(work), error)
+        if rc:
+            raise ValidationError(error.value.decode() or "env set failed")
+        return work
+
+    def ubi_format_range(self, offset, size, *, seq=0x12345678, layout=True, port=None):
+        work, error = C.create_string_buffer(0x20000), C.create_string_buffer(192)
+        done, skipped = C.c_uint32(0), C.c_uint32(0)
+        rc = self.lib.bw_ubi_format_range(C.byref(port), offset, size, seq,
+                                          1 if layout else 0, work, len(work),
+                                          C.byref(done), size // 0x20000,
+                                          C.byref(skipped), error)
+        if rc:
+            raise ValidationError(error.value.decode() or "ubi format failed")
+        return {"done": done.value, "skipped": skipped.value, "work": work}
+
+    def ubi_reset(self, *, port=None):
+        work, error = C.create_string_buffer(0x20000), C.create_string_buffer(192)
+        skipped = C.c_uint32(0)
+        rc = self.lib.bw_ubi_reset(C.byref(port), C.byref(skipped), work,
+                                   len(work), error)
+        if rc:
+            raise ValidationError(error.value.decode() or "ubi reset failed")
+        return skipped.value
 
     def restore_validate(self, data, *, partition, layout="sg350h-stock", mode=0,
                          offset=0, chunked=None, pad_tail=False, oob_bytes=0):

@@ -44,6 +44,10 @@ static uint32_t crc_run(const void *v,size_t n,uint32_t c) {
     return c;
 }
 uint32_t bw_crc32(const void *v,size_t n) {return crc_run(v,n,0xffffffffu)^0xffffffffu;}
+/* Continue a crc32 stream: seed is the raw state (start 0xffffffff), the
+ * caller applies the final complement itself. Lets a 512 KiB env block be
+ * checked with a 128 KiB buffer instead of a second full copy. */
+uint32_t bw_crc32_seed(uint32_t seed,const void *v,size_t n) {return crc_run(v,n,seed);}
 /* Linux/JFFS2 crc32(0, ...): initial zero, NO final complement. */
 uint32_t bw_crc32_linux(const void *v,size_t n) {return crc_run(v,n,0);}
 /* UBI on-flash CRC: crc32(0xffffffff, ...), no final complement. */

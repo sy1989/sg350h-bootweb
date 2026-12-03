@@ -10,6 +10,7 @@ from pathlib import Path
 import struct
 import sys
 import unittest
+import zlib
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -510,6 +511,8 @@ class SG350HRestoreServiceTests(unittest.TestCase):
         body = transport.responses[0]["body"]
         names = [p["name"] for p in body["partitions"]]
         self.assertIn("env", names)
+        self.assertTrue(body["can_env"], "a write build may edit bootcmd")
+        self.assertTrue(body["can_ubi"], "a ZWRT unit may rebuild its UBI")
         self.assertIn("ubiconcat0", names)
         self.assertTrue(next(p for p in body["partitions"] if p["name"] == "boot")["raw"])
         self.assertFalse(next(p for p in body["partitions"] if p["name"] == "kernel1")["raw"])
@@ -801,6 +804,158 @@ class SG350HRestoreServiceTests(unittest.TestCase):
         self.assertIn("larger than the partition", r["body"]["error"])
         self.assertIn("OOB", r["body"]["error"])
         self.assertEqual(transport.nand.events, [])
+
+class SG350HEnvUbiServiceTests(unittest.TestCase):
+    """bootcmd editing and the UBI reset route (the reset is also covered at
+    the C level with a short range)."""
+
+    @classmethod
+    def setUpClass(cls):
+        suffix = ".dll" if sys.platform == "win32" else ".so"
+        path = ROOT / ".build" / ("bootweb-service-test-sg350h" + suffix)
+        if not path.is_file():
+            raise unittest.SkipTest("build with --test-service for the SG350H service DLL")
+        cls.lib = C.CDLL(str(path))
+        cls.lib.bw_test_build.restype = C.c_int
+        if cls.lib.bw_test_build() != 1:
+            raise RuntimeError("refusing a non-synthetic native service test library")
+        cls.lib.bw_serve.argtypes, cls.lib.bw_serve.restype = [C.POINTER(Platform)], C.c_int
+
+    def transport(self):
+        return MemoryHTTP(self.lib, capabilities=0x1ff, layout="sg350h",
+                          sg350h_restore=True)
+
+    @staticmethod
+    def env_block(variables):
+        body = b"".join(k + b"=" + v + b"\0" for k, v in variables)
+        block = bytearray(b"\0" * 0x80000)
+        block[4:4 + len(body)] = body
+        block[0:4] = struct.pack("<I", zlib.crc32(bytes(block[4:])) & 0xffffffff)
+        return bytes(block)
+
+    def test_bootcmd_endpoint_reads_and_writes(self):
+        transport = self.transport()
+        transport.nand.place(0x180000, self.env_block([
+            (b"bootcmd", b"zxboot"),
+            (b"ethaddr", b"00:29:47:00:00:32"),
+            (b"mtdparts", b"mtdparts=nand0:262144k@0x0(whole)"),
+        ]))
+        new = "mtd read kernel1 0x88000000 0 0x2000000; bootm 0x88000000"
+        transport.add("GET", "/api/bootcmd")
+        transport.add("POST", "/api/bootcmd", new)
+        transport.add("GET", "/api/bootcmd")
+        self.assertEqual(transport.run(), 0)
+        first, written, second = transport.responses
+        self.assertEqual(first["status"], 200)
+        self.assertEqual(first["body"]["bootcmd"], "zxboot")
+        self.assertTrue(first["body"]["crc_ok"])
+        self.assertEqual(first["body"]["size"], 0x80000)
+        self.assertEqual(written["status"], 200)
+        self.assertEqual(second["body"]["bootcmd"], new)
+        self.assertTrue(second["body"]["crc_ok"])
+        raw = transport.nand.read(0x180000, 0x80000)
+        self.assertIn(b"ethaddr=00:29:47:00:00:32\0", raw)
+        self.assertIn(b"mtdparts=mtdparts=nand0:262144k@0x0(whole)\0", raw)
+
+    def test_bootcmd_and_ubi_refused_when_write_gate_is_locked(self):
+        transport = MemoryHTTP(self.lib, capabilities=0, layout="sg350h",
+                               sg350h_restore=True)
+        transport.add("GET", "/api/state")
+        transport.add("POST", "/api/bootcmd", "bootm 0x88000000")
+        transport.add("POST", "/api/ubi-reset")
+        self.assertEqual(transport.run(), 0)
+        state, bootcmd, ubi = transport.responses
+        self.assertFalse(state["body"]["can_env"])
+        self.assertFalse(state["body"]["can_ubi"])
+        self.assertEqual(bootcmd["status"], 409)
+        self.assertIn("gate is locked", bootcmd["body"]["error"])
+        self.assertEqual(ubi["status"], 409)
+        self.assertIn("write gate is locked", ubi["body"]["error"])
+        self.assertEqual(transport.nand.events, [])
+
+    def test_ubi_reset_route_lays_down_an_empty_ubi(self):
+        """The accepted reset runs after the reply: both concat halves get EC
+        headers and the state poll reports the phase and the bad-block count."""
+        transport = self.transport()
+        polled = []
+        def progress(phase, done, total):
+            # The formatter reports total,total as its last act; that callback
+            # can still serve a request, so ask for the final state there.
+            if done == total and not polled:
+                polled.append(1)
+                transport.add("GET", "/api/state")
+        transport.on_progress = progress
+        transport.add("POST", "/api/ubi-reset")
+        self.assertEqual(transport.run(), 0)
+        accepted, done = transport.responses[0], transport.responses[-1]
+        self.assertEqual(accepted["status"], 202)
+        self.assertEqual(accepted["body"]["ubi"], "accepted")
+        self.assertEqual(done["body"]["phase"], "ubi-done")
+        self.assertEqual(done["body"]["ubi_skipped"], 0)
+        self.assertEqual(transport.nand.read(0x200000, 4), b"UBI#")
+        self.assertEqual(transport.nand.read(0x21e0000, 4), b"UBI#",
+                         "the last PEB of ubiconcat0 was formatted too")
+        self.assertEqual(transport.nand.read(0x4c00000, 4), b"UBI#")
+        self.assertEqual(transport.nand.read(0x4c00000 + 0x800, 4), b"\xff\xff\xff\xff",
+                         "the layout volume lives only at the head of the concat range")
+
+    def test_bootcmd_rejects_oversized_and_wrong_layout(self):
+        transport = self.transport()
+        transport.add("POST", "/api/bootcmd", "x" * 1025)
+        transport.add("POST", "/api/bootcmd", "bootm")
+        self.assertEqual(transport.run(), 0)
+        self.assertEqual(transport.responses[0]["status"], 409)
+        self.assertIn("longer than 1024", transport.responses[0]["body"]["error"])
+        # The second request is served on the same idle task: its token still
+        # matches, so reaching the env write proves the path is not one-shot.
+        self.assertEqual(transport.responses[1]["status"], 409)
+        self.assertIn("CRC is invalid", transport.responses[1]["body"]["error"])
+
+    def test_state_reports_the_512k_env_crc(self):
+        """The page used to show "env unavailable" on this board because the
+        D840N 128 KiB checker cannot read a 512 KiB block; the block's own CRC
+        is now reported read-only, so a broken env is visible before anyone
+        opens the bootcmd editor."""
+        transport = self.transport()
+        transport.nand.place(0x180000, self.env_block([
+            (b"bootcmd", b"zxboot"),
+            (b"ethaddr", b"00:29:47:00:00:32"),
+        ]))
+        transport.add("GET", "/api/state")
+        self.assertEqual(transport.run(), 0)
+        env = transport.responses[0]["body"]["env"]
+        self.assertTrue(env["known"])
+        self.assertTrue(env["crc_ok"])
+        self.assertFalse(env["needs_repair"])
+        self.assertEqual(env["ethaddr"], "00:29:47:00:00:32")
+
+    def test_state_reports_a_broken_512k_env(self):
+        block = bytearray(self.env_block([(b"bootcmd", b"zxboot")]))
+        block[0:4] = b"\xde\xad\xbe\xef"
+        transport = self.transport()
+        transport.nand.place(0x180000, bytes(block))
+        transport.add("GET", "/api/state")
+        self.assertEqual(transport.run(), 0)
+        env = transport.responses[0]["body"]["env"]
+        self.assertTrue(env["known"])
+        self.assertFalse(env["crc_ok"])
+        self.assertTrue(env["needs_repair"])
+
+    def test_env_repair_is_refused_on_the_512k_block(self):
+        """The template is 128 KiB with envver; laying it over the head of the
+        512 KiB block would erase the vendor variables and leave the block CRC
+        wrong. Opening BW_CAP_ENV_REPAIR for the bootcmd editor must therefore
+        not open /api/env-repair for these layouts."""
+        transport = self.transport()  # capabilities 0x1ff: ENV_REPAIR is set
+        block = self.env_block([(b"bootcmd", b"zxboot"),
+                                (b"ethaddr", b"00:29:47:00:00:32")])
+        transport.nand.place(0x180000, block)
+        transport.add("POST", "/api/env-repair")
+        self.assertEqual(transport.run(), 0)
+        self.assertEqual(transport.responses[0]["status"], 409)
+        self.assertIn("edit bootcmd instead", transport.responses[0]["body"]["error"])
+        self.assertEqual(transport.nand.read(0x180000, 0x80000), block,
+                         "the block must be byte-identical after the refusal")
 
 class SG350HProbeWindowTests(unittest.TestCase):
     """Unattended boot (`bootm 0x93000000` without `serve`) = silent listener for

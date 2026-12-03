@@ -476,6 +476,36 @@ BW_API int bw_env_check_at(const struct bw_port *, uint32_t offset, void *scratc
 BW_API int bw_env_needs_service(const struct bw_port *, void *scratch, size_t scratch_bytes);
 BW_API int bw_env_repair(const struct bw_port *, const char *token, void *scratch,
                          size_t scratch_bytes, char error[BW_ERROR_SIZE]);
+/* SG350H-style env block: 512 KiB at 0x180000, CRC over the WHOLE block, no
+ * envver, and a vendor variable set that must not be replaced by the D840N
+ * template. Check/get only read; set rewrites ONE variable (bootcmd), keeps
+ * every other variable byte for byte, then erases, writes and reads back the
+ * whole block. set needs 2*64 KiB of work; check/get need 64 KiB. */
+/* Aliases, not a second pair of numbers: this is the same block the SG350H
+ * partition table calls "env" (BW_ENV_SG350H_OFFSET/SIZE above). */
+#define BW_ENV_SG350H_BLOCK_OFFSET BW_ENV_SG350H_OFFSET
+#define BW_ENV_SG350H_BLOCK_SIZE   BW_ENV_SG350H_SIZE
+#define BW_ENV_VALUE_MAX           1024u
+BW_API int bw_env_check_block(const struct bw_port *, uint32_t offset, uint32_t size,
+                              void *scratch, size_t scratch_bytes,
+                              struct bw_env_status *, char error[BW_ERROR_SIZE]);
+BW_API int bw_env_get(const struct bw_port *, uint32_t offset, uint32_t size,
+                      const char *key, char *out, size_t out_bytes,
+                      void *scratch, size_t scratch_bytes,
+                      char error[BW_ERROR_SIZE]);
+BW_API int bw_env_set(const struct bw_port *, uint32_t offset, uint32_t size,
+                      const char *key, const char *value,
+                      void *work, size_t work_bytes, char error[BW_ERROR_SIZE]);
+
+/* Rebuild the ZWRT UBI device: erase ubiconcat0 and ubiconcat1 and write a
+ * fresh empty UBI (EC headers on every good PEB, one layout volume at the head
+ * of the concat range). The rootfs lives in kernel1 on ZWRT, so this clears
+ * the overlay/volume state without touching the bootable image -- it is the
+ * "reset" the vendor performs with ubiformat + ubimkvol rootfs_data.
+ * Requires a port with erase/write_page; work >= 128 KiB; skipped receives the
+ * number of bad PEBs left alone. */
+BW_API int bw_ubi_reset(const struct bw_port *, uint32_t *skipped,
+                        void *work, size_t work_bytes, char error[BW_ERROR_SIZE]);
 
 /* One upload and task per bootweb instance; the caller serializes HTTP events.
  * The frozen upload buffer remains owned by the task through success/failure.

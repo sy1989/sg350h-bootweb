@@ -17,16 +17,24 @@
 <section><h2>设备信息</h2><pre id="device">正在连接…</pre>
 <small>本页地址 <code id="here">…</code> · 设备恢复地址 <code id="addr">…</code> · 电脑请设为同网段静态地址（如 <code id="pcip">…</code>/24），链路自动协商（100M/1G/2.5G）</small></section>
 <section id="restoreSel" class="hidden"><h2>分区刷写</h2>
-<p class="hint">每行一个分区：选择该分区的备份或固件 → 选模式 → 刷写。灰色分区受保护，点一下卡片、确认危险提示后才可写；受保护块（U-Boot 代码区、运行中的 bootweb 窗口）无论是否解锁都始终拒绝。</p>
+<p class="hint">每个分区一张卡片：选镜像 → 选模式 → 刷写，或勾选后统一「一键恢复」。灰色分区受保护，点卡片或「一键解锁」并确认危险提示后才可写；解锁不会自动打勾。受保护块（U-Boot 代码区、运行中的 bootweb 窗口）无论是否解锁都始终拒绝。</p>
+<div class="bulk"><button id="unlockAll" type="button">一键解锁（不勾选）</button><button id="restoreAll" type="button" disabled>一键恢复（勾选的分区）</button><span id="bulkNote" class="hint"></span></div>
 <div id="cards"></div>
-<details id="wholeBox"><summary>整片备份（256 MiB，按分区依次恢复）</summary>
+<details id="envBox" class="envbox"><summary>U-Boot 环境变量：编辑 bootcmd（env 不按镜像刷写）</summary>
+<label for="bootcmd">bootcmd</label>
+<textarea id="bootcmd" rows="3" spellcheck="false" placeholder="例如：mtd read kernel1 0x88000000 0 0x2000000; bootm 0x88000000"></textarea>
+<div class="row"><button id="bootcmdRead" type="button">重新读取</button><button id="bootcmdWrite" type="button" disabled>写入 bootcmd</button><span id="bootcmdNote" class="hint"></span></div>
+<small>只替换 bootcmd，其余变量（MAC、mtdparts、bootargs）逐字节保留；整块 512 KiB 擦写后回读 CRC。写错可能无法启动，仍需整片备份或串口救援。</small></details>
+<details id="wholeBox"><summary>整片备份（256 MiB，可写分区自动打钩）</summary>
 <input id="rfile" type="file" aria-label="整片备份镜像"><p id="wsum" class="warning"></p>
-<div id="wlist"></div><button id="wrun" disabled>按分区依次恢复</button>
-<small>整片备份在本页按分区切开，每 16 MiB 一片上传（设备只有 24 MiB 缓冲）。按偏移从小到大执行，任一分区失败即停止。</small></details>
+<small>选好整片备份后，当前表里所有可写分区会自动打钩；受保护分区要先解锁再手动勾选。点上方「一键恢复」按勾选顺序写入：每 16 MiB 一片上传，按偏移从小到大执行，任一分区失败即停止。</small></details>
+<details id="ubiBox" class="hidden"><summary>重建 UBI 分区（ZWRT 重置 overlay）</summary>
+<p class="hint">擦除 ubiconcat0（32 MiB）与 ubiconcat1（179 MiB）并在开头写入空 UBI：等价于原厂 <code>ubiformat</code> + 首启重建 <code>rootfs_data</code>。ZWRT 的系统在 kernel1 里，不受影响；但 overlay、配置和插件全部清空，不可恢复。</p>
+<button id="ubiReset" type="button">重建 UBI</button><span id="ubiNote" class="hint"></span></details>
 <small>单分区文件：大小=分区 → padbad；更小 → skipbad（紧凑写）；等于「页数×(页大小+芯片 OOB)」→ oob。手动模式仍按大小复检。末尾不是整块的固件（如 0x6ea800 的 FIT）上传前确认一次，带 <code>_pad</code> 后缀才接受：擦除按整块，只写文件覆盖的页，其余自然是 0xFF。dump 仍请整块对齐。<br>
 OOB 大小属于 NAND 芯片（并口常见 64 B，SPI-NAND 128 B），本页取设备上报的几何，只接受与当前芯片一致的 stride。OOB 备份里的 spare 只在前两字节非 0xFF 时作坏块标记；原厂备份工具不支持 <code>--bb=dumpall</code>，这类备份的 spare 恒为 0xFF，坏块一律由设备开机扫描的坏块表与擦写失败决定。<br>
 坏块只损失自己那 128 KiB：padbad 遇到镜像为 0xFF 的坏块就原位跳过并计数，有真实数据才在擦除前失败。skipbad 数据顺延到后面的好块，好块用尽就停在分区末尾、绝不写进下一个分区。紧凑备份不能切片。<br>
-恢复 boot 会连 env 一起还原（bootcmd 回到备份时的样子）；bootweb 自身所在的 others 窗口受保护，不会被擦。</small>
+env 卡片的按钮是 bootcmd 编辑器，不是分区刷写；整片备份仍会按原样恢复 env。</small>
 </section>
 <section><h2>1. 上传并校验更新包</h2><p>选择系统 sysupgrade.bin 或 uboot-update.tar。完整上传并通过全部检查之前，不擦除 Flash。</p><p>单包上限：<span id="limit">120 MiB</span>。</p>
 <input id="file" type="file" accept=".bin,.tar,.img,.ubi,.itb" aria-label="更新包"><br>

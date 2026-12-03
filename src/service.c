@@ -24,6 +24,9 @@ struct server {
      * tab polling /api/state cannot silently lock the window open.
      * boot_requested is /api/boot handing control back to U-Boot. */
     uint32_t seen, boot_requested;
+    /* ZWRT reset: set by /api/ubi-reset, executed after the reply so progress
+     * can be polled. ubi_skipped survives for the page's completion log. */
+    uint32_t ubi_pending, ubi_skipped;
     uint64_t window_end;
 };
 struct output {char data[6144];size_t n;int overflow;};
@@ -174,6 +177,16 @@ static void state(struct server *s,int fd,int code) {
     append(&o,",\"can_upgrade\":");
     append(&o,(s->task.layout==BW_LAYOUT_SG350H||s->task.layout==BW_LAYOUT_SG350H_STOCK)&&
               (s->writer.capabilities&BW_REQUIRED)==BW_REQUIRED?"true":"false");
+    append(&o,",\"can_env\":");
+    append(&o,((s->task.layout==BW_LAYOUT_SG350H||s->task.layout==BW_LAYOUT_SG350H_STOCK)&&
+               (s->writer.capabilities&(BW_REQUIRED|BW_CAP_ENV_REPAIR))==
+                   (BW_REQUIRED|BW_CAP_ENV_REPAIR))?"true":"false");
+    /* Rebuilding ubi0 is only legal on a unit ALREADY running ZWRT: on the
+     * vendor table 0x200000 is kernel0 and 0x4c00000.. is the live system. */
+    append(&o,",\"can_ubi\":");
+    append(&o,(s->task.layout==BW_LAYOUT_SG350H&&
+               (s->writer.capabilities&BW_REQUIRED)==BW_REQUIRED)?"true":"false");
+    append(&o,",\"ubi_skipped\":");number(&o,s->ubi_skipped);
     append(&o,",\"can_reboot\":");append(&o,s->task.state==BW_QUEUED||s->task.state==BW_WRITING||
         !s->p->reboot||(s->p->nand.capabilities&BW_REQUIRED)!=BW_REQUIRED?"false":"true");
     if(s->task.result.count) {
@@ -217,6 +230,41 @@ static void state(struct server *s,int fd,int code) {
 }
 static void reject(struct server *s,int fd,const char *msg) {
     struct output o;bw_zero(&o,sizeof(o));append(&o,"{\"error\":\"");append(&o,msg);append(&o,"\"}");reply(s,fd,409,"application/json",o.data,o.n);
+}
+/* JSON string: bootcmd is operator text and may contain quotes/backslashes
+ * (e.g. setenv bootargs "..."), so it must never be concatenated raw. */
+static void json_text(struct output *o,const char *s) {
+    append(o,"\"");
+    for(;*s;s++) {
+        char one[2]={0,0};
+        if(*s=='"'||*s=='\\') {append(o,"\\");one[0]=*s;append(o,one);}
+        else if((unsigned char)*s>=0x20&&(unsigned char)*s<0x7f) {one[0]=*s;append(o,one);}
+    }
+    append(o,"\"");
+}
+/* Read the current bootcmd for the editor. check_block streams the CRC over
+ * the whole 512 KiB block, get reads only the variable area, so neither needs
+ * a 512 KiB buffer. */
+static void bootcmd_get(struct server *s,int fd) {
+    struct output o;struct bw_env_status st;char value[BW_ENV_VALUE_MAX+1],e[BW_ERROR_SIZE];
+    if(s->task.layout!=BW_LAYOUT_SG350H&&s->task.layout!=BW_LAYOUT_SG350H_STOCK) {
+        reject(s,fd,"bootcmd editing requires the SG350H layout");return;}
+    e[0]=0;
+    if(bw_env_check_block(&s->writer,BW_ENV_SG350H_BLOCK_OFFSET,
+                          BW_ENV_SG350H_BLOCK_SIZE,s->p->scratch,
+                          s->p->scratch_capacity,&st,e)||
+       bw_env_get(&s->writer,BW_ENV_SG350H_BLOCK_OFFSET,
+                  BW_ENV_SG350H_BLOCK_SIZE,"bootcmd",value,sizeof(value),
+                  s->p->scratch,s->p->scratch_capacity,e)) {
+        reject(s,fd,e);return;
+    }
+    bw_zero(&o,sizeof(o));
+    append(&o,"{\"bootcmd\":");json_text(&o,value);
+    append(&o,",\"crc_ok\":");append(&o,st.crc_ok?"true":"false");
+    append(&o,",\"offset\":");number(&o,BW_ENV_SG350H_BLOCK_OFFSET);
+    append(&o,",\"size\":");number(&o,BW_ENV_SG350H_BLOCK_SIZE);
+    append(&o,"}");
+    reply(s,fd,200,"application/json; charset=utf-8",o.data,o.n);
 }
 /* A compacted (skipbad) image assumes the partition still has the good blocks
  * it had when the dump was taken. Count the bad blocks it has NOW, before the
@@ -291,6 +339,7 @@ static void serve_one(struct server *s,int fast) {
         if(bw_string(r.path,"/")||bw_string(r.path,"/recover"))reply(s,fd,200,"text/html; charset=utf-8",bw_page,sizeof(bw_page));
         else if(bw_string(r.path,"/api/state")||bw_string(r.path,"/api/env"))state(s,fd,200);
         else if(bw_string(r.path,"/api/layouts"))layouts(s,fd);
+        else if(bw_string(r.path,"/api/bootcmd"))bootcmd_get(s,fd);
         else reject(s,fd,"GET route not allowed");
         goto close;
     }
@@ -402,6 +451,52 @@ static void serve_one(struct server *s,int fast) {
          if(z==1)reject(s,fd,s->task.error);
          if(z)goto close;
          state(s,fd,s->task.state==BW_READY?200:409);}
+    } else if(bw_string(r.path,"/api/bootcmd")&&r.length>0) {
+        /* bootcmd is text, not a partition image: read it into the (idle)
+         * upload buffer, rewrite the env block, keep every other variable.
+         * The block is 512 KiB and the page displays its CRC before editing. */
+        char error[BW_ERROR_SIZE];char *text=(char *)s->task.buffer;size_t at=0;
+        error[0]=0;
+        if(s->task.layout!=BW_LAYOUT_SG350H&&s->task.layout!=BW_LAYOUT_SG350H_STOCK) {
+            reject(s,fd,"bootcmd editing requires the SG350H layout");goto close;}
+        if((s->writer.capabilities&(BW_REQUIRED|BW_CAP_ENV_REPAIR))!=
+           (BW_REQUIRED|BW_CAP_ENV_REPAIR)) {
+            reject(s,fd,"bootcmd editing gate is locked");goto close;}
+        if(s->task.state!=BW_IDLE&&s->task.state!=BW_SUCCESS&&s->task.state!=BW_FAILED) {
+            reject(s,fd,"another task exists; explicit cancel required");goto close;}
+        if(r.length>BW_ENV_VALUE_MAX) {reject(s,fd,"bootcmd is longer than 1024 bytes");goto close;}
+        if(s->task.state!=BW_IDLE)bw_task_release(&s->task);
+        deadline=s->p->milliseconds(s->p->context)+60000u;
+        while(at<(size_t)r.length) {
+            size_t want=(size_t)r.length-at;int z;
+            if(want>4096)want=4096;
+            if(s->p->milliseconds(s->p->context)>=deadline)goto close;
+            z=s->p->recv(s->p->context,fd,text+at,want,10000);
+            if(z<=0||(size_t)z>want)goto close;
+            at+=(size_t)z;s->p->poll(s->p->context);
+        }
+        text[at]=0;
+        if(bw_env_set(&s->writer,BW_ENV_SG350H_BLOCK_OFFSET,
+                      BW_ENV_SG350H_BLOCK_SIZE,"bootcmd",text,
+                      s->p->scratch,s->p->scratch_capacity,error)) {
+            reject(s,fd,error);goto close;}
+        state(s,fd,200);
+    } else if(bw_string(r.path,"/api/ubi-reset")&&r.length==0) {
+        /* Reset the ZWRT overlay: erase ubiconcat0+ubiconcat1 and lay down a
+         * fresh empty UBI. Runs after the reply (progress via /api/state). */
+        if(s->task.layout!=BW_LAYOUT_SG350H) {
+            reject(s,fd,"UBI rebuild requires a unit already running the ZWRT layout");goto close;}
+        if((s->writer.capabilities&BW_REQUIRED)!=BW_REQUIRED) {
+            reject(s,fd,"write gate is locked");goto close;}
+        if(s->task.state==BW_RECEIVING||s->task.state==BW_QUEUED||
+           s->task.state==BW_WRITING) {
+            reject(s,fd,"another task exists; explicit cancel required");goto close;}
+        s->ubi_pending=1;s->ubi_skipped=0;s->phase="ubi";s->done=0;
+        s->total=(BW_SG350H_UBICONCAT0_SIZE+BW_SG350H_UBICONCAT1_SIZE)/BW_ERASE_SIZE;
+        {struct output o;bw_zero(&o,sizeof(o));
+         append(&o,"{\"ubi\":\"accepted\",\"blocks\":");number(&o,s->total);
+         append(&o,"}");
+         reply(s,fd,202,"application/json; charset=utf-8",o.data,o.n);}
     } else if(bw_string(r.path,"/api/confirm")) {
         size_t at=0,split=0;uint64_t id=0;
         if(!enabled(s)||r.length>=sizeof(body)||r.length<67) {reject(s,fd,"write evidence gates locked / invalid confirmation");goto close;}
@@ -414,6 +509,14 @@ static void serve_one(struct server *s,int fast) {
         else state(s,fd,202); /* execution is after close, even if reply disconnects */
     } else if(bw_string(r.path,"/api/env-repair")&&r.length==0) {
         char error[BW_ERROR_SIZE];error[0]=0;
+        /* The template is the 128 KiB D840N block with envver. The SG350H env is
+         * 512 KiB of vendor variables with the CRC over the whole block, so
+         * laying the template over its head would destroy the rest of the list
+         * (and every vendor setting with it). Editing bootcmd is the only env
+         * write on that board -- even when the adapter opens BW_CAP_ENV_REPAIR
+         * for it. */
+        if(s->task.layout==BW_LAYOUT_SG350H||s->task.layout==BW_LAYOUT_SG350H_STOCK) {
+            reject(s,fd,"env template repair does not apply to the SG350H 512 KiB env; edit bootcmd instead");goto close;}
         if(!(s->writer.capabilities&BW_CAP_ENV_REPAIR)) {reject(s,fd,"env repair gate is locked");goto close;}
         if(bw_env_repair(&s->writer,s->task.token,s->p->scratch,s->p->scratch_capacity,error)) {
             reject(s,fd,error);goto close;
@@ -542,10 +645,14 @@ int bw_serve(struct bw_platform *p) {
     } else if(p->layout==BW_LAYOUT_SG350H||p->layout==BW_LAYOUT_SG350H_STOCK) {
         /* The SG350H env is 512 KiB at 0x180000 with the CRC over the whole
          * block and no envver. bw_env_check_at() only knows the 128 KiB D840N
-         * block, so neither its verdict nor its repair template applies here;
-         * report "unknown" instead of a false needs_repair (which would let
-         * env-repair erase 512 KiB of vendor variables with a foreign table). */
-        s.env_known=0;s.env.needs_repair=0;
+         * block, so it must not run here: its verdict would be a false
+         * needs_repair, and the template repair behind it would erase 512 KiB
+         * of vendor variables with a foreign list. Check the block read-only
+         * with its own CRC instead, so the page can show the real state before
+         * the operator opens the bootcmd editor. */
+        char env_error[BW_ERROR_SIZE];env_error[0]=0;
+        s.env_known=!bw_env_check_block(&s.writer,BW_ENV_SG350H_OFFSET,BW_ENV_SG350H_SIZE,
+                                        p->scratch,p->scratch_capacity,&s.env,env_error);
     } else {
         {char env_error[BW_ERROR_SIZE];env_error[0]=0;
          s.env_known=!bw_env_check(&s.writer,p->scratch,p->scratch_capacity,&s.env,env_error);}
@@ -583,6 +690,18 @@ int bw_serve(struct bw_platform *p) {
                 {unsigned j;for(j=0;j<sizeof(s.task.error)-1&&uerr[j];j++)s.task.error[j]=uerr[j];
                  s.task.error[j]=0;}
             } else s.phase="upgrade-done";
+        }
+        if(s.ubi_pending) {
+            char uerr[BW_ERROR_SIZE];uint32_t skipped=0;
+            s.ubi_pending=0;uerr[0]=0;
+            if(bw_ubi_reset(&s.writer,&skipped,p->scratch,p->scratch_capacity,uerr)) {
+                s.phase="ubi-failed";
+                {unsigned j;for(j=0;j<sizeof(s.task.error)-1&&uerr[j];j++)s.task.error[j]=uerr[j];
+                 s.task.error[j]=0;}
+            } else {
+                s.ubi_skipped=skipped;s.phase="ubi-done";s.done=s.total;
+                report_progress(&s,"ubi-done",s.total,s.total);
+            }
         }
         if(s.task.state==BW_QUEUED)bw_task_run(&s.task,&s.writer,p->scratch,p->scratch_capacity);
         /* Hand-back points, both deliberately AFTER any queued task has run:

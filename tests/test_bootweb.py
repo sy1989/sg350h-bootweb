@@ -284,6 +284,113 @@ class EnvTests(EngineHarness, unittest.TestCase):
         self.assertIn("gate is locked", error.value.decode())
         self.assertEqual(nand.events, [])
 
+    @staticmethod
+    def block(variables, size=0x80000):
+        body = b"".join(k + b"=" + v + b"\0" for k, v in variables)
+        block = bytearray(b"\0" * size)
+        block[4:4 + len(body)] = body
+        block[0:4] = struct.pack("<I", zlib.crc32(bytes(block[4:])) & 0xffffffff)
+        return block
+
+    def test_sg350h_bootcmd_edit_keeps_every_other_variable(self):
+        """The SG350H env is 512 KiB with the CRC over all of it. The page edits
+        bootcmd in place: MAC, mtdparts and bootargs must survive byte for
+        byte, and the erased tail must read back as zeros (not a copied page)."""
+        block = self.block([
+            (b"baudrate", b"115200"),
+            (b"bootcmd", b"zxboot"),
+            (b"ethaddr", b"00:29:47:00:00:32"),
+            (b"mtdparts", b"mtdparts=nand0:262144k@0x0(whole),2048k@0x0(boot)"),
+            (b"ipaddr", b"192.168.1.1"),
+        ])
+        nand = SparseNand(nand_seed(), capabilities=0x1ff, layout="sg350h",
+                          sg350h_restore=True)
+        nand.place(0x180000, bytes(block))
+        status = self.core.env_check_block(port=nand.port)
+        self.assertTrue(status.crc_ok)
+        self.assertEqual(status.ethaddr.decode(), "00:29:47:00:00:32")
+        self.assertEqual(self.core.env_get("bootcmd", port=nand.port), "zxboot")
+        value = "mtd read kernel1 0x88000000 0 0x2000000; bootm 0x88000000"
+        self.core.env_set("bootcmd", value, port=nand.port)
+        status = self.core.env_check_block(port=nand.port)
+        self.assertTrue(status.crc_ok, "the rewritten 512 KiB block must carry a valid CRC")
+        self.assertEqual(self.core.env_get("bootcmd", port=nand.port), value)
+        raw = nand.read(0x180000, 0x80000)
+        for kept in (b"ethaddr=00:29:47:00:00:32\0",
+                     b"mtdparts=mtdparts=nand0:262144k@0x0(whole),2048k@0x0(boot)\0",
+                     b"ipaddr=192.168.1.1\0"):
+            self.assertIn(kept, raw)
+        self.assertEqual(raw[0x1000:0x1010], b"\0" * 16,
+                         "pages after the variables are zero, not the block head again")
+        self.assertEqual(raw[0x40000:0x40010], b"\0" * 16,
+                         "the other erase blocks were rewritten too")
+
+    def test_env_edit_refuses_a_broken_block_and_bad_text(self):
+        block = self.block([(b"bootcmd", b"zxboot"), (b"ethaddr", b"00:29:47:00:00:32")])
+        block[0] ^= 1                                    # CRC no longer matches
+        nand = SparseNand(nand_seed(), capabilities=0x1ff, layout="sg350h",
+                          sg350h_restore=True)
+        nand.place(0x180000, bytes(block))
+        with self.assertRaises(ValidationError) as raised:
+            self.core.env_set("bootcmd", "bootm", port=nand.port)
+        self.assertIn("CRC is invalid", str(raised.exception))
+        self.assertEqual(nand.events, [], "a broken block is refused before any erase")
+
+        good = self.block([(b"bootcmd", b"zxboot")])
+        nand.place(0x180000, bytes(good))
+        with self.assertRaises(ValidationError) as raised:
+            self.core.env_set("bootcmd", "bootm\nreboot", port=nand.port)
+        self.assertIn("printable ASCII", str(raised.exception))
+        with self.assertRaises(ValidationError) as raised:
+            self.core.env_set("bootcmd", "x" * 1025, port=nand.port)
+        self.assertIn("longer than 1024", str(raised.exception))
+
+    def test_ubi_format_writes_ec_headers_and_one_layout_volume(self):
+        """Rebuilding the ZWRT UBI lays an EC header on every good PEB and the
+        layout volume only at the head of the concat range; the volume table is
+        empty, so first boot creates rootfs_data afresh."""
+        nand = SparseNand(nand_seed(), capabilities=0x1ff, layout="sg350h",
+                          sg350h_restore=True)
+        seq = 0x11223344
+        result = self.core.ubi_format_range(0x200000, 0x80000, seq=seq, port=nand.port)
+        self.assertEqual(result["done"], 4)
+        self.assertEqual(result["skipped"], 0)
+        for i in range(4):
+            peb = nand.read(0x200000 + i * 0x20000, 0x1000)
+            self.assertEqual(peb[:4], b"UBI#")
+            self.assertEqual(peb[4], 1)
+            self.assertEqual(int.from_bytes(peb[16:20], "big"), 0x800)
+            self.assertEqual(int.from_bytes(peb[20:24], "big"), 0x1000)
+            self.assertEqual(int.from_bytes(peb[24:28], "big"), seq)
+            self.assertEqual(int.from_bytes(peb[60:64], "big"),
+                             zlib.crc32(peb[:60]) ^ 0xffffffff)
+        for lnum in (0, 1):
+            vid = nand.read(0x200000 + lnum * 0x20000 + 0x800, 64)
+            self.assertEqual(vid[:4], b"UBI!")
+            self.assertEqual(vid[5], 1)                  # dynamic
+            self.assertEqual(int.from_bytes(vid[8:12], "big"), 0x7FFFEFFF)
+            self.assertEqual(int.from_bytes(vid[12:16], "big"), lnum)
+            self.assertEqual(int.from_bytes(vid[60:64], "big"),
+                             zlib.crc32(vid[:60]) ^ 0xffffffff)
+        vtbl = nand.read(0x201000, 0x1000)
+        self.assertEqual(vtbl[:168], b"\0" * 168, "the rebuilt UBI has no volumes")
+        self.assertEqual(int.from_bytes(vtbl[168:172], "big"),
+                         zlib.crc32(b"\0" * 168) ^ 0xffffffff)
+        # A range without the layout volume gets EC headers only.
+        self.core.ubi_format_range(0x4c00000, 0x40000, seq=seq, layout=False, port=nand.port)
+        self.assertEqual(nand.read(0x4c00000, 4), b"UBI#")
+        self.assertEqual(nand.read(0x4c00000 + 0x800, 4), b"\xff\xff\xff\xff")
+        self.assertEqual(nand.read(0x4c20000, 4), b"UBI#")
+
+    def test_ubi_format_leaves_bad_pebs_alone(self):
+        nand = SparseNand(nand_seed(), capabilities=0x1ff, layout="sg350h",
+                          sg350h_restore=True)
+        nand.bad.add(0x220000)
+        result = self.core.ubi_format_range(0x200000, 0x80000, port=nand.port)
+        self.assertEqual(result["skipped"], 1)
+        self.assertEqual(nand.read(0x220000, 4), b"\xff\xff\xff\xff")
+        self.assertNotIn(("erase", 0x220000), nand.events)
+
     def test_f7005_env_at_0x280000_without_envver_is_clean(self):
         # The vendor F7005 env is a plain CRC block at 0x280000 with no envver.
         nand = SparseNand(nand_seed(), capabilities=0x1ff)
@@ -1002,7 +1109,7 @@ class HttpTests(unittest.TestCase):
             try:
                 code, page = request("GET", "/")
                 self.assertEqual(code, 200)
-                self.assertLessEqual(len(page), 40960)
+                self.assertLessEqual(len(page), 49152)
                 code, data = request("GET", "/api/state")
                 state = json.loads(data)
                 self.assertFalse(state["can_confirm"])

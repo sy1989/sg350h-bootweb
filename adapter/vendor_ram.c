@@ -250,21 +250,31 @@ typedef void (*bw_do_reset_fn)(void *cmdtp, int flag, int argc,
 #define BW_ENV_START   0u
 #define BW_ENV_END     0u
 #elif BW_PLATFORM_SG350H
-/* The only SG350H write window is the bootweb slot itself (front 0x4300000 +
- * staging back 0x4500000), used exclusively by bw_self_upgrade() via
- * /api/upgrade. The erase/page-write entries come from the discovered
- * mtd_info (offsets 0x70/0xa0, validated by the BTL fingerprint gate through
- * the read path); the two-phase staging order means a broken write ABI fails
- * on the back slot and never touches the running image. System partitions
- * stay closed: bw_execute() refuses both SG350H layouts outright, and env/
- * bootcmd writers do not exist yet. The FIRST bootweb install still goes
- * through the resident U-Boot console (docs/INSTALL-SG350H.md). */
-#define BW_WRITE_START BW_SG350H_BOOTWEB_OFFSET
-#define BW_WRITE_END   (BW_SG350H_BOOTWEB_OFFSET + BW_SG350H_BOOTWEB_SIZE)
+/* SG350H: every partition above the vendor U-Boot code is writable, one at a
+ * time -- the 512 KiB env at 0x180000 (bootcmd editor), ubiconcat0, kernel1,
+ * others, tags, ubiconcat1 and vid. They are not one contiguous run (kernel1
+ * sits between the two UBI halves, and the running bootweb window lives inside
+ * "others"), so the backstop here is the single rule "nothing below 0x180000":
+ * 0x0..0x180000 carries the BTL and u-boot.bin, the only on-flash writer this
+ * board has, and losing it needs the TTL recovery procedure. Per-partition
+ * protection -- including the bootweb slot 0x4300000..0x4700000, which no
+ * package or single-partition restore may ever erase -- lives in
+ * protected_regions() in src/flash.c and is re-checked before every erase.
+ * The erase/page-write entries come from the discovered mtd_info (validated by
+ * the BTL fingerprint gate through the read path); bw_execute() still refuses
+ * both SG350H layouts outright, so the package writer cannot reach any of
+ * this. The FIRST bootweb install still goes through the resident U-Boot
+ * console (docs/INSTALL-SG350H.md). */
+#define BW_WRITE_START BW_ENV_SG350H_OFFSET
+#define BW_WRITE_END   BW_FLASH_SIZE
+/* No single root: concat(ubiconcat0, ubiconcat1) is restored per partition,
+ * and both halves already sit inside the window above. */
 #define BW_ROOT_START  0u
 #define BW_ROOT_END    0u
-#define BW_ENV_START   0u
-#define BW_ENV_END     0u
+/* The env block itself, spelled out so bw_env_set() and the UBI rebuild are
+ * bounded even if the coarse window above is ever narrowed again. */
+#define BW_ENV_START   BW_ENV_SG350H_OFFSET
+#define BW_ENV_END     (BW_ENV_SG350H_OFFSET + BW_ENV_SG350H_SIZE)
 #else
 /* Rebuilt d840n-ubi table: kernel 16 MiB @0x300000, dtb 1 MiB @0x1300000,
  * ubi 236 MiB @0x1400000. The write window is one contiguous run from the
@@ -1389,11 +1399,18 @@ int bw_vendor_probe(struct bw_platform *p) {
     p->upload_capacity = sizeof(bw_upload);
 #if BW_VENDOR_WRITE_ENABLE
     p->nand.capabilities = BW_REQUIRED | BW_CAP_ROOT_WRITE | BW_CAP_NATIVE_LAYOUT;
+#if BW_PLATFORM_SG350H
+    /* /api/bootcmd (bw_env_set) is the only env writer on this board: it edits
+     * one variable of the 512 KiB block and keeps the rest. The 128 KiB D840N
+     * repair template is refused for both SG350H layouts in serve_one(), so the
+     * bit cannot reach bw_env_repair(). */
+    p->nand.capabilities |= BW_CAP_ENV_REPAIR;
+#endif
     p->nand.erase = bw_f7005_erase_checked;
     p->nand.write_page = bw_f7005_write_checked;
     p->reboot = bw_f7005_reboot;
 #if BW_PLATFORM_SG350H
-    bw_progress(p, "attach: only the bootweb window is writable (self-upgrade)", 0, 0);
+    bw_progress(p, "attach: per-partition writes open above 0x180000 (U-Boot code closed)", 0, 0);
 #else
     bw_progress(p, "attach-readwrite: kernel+dtb+root install unlocked", 0, 0);
 #endif

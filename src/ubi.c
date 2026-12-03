@@ -9,6 +9,7 @@
  * first boot). Header layouts and CRC coverage mirror mtd-utils libubigen.
  */
 #include "internal.h"
+#include "bootweb.h"
 
 #define UBI_PEB_SIZE      0x20000u
 #define UBI_PAGE_SIZE     0x800u
@@ -154,5 +155,97 @@ int bw_ubi_build(const void *root,size_t root_len,uint32_t peb_count,
     for(i=0;i<need;i+=UBI_PEB_SIZE)
         bw_ubi_plan_peb(&pl,(uint32_t)(i/UBI_PEB_SIZE),(uint8_t *)out+i);
     *out_len=need;
+    return 0;
+}
+
+/* ---- rebuild an empty UBI device (ZWRT reset) ----------------------------
+ * The ZWRT rootfs is inside kernel1; ubi0 is concat(ubiconcat0,ubiconcat1)
+ * and holds only the overlay / volume state. Erasing both halves and writing
+ * a fresh layout volume is exactly `ubiformat` + first-boot `ubimkvol
+ * rootfs_data`, i.e. the vendor's reset -- without touching the bootable
+ * kernel1. Every PEB gets an EC header so the kernel attaches immediately;
+ * bad PEBs are left alone and simply skipped, as UBI expects. */
+static void empty_vtbl(uint8_t *v) {
+    unsigned i;
+    bw_zero(v,UBI_VTBL_SIZE);
+    for(i=0;i<UBI_MAX_VOLUMES;i++)
+        be32(v+(size_t)i*UBI_VTBL_RECORD+168,
+             bw_crc32_ubi(v+(size_t)i*UBI_VTBL_RECORD,168));
+}
+static int write_pages(const struct bw_port *p,uint32_t at,const uint8_t *buf,
+                       uint32_t pages,char error[BW_ERROR_SIZE]) {
+    uint32_t i;
+    for(i=0;i<pages;i++)
+        if(p->write_page(p->context,at+i*UBI_PAGE_SIZE,buf+i*UBI_PAGE_SIZE))
+            return bw_fail(error,"UBI page write failed");
+    return 0;
+}
+int bw_ubi_format_range(const struct bw_port *p,uint32_t offset,uint32_t size,
+                        uint32_t seq,int with_layout,void *work,size_t work_bytes,
+                        uint32_t *done,uint32_t total,uint32_t *skipped,
+                        char error[BW_ERROR_SIZE]) {
+    uint8_t *peb=work;
+    uint32_t n=size/UBI_PEB_SIZE,i,layout=0;
+    if(!p||!peb||work_bytes<UBI_PEB_SIZE||!done||!skipped||!n||size%UBI_PEB_SIZE)
+        return bw_fail(error,"UBI format needs a block-aligned range and a 128 KiB buffer");
+    for(i=0;i<n;i++) {
+        uint32_t at=offset+i*UBI_PEB_SIZE,j;
+        int b=p->is_bad?p->is_bad(p->context,at):0;
+        if(b<0)return bw_fail(error,"UBI bad-block query failed");
+        if(b) {(*skipped)++;goto next;}
+        if(p->erase(p->context,at))return bw_fail(error,"UBI erase failed");
+        if(with_layout&&layout<UBI_LAYOUT_PEBS) {
+            for(j=0;j<UBI_PEB_SIZE;j++)peb[j]=0xff;
+            empty_vtbl(peb+UBI_DATA_OFFSET);
+            ec_header(peb,seq);
+            /* Same VID fields the working D840N/F7005 generator writes: the
+             * layout volume is read by LEB number, its data_size is unused. */
+            vid_header(peb+UBI_VID_OFFSET,seq,UBI_LAYOUT_ID,layout,UBI_DYNAMIC,
+                       0,0,0,UBI_COMPAT_REJECT);
+            if(write_pages(p,at,peb,UBI_PEB_SIZE/UBI_PAGE_SIZE,error))return -1;
+            layout++;
+        } else {
+            for(j=0;j<UBI_PAGE_SIZE;j++)peb[j]=0xff;
+            ec_header(peb,seq);
+            if(write_pages(p,at,peb,1,error))return -1;
+        }
+next:
+        (*done)++;
+        if((*done&15u)==0) {
+            if(p->watchdog)p->watchdog(p->context);
+            if(p->progress)p->progress(p->context,"ubi",*done,total);
+        }
+    }
+    return 0;
+}
+int bw_ubi_reset(const struct bw_port *p,uint32_t *skipped,void *work,
+                 size_t work_bytes,char error[BW_ERROR_SIZE]) {
+    static const char salt[]="zwrt-ubi-reset-v1";
+    uint8_t hdr[64];
+    uint32_t seq,done=0,bad=0,total;
+    if(error)error[0]=0;
+    if(skipped)*skipped=0;
+    if(!p||!p->read||!p->erase||!p->write_page||!work||work_bytes<UBI_PEB_SIZE)
+        return bw_fail(error,"UBI reset needs read/erase/write and a 128 KiB buffer");
+    if(BW_PAGE_SIZE!=UBI_PAGE_SIZE||BW_ERASE_SIZE!=UBI_PEB_SIZE)
+        return bw_fail(error,"UBI layout assumes 2 KiB pages and 128 KiB blocks");
+    seq=bw_crc32_ubi(salt,sizeof(salt)-1);
+    if(!seq)seq=1;
+    total=(BW_SG350H_UBICONCAT0_SIZE+BW_SG350H_UBICONCAT1_SIZE)/UBI_PEB_SIZE;
+    if(p->progress)p->progress(p->context,"ubi",0,total);
+    if(bw_ubi_format_range(p,BW_SG350H_UBICONCAT0_OFFSET,BW_SG350H_UBICONCAT0_SIZE,
+                           seq,1,work,work_bytes,&done,total,&bad,error))return -1;
+    if(bw_ubi_format_range(p,BW_SG350H_UBICONCAT1_OFFSET,BW_SG350H_UBICONCAT1_SIZE,
+                           seq,0,work,work_bytes,&done,total,&bad,error))return -1;
+    /* Prove the head of each half really carries a UBI header now. */
+    if(p->read(p->context,BW_SG350H_UBICONCAT0_OFFSET,hdr,4)||
+       bw_be32(hdr)!=0x55424923u)
+        return bw_fail(error,"UBI readback at ubiconcat0 failed");
+    if(p->read(p->context,BW_SG350H_UBICONCAT1_OFFSET,hdr,4)||
+       bw_be32(hdr)!=0x55424923u)
+        return bw_fail(error,"UBI readback at ubiconcat1 failed");
+    /* No final progress here: the service sets "ubi-done" first, then wakes
+     * the server, so a poll served by that callback sees the finished phase. */
+    if(skipped)*skipped=bad;
     return 0;
 }

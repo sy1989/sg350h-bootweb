@@ -73,12 +73,16 @@ python tools/mk_sg350h_img.py            # -> out/bootweb-sg350h.img
 | bootweb 自身窗口 | 0x4300000..0x4700000 | **锁定** | 防止恢复镜像擦掉自己 |
 | 其余分区 | — | 可写* | kernel0/kernel1/osgi/usercfg/… |
 
-\* 「可写」指校验层不阻止；实际擦写要等 SG350H 写入 ABI 实测后由写入器实现。
+\* 「可写」指校验层不阻止。写版固件（`--vendor-write`）已通过发现式擦写路径实现这些分区的裸分区恢复、bootcmd 编辑与重建 UBI；只读版（`--vendor-ram`）只做校验与读。
 
 页面恢复时这些范围是**按分区**发布给浏览器的（`/api/state` 的 `partitions[].writable` 与
 `protected`）：整片 dump 被切成 ≤16 MiB 的片，`boot` 只会排它尾部 512 KiB（即 `env`），
 `others` 只排首位各 1 MiB，中间 4 MiB 的 bootweb 窗口一块都不碰。含保护区的整段请求在擦除前被拒绝，
 不会写一半再失败。
+
+每张分区卡片带勾选框：选中整片 dump 时未锁定分区自动全勾；灰显分区的「解锁」和「一键解锁（不勾选）」
+只解除界面门闩、**不会**把分区勾上；「一键恢复（勾选的分区）」按偏移从小到大依次恢复勾选的分区，
+逐个走相同的 token/切片/确认流程，任一分区失败即停止，已完成的分区保持、后面的不动。
 
 需要真正解锁 U-Boot 代码区的人自行编译：
 
@@ -152,10 +156,18 @@ saveenv
 - env 为单副本 512 KiB（0x180000 起，CRC 覆盖整块）；写坏只会打印
   `*** Warning - bad CRC, using default environment` 后继续启动，不会变砖。
 
+也可以直接在页面上改（写版固件）：`env` 卡片点「编辑 bootcmd」，文本框里就是当前值，旁边显示这一块的
+CRC 结论；改完点「写入 bootcmd」。设备只替换 `bootcmd` 一个变量，`ethaddr`、`mtdparts` 等厂商变量逐字节
+保留，整块 CRC 重算后回读校验。**CRC 本来就不对的块会拒绝写入**——先整块恢复 `env`，不要在坏块上叠写。
+串口 `setenv` 仍然是最后的兜底。
+
 ## 回退
 
 - others 分区没有任何校验，重新 `nand erase 0x4300000 0x400000` 即可移除 bootweb。
 - bootcmd 改坏进不了系统：TTL 打断后 `setenv bootcmd zxboot; saveenv` 即还原。
+- ZWRT 系统起不来又不想动 kernel1：页面（ZWRT 表）的「重建 UBI（重置）」把 ubiconcat0/ubiconcat1
+  重新格式化成空 UBI（1688 个好块、跳过坏块、卷表只在拼接区头部），重启后由首启 `ubimkvol` 建
+  `rootfs_data`，得到一个干净的空系统。它**不碰** kernel1，也不碰 `others`/`tags`/`vid`。
 - 本安装流程完全不触碰 boot/kernel/others 头部/parameter tags/GN25L95 之外的分区。
 
 ## 首次真机 bring-up 检查单

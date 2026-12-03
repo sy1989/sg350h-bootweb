@@ -18,6 +18,8 @@
 
 原生实测成功后才允许移除 scratch 并将 root 扩至 241 MiB；此时 root 终点为 `0x10000000`。后备路线达标后才允许 root 改为 237 MiB，并将 `[0x0FC00000,0x10000000)` 作为 4 MiB recovery。两种未来布局相互排斥，均必须保持 root 的 `mtd5` 别名与 `/dev/mtdblock5`。
 
+以上是 D840N 的重建布局。**SG350H 两套分区表**（`sg350h` ZWRT / `sg350h-stock` 原厂）的 boot 分区是 `0x0..0x200000`：`0x0..0x180000` 是 BTL 与 `u-boot.bin`（默认锁定，`--allow-uboot-write` 才放开），`0x180000..0x200000` 的 512 KiB 是 env，可由 bootcmd 编辑器写入（只改一个变量），见本文件最后一节。
+
 后备完整镜像（包括 FIT 封装与 DTB）必须不超过 `0x3C0000`，即 3.75 MiB，另留两个擦除块。`check_recovery_size.py` 只检查体积，不验证它是否真能启动，更不会划分分区。
 
 ## 系统更新包
@@ -81,9 +83,17 @@ PAYLOAD_BYTES=1441792
 
 掉电不具备事务原子性。系统包中途失败可能留下混合版本，U-Boot 更新中途掉电可能无法正常启动。写后读回成功只是本次写入完成，必须再经实际重启验证。
 
+## SG350H：env 编辑与重建 UBI 的边界（2026-12-03）
+
+- **env 只改一个变量**。SG350H 的 env 是 `0x180000` 起 512 KiB 单副本，CRC 覆盖整块、无 envver。`POST /api/bootcmd`（纯文本 ≤1024 B）由 `bw_env_set()` 执行：解出变量表、只替换 `bootcmd=`、其余变量逐字节保留、尾部写 0、整块 CRC 重算后回读校验。拒绝条件：块 CRC 原本就不符（不在坏块上叠写）、值超长或含换行/非可打印字符、写闸未开。
+- **`/api/env-repair` 对两套 SG350H 布局直接拒绝**。它是 D840N 的 128 KiB 模板修复，会覆盖这一块的头 128 KiB 并用外来变量表替换厂商变量（`ethaddr`/`mtdparts` 一起丢），剩余 384 KiB 又让整块 CRC 失效。写版固件为 bootcmd 编辑器打开了 `BW_CAP_ENV_REPAIR`，所以这条拒绝在路由层显式写死，不能只靠能力位。
+- **重建 UBI 只在 ZWRT 表且写版固件下存在**。`POST /api/ubi-reset` 先回 `202 {"ubi":"accepted"}`，真正的擦写发生在回复之后的服务循环里：因此浏览器断开不影响它，同时也**没有取消**入口。跨度是 `ubiconcat0` 32 MiB + `ubiconcat1` 179 MiB（1688 个好块），跳过坏 PEB 并计数（`state.ubi_skipped`），`kernel1`、`others`、`tags`、`vid` 都不在跨度内。每个好 PEB 写 `UBI#` EC 头，卷表只落在拼接区头两个好块，回读两段头部 `UBI#` 后才算成功。重建后系统是空的，必须重启由首启 `ubimkvol` 建立 `rootfs_data`；中途掉电等于该系统暂时不可启动（可再次重建或整片恢复）。
+- **一个窗口管三条写路径**。写版固件的 adapter 窗口是 `0x180000` 以上整片（`BW_WRITE_START=BW_ENV_SG350H_OFFSET`、`BW_WRITE_END=BW_FLASH_SIZE`），自升级、裸分区恢复、bootcmd 编辑、重建 UBI 共用它；`0x0..0x180000` 的 BTL 与 `u-boot.bin` 在任何窗口之外，任何请求都擦写不到。分区级的保护区（含运行中的 bootweb 窗口 `0x4300000..0x4700000`）仍由 `allowed()`/`protected_regions()` 在每次擦除前逐块检查。
+- **页面动作不是设备事务**。一键解锁只改页面勾选状态、不下发任何设备指令；一键恢复是页面侧的串行循环，每个分区仍是独立的一次「token + 上传 + 确认 + 回读」，任一分区失败即停止，已完成的分区保持。
+
 ## HTTP 边界
 
-只允许 `GET /`、`GET /api/state` 以及带 token 的 `POST /api/upload`、`/api/confirm`、`/api/cancel`、`/api/reboot`。无 shell、任意内存写、Flash 偏移或文件路径接口。
+只允许 `GET /`、`GET /recover`、`GET /api/state`、`GET /api/layouts`、`GET /api/bootcmd`，以及带 token 的 `POST /api/upload`（含 `/api/upload/stock`、`/api/upload/zwrt`、`/api/upload/restore/<table>/<partition>/<mode>[/<offset>]`）、`/api/bootcmd`、`/api/ubi-reset`、`/api/upgrade`、`/api/env-repair`、`/api/confirm`、`/api/cancel`、`/api/boot`、`/api/reboot`。无 shell、任意内存写、Flash 偏移或文件路径接口。
 
 单头部上限 4096 字节，最多 32 个头；拒绝 chunked、Expect、重复 Content-Length、异常换行、折叠头和 GET body。设备端 Host 必须为 `192.168.1.2[:80]`（默认值，可用 `--ip` 修改），Origin 如存在也必须匹配；不启用 CORS，返回 no-store 与限制性 CSP。
 

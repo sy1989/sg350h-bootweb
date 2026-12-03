@@ -29,7 +29,8 @@ const buildPlan=(parts,kind,whole,fileBytes)=>BWCore.plan(parts,kind,whole,geom(
   Math.min((state&&state.upload_capacity)||16*1024*1024,16*1024*1024),fileBytes);
 /* Both SG350H tables, fetched once: the left column switches between the
  * vendor 14-partition table and the ZWRT concat table without a page reload. */
-let tables=null,tableTried=false,tableId='',drawnSig='',cards=[],opened={},whole=null,wrows=[];
+let tables=null,tableTried=false,tableId='',drawnSig='',cards=[],opened={},checked={},whole=null;
+let envTried=false,autoKey='',lastPhase='';
 const tableParts=()=>{const id=tableId||runningTable();const t=tables&&tables.find(x=>x.id===id);
 return t?t.partitions:((state&&state.partitions)||[]);};
 function fillTableSel(){const s=$('ptable'),cur=tableId;while(s.firstChild)s.removeChild(s.firstChild);
@@ -50,7 +51,14 @@ const LOCK={boot:'含 U-Boot 代码区（0x0–0x180000）与 env，写坏只能
 const lockWhy=p=>LOCK[p.name]||(!p.writable?'含受保护块':'');
 const locked=p=>!opened[p.name]&&!!lockWhy(p);
 function unlock(p){if(!confirm('危险操作：'+p.name+' 属于受保护分区。\n'+lockWhy(p)+'。\n\n解锁后设备仍会拒绝写受保护块（U-Boot 代码区、bootweb 窗口），但其余内容写错可能导致无法开机，只能靠串口救砖。\n\n确认解锁本次会话？'))return;
-opened[p.name]=1;log('已解锁 '+p.name+'：仅本次页面会话有效');drawParts(true);}
+opened[p.name]=1;checked[p.name]=false;log('已解锁 '+p.name+'（未勾选）：仅本次页面会话有效');drawParts(true);}
+/* Unlocking is a view gate, not a selection: after this the operator still has
+ * to tick the partition, so a stray "unlock all" can never queue a write. */
+function unlockAll(){const list=tableParts().filter(p=>locked(p));
+if(!list.length)return log('没有需要解锁的分区');
+if(!confirm('危险操作：将解锁 '+list.length+' 个受保护分区：'+list.map(p=>p.name).join('、')+'。\n\n解锁不会勾选它们；只有勾选后「一键恢复」才会写入。设备仍会拒绝保护区内的块（U-Boot 代码区、bootweb 窗口）。\n\n确认解锁本次会话？'))return;
+for(const p of list){opened[p.name]=1;checked[p.name]=false;}
+log('已解锁 '+list.length+' 个分区（未勾选）');drawParts(true);}
 function cardPick(c){const f=c.file.files[0];if(!f){c.note.textContent='';c.note.className='pd';buttons();return;}
 const k=BWCore.fileKind(f.size,c.p,geom(),Math.min((state&&state.upload_capacity)||16*1024*1024,maxUpload));c.kind=k;
 c.note.textContent=f.name+' · '+(f.size/1048576).toFixed(2)+' MiB — '+k.note;c.note.className='pd '+(k.ok?'good':'bad');buttons();}
@@ -60,55 +68,80 @@ if(!force&&sig===drawnSig)return;drawnSig=sig;
 const box=$('cards'),nav=$('pnav');box.textContent='';nav.textContent='';cards=[];
 $('pnote').textContent=id?(id===runningTable()?'与设备当前运行的分区表一致。':'与设备当前运行的分区表不同：写入按此表校验；两张表物理重叠（原厂 kernel0 = ubiconcat0，usercfg…plugin = ubiconcat1）。'):'';
 for(const p of parts){const lock=locked(p),el=document.createElement('div'),ph=document.createElement('div');
-const b=document.createElement('b'),sz=document.createElement('span'),note=document.createElement('div'),row=document.createElement('div');
+const pick=document.createElement('input'),b=document.createElement('b'),sz=document.createElement('span');
+const note=document.createElement('div'),row=document.createElement('div');
 const file=document.createElement('input'),mode=document.createElement('select'),btn=document.createElement('button');
 el.id='pc-'+p.name;el.className='pc'+(lock?' locked':'');
-ph.className='ph';b.textContent=p.name;sz.className='sz';
+ph.className='ph';pick.type='checkbox';pick.className='pick';pick.disabled=lock;
+pick.checked=!lock&&(checked[p.name]!==undefined?checked[p.name]:!!whole);
+pick.setAttribute('aria-label','选择 '+p.name+' 参与一键恢复');
+pick.onchange=e=>{checked[p.name]=e.target.checked;buttons();};
+pick.onclick=e=>e.stopPropagation();
+b.textContent=p.name;sz.className='sz';
 sz.textContent=(p.size/1048576).toFixed(1)+' MiB @ '+hex(p.offset)+(p.raw?' · 固定偏移':'')+(lock?' · 受保护':'');
-ph.append(b,sz);note.className='pd';
+ph.append(pick,b,sz);note.className='pd';
 row.className='row';file.type='file';file.setAttribute('aria-label',p.name+' 镜像');btn.type='button';
 for(const [v,t] of [['','自动判别'],['padbad','padbad 绝对偏移'],['skipbad','skipbad 紧凑'],['oob','oob 带 spare']]){const o=document.createElement('option');o.value=v;o.textContent=t;mode.appendChild(o);}
 row.append(file,mode,btn);el.append(ph,note,row);
-const c={p,el,file,mode,btn,note};note.textContent=lock?'受保护：'+lockWhy(p)+'。点击卡片解锁（会再确认一次）。':'';
-if(lock){file.disabled=mode.disabled=true;btn.textContent='解锁';btn.onclick=()=>unlock(p);
- el.onclick=e=>{if(e.target!==btn)unlock(p);};}
+const c={p,el,pick,file,mode,btn,note};note.textContent=lock?'受保护：'+lockWhy(p)+'。点击卡片解锁（会再确认一次）。':'';
+if(p.name==='env'){
+ /* env is not a flash target: one variable (bootcmd) is edited in place and
+  * every other vendor variable is preserved. Whole-dump restore still covers
+  * the block when the operator ticks it. */
+ const edit=document.createElement('button');edit.type='button';edit.textContent='编辑 bootcmd';edit.onclick=openEnv;
+ row.textContent='';row.append(edit);c.btn=edit;
+ note.textContent=lock?'受保护：'+lockWhy(p)+'。解锁后可编辑 bootcmd。':'env 不按镜像刷写：此处只改 bootcmd，其他变量保留。';
+} else if(lock){file.disabled=mode.disabled=true;btn.textContent='解锁';btn.onclick=()=>unlock(p);
+ el.onclick=e=>{if(e.target!==btn&&e.target!==pick)unlock(p);};}
 else{btn.textContent='刷写';file.onchange=()=>cardPick(c);mode.onchange=()=>cardPick(c);btn.onclick=()=>writeCard(c);}
 box.appendChild(el);cards.push(c);
 const a=document.createElement('a');a.href='#pc-'+p.name;a.textContent=p.name;
 if(lock)a.className='off';const n=document.createElement('i');n.textContent=(lock?'锁 · ':'')+(p.size/1048576)+' MiB';a.appendChild(n);nav.appendChild(a);}
 buttons();}
-function buildWhole(){const box=$('wlist');while(box.firstChild)box.removeChild(box.firstChild);
-wrows=[];const parts=(state&&state.partitions)||[],g=geom();
-for(const p of parts){const runs=writableRuns(p),bytes=runs.reduce((a,r)=>a+r.size,0);
-const row=document.createElement('label'),cb=document.createElement('input'),text=document.createElement('span');
-cb.type='checkbox';cb.disabled=!bytes;cb.checked=!!bytes;cb.onchange=buttons;
-text.textContent=p.name+' · '+hex(p.offset)+' · '+(p.size/1048576)+' MiB · '+(whole.oob?'oob 每页 '+g.page+'+'+whole.oob:'padbad')+(bytes<p.size?' · 受保护跳过 '+((p.size-bytes)/1048576)+' MiB':'')+(p.raw?' · 固定偏移读':'');
-row.appendChild(cb);row.appendChild(text);box.appendChild(row);wrows.push({part:p,cb});}
-$('wsum').textContent='识别为整片备份（'+(whole.oob?'带 OOB，每页 '+whole.stride+' 字节':'不带 OOB')+'）：'+parts.length+' 个分区，按偏移从小到大依次恢复；单包上限 '+Math.round(((state&&state.upload_capacity)||0)/1048576)+' MiB，超出自动切片。';}
+/* A whole-flash dump ticks every writable partition of the CURRENT table.
+ * It is a convenience, never a write: the operator still presses one button,
+ * and a protected partition stays unticked until it is unlocked by hand. */
+function autoCheck(force){const f=$('rfile').files[0];if(!whole||!f)return;
+const key=f.name+':'+f.size;if(!force&&key===autoKey)return;autoKey=key;
+let n=0;for(const c of cards){if(c.el.classList.contains('locked'))continue;
+checked[c.p.name]=true;if(c.pick)c.pick.checked=true;n++;}
+$('bulkNote').textContent='整片备份已自动勾选 '+n+' 个可写分区';buttons();}
 function detectWhole(){const f=$('rfile').files[0];whole=f?wholeKind(f.size):null;
 $('wholeBox').open=!!whole;
-if(!f){$('wsum').textContent='';$('wlist').textContent='';wrows=[];buttons();return;}
-if(!whole){$('wsum').textContent='不是整片备份（'+f.size+' 字节）：单分区文件请在上方对应分区卡片里上传。';$('wlist').textContent='';wrows=[];buttons();return;}
-buildWhole();buttons();}
+if(!f){$('wsum').textContent='';autoKey='';buttons();return;}
+if(!whole){$('wsum').textContent='不是整片备份（'+f.size+' 字节）：单分区文件请在上方对应分区卡片里上传。';autoKey='';buttons();return;}
+$('wsum').textContent='识别为整片备份（'+(whole.oob?'带 OOB，每页 '+whole.stride+' 字节':'不带 OOB')+'）：'+((state&&state.partitions)||[]).length+' 个分区。可写分区已自动打钩，点「一键恢复」执行。';
+autoCheck(true);}
+const ubiVisible=()=>state&&state.layout==='sg350h'&&(tableId||runningTable())==='zwrt';
 function buttons(){const ready=state&&state.state==='ready';const canUpg=state&&state.can_upgrade&&isSG();
 const rIdle=state&&['idle','success','failed'].includes(state.state);
-$('wrun').disabled=sending||!rIdle||!whole||!$('rfile').files[0]||!wrows.some(r=>r.cb.checked&&!r.cb.disabled);
+const picked=cards.filter(c=>c.pick&&c.pick.checked&&!c.pick.disabled);
+$('unlockAll').disabled=sending||!isSG()||!cards.some(c=>c.el.classList.contains('locked'));
+$('restoreAll').disabled=sending||!rIdle||!picked.length;
+$('bulkNote').textContent=picked.length?'已勾选 '+picked.length+' 个分区':'勾选分区后可一键恢复';
 $('upload').disabled=sending||!state||state.state!=='idle';$('cancel').disabled=sending||!state||!['ready','failed','receiving'].includes(state.state);$('confirmation').classList.toggle('hidden',!ready);$('confirm').disabled=!ready||!state.can_confirm||$('board').value.trim().toLowerCase()!==model().trim().toLowerCase()||!$('agree').checked;$('reboot').disabled=sending||!state||!state.can_reboot;$('boot').disabled=sending||!state||['receiving','queued','writing'].includes(state.state);$('upgrade').disabled=sending||!canUpg||!$('upgfile').files[0];$('upgSec').classList.toggle('hidden',!isSG());$('restoreSel').classList.toggle('hidden',!isSG());$('side').classList.toggle('hidden',!isSG());$('shell').classList.toggle('single',!isSG());
-for(const c of cards){const lock=c.el.classList.contains('locked');c.btn.disabled=sending||!rIdle||(!lock&&!c.file.files[0]);}}
+$('bootcmdWrite').disabled=sending||!state||!state.can_env;
+$('ubiBox').classList.toggle('hidden',!ubiVisible());$('ubiReset').disabled=sending||!state||!state.can_ubi||!rIdle;
+$('ubiNote').textContent=ubiVisible()&&state&&!state.can_ubi?'当前构建不能写（RAM 版），请用 --vendor-write 版本':(state&&state.ubi_skipped?'上次跳过 '+state.ubi_skipped+' 个坏块':'');
+for(const c of cards){const lock=c.el.classList.contains('locked');
+ if(c.p.name==='env'){c.btn.disabled=sending||!state||!state.can_env;continue;}
+ c.btn.disabled=sending||!rIdle||(!lock&&!c.file.files[0]);}}
 function render(v){const changed=!state||state.state!==v.state;state=v;token=v.token;if(v.upload_capacity)maxUpload=v.upload_capacity;document.title=model()+' 恢复';$('title').textContent=model()+' 轻量恢复';$('boardName').textContent=model();$('notice').textContent=v.notice;$('notice').hidden=!v.notice;
 if(isSG()&&!tables&&!tableTried)loadTables().then(()=>drawParts(true));
-/* Partition list arrived after the file was picked: build the whole-dump rows,
- * but never rebuild them on a plain poll (that would drop the user's ticks). */
-if(whole&&$('rfile').files[0]&&wrows.length!==((v.partitions||[]).length))buildWhole();
+if(isSG()&&!envTried){envTried=true;loadBootcmd();}
 const ip=v.device_ip||'',pc=ip?ip.replace(/\.(\d+)$/,(m,o)=>'.'+(+o===2?3:2)):'192.168.1.3';
 $('addr').textContent=ip?ip+(v.device_port&&v.device_port!==80?':'+v.device_port:''):'未知';
 $('here').textContent=location.host;$('pcip').textContent=pc;
 $('limit').textContent=(v.max_squashfs_package?mb(v.max_squashfs_package)+' MiB（squashfs / 预构建 UBI）':'120 MiB');
 $('device').textContent='型号：'+model()+'\n版本：'+(v.version||'未知')+'\n板型标识：'+v.board+'\n基底：'+v.base+'\n分区布局：'+v.layout+layoutNote(v)+'\n运行方式：'+v.mode+'\n环境变量：'+(!v.env||!v.env.known?'不可用':(v.env.needs_repair?'CRC 异常（不会自动修复）':'CRC 正常')+(v.env.ethaddr?' · MAC '+v.env.ethaddr:''));
-drawParts();
+drawParts();autoCheck();
 $('status').textContent=(states[v.state]||v.state)+(v.error?'：'+v.error:'');$('status').className=v.state==='failed'?'bad':v.state==='success'?'good':'';$('progress').value=v.total?Math.round(100*v.done/v.total):0;
 if(v.result){$('summary').textContent='类型：'+v.result.kind+'\n包 SHA256：'+v.result.sha256+'\n'+v.result.writes.map(s=>s.name+'：'+s.length+' 字节 / 容量 '+s.capacity+' 字节\nSHA256 '+s.sha256).join('\n');}else $('summary').textContent='尚未取得通过校验的包';
-if(v.phase)$('status').textContent+=' · '+v.phase;if(changed)log($('status').textContent);if(changed&&v.restore){
+if(v.phase)$('status').textContent+=' · '+v.phase;if(changed)log($('status').textContent);
+if(v.phase&&v.phase!==lastPhase){lastPhase=v.phase;
+ if(v.phase==='ubi-done')log('UBI 重建完成'+(v.ubi_skipped?'，跳过 '+v.ubi_skipped+' 个坏块':'')+'：重启后 overlay 会重新创建');
+ else if(v.phase==='ubi-failed')log('UBI 重建失败：'+(v.error||'见状态'));}
+if(changed&&v.restore){
  const r=v.restore;
  if(r.skipped)log('本分区有 '+r.skipped+' 个坏块：不擦不写，'+(r.mode==='skipbad'?'紧凑写自动跳过，数据顺延到后面的好块':'镜像在该处为 0xFF，原位跳过、其余块按原偏移写入'));
  warnTruncated(r.partition,r);}
@@ -148,8 +181,15 @@ log('已写 '+q.name+' '+hex(q.offset)+' + '+(q.len/1048576).toFixed(1)+' MiB（
 if(doneState&&doneState.state!=='success')throw Error(q.name+'：'+(doneState.error||('状态 '+doneState.state)));}
 $('uploadText').textContent=(sent/1048576).toFixed(1)+' / '+(total/1048576).toFixed(1)+' MiB · 完成';
 log('恢复结束：共写入 '+(sent/1048576).toFixed(1)+' MiB');}
-async function writeCard(c){const file=c.file.files[0],p=c.p;
-if(!file)return log('请先选择 '+p.name+' 的镜像');
+async function restoreWhole(c){const file=$('rfile').files[0];
+if(!file||!whole)throw Error(c.p.name+' 没有镜像：请选择该分区文件或先选整片备份');
+const p=c.p,prefix=(tableId&&tableId!==runningTable())?tableId+'/':'';
+const plan=buildPlan([p],whole,true,file.size);
+if(!plan.length)throw Error(p.name+'：全部落在受保护区间，未写入');
+await runPlan(plan,file,prefix);}
+async function restoreOne(c){const file=c.file&&c.file.files[0];
+if(!file)return restoreWhole(c);return restoreFile(c,file);}
+async function restoreFile(c,file){const p=c.p;
 const g=geom(),cap=Math.min((state&&state.upload_capacity)||16*1024*1024,maxUpload);
 const k=BWCore.fileKind(file.size,p,g,cap),pick=c.mode.value,mode=pick||k.mode;
 /* A file that ends part-way into an erase block is normal for a custom
@@ -160,44 +200,71 @@ const pad=(g.erase-file.size%g.erase)%g.erase;
 const okPad=()=>!pad||confirm('检查：'+p.name+' 文件 '+file.size+' 字节，末尾差 '+pad+' 字节到 '+(g.erase/1024)+' KiB 整块边界。\n写入会擦除最后一块，只写文件内容，剩余 '+pad+' 字节保持 0xFF（等于补 0xFF）。\n确认继续？');
 /* The mode may be forced, but only into a shape its own size rule accepts;
  * the device repeats every check. */
-if(!mode)return log(k.note);
-if(mode==='padbad'&&file.size!==p.size&&file.size+pad!==p.size)return log('padbad 备份必须与分区等大（'+p.size+' 字节），当前 '+file.size+' 字节'+(pad?'（补 '+pad+' 字节 0xFF 后仍差 '+(p.size-file.size-pad)+' 字节）':''));
-if(mode==='oob'&&k.mode!=='oob')return log('该文件不是本芯片的整片 OOB（页数×('+g.page+'+'+BWCore.spares(g).join('/')+')）：'+k.note);
+if(!mode)throw Error(k.note);
+if(mode==='padbad'&&file.size!==p.size&&file.size+pad!==p.size)throw Error('padbad 备份必须与分区等大（'+p.size+' 字节），当前 '+file.size+' 字节'+(pad?'（补 '+pad+' 字节 0xFF 后仍差 '+(p.size-file.size-pad)+' 字节）':''));
+if(mode==='oob'&&k.mode!=='oob')throw Error('该文件不是本芯片的整片 OOB（页数×('+g.page+'+'+BWCore.spares(g).join('/')+')）：'+k.note);
 const prefix=(tableId&&tableId!==runningTable())?tableId+'/':'';
 if(mode==='skipbad'){
- if(file.size>maxUpload)return log('紧凑（skipbad）备份 '+mb(file.size)+' MiB 超过单包上限，且紧凑写不能切片：请改用 padbad 或整片备份');
- if(file.size>p.size)return log('skipbad 备份不能大于分区');
- if(p.raw)return log(p.name+' 按固定偏移读，紧凑写会移动内容：请用 padbad');
- if(!okPad())return log('已取消：未写入任何块');
- sending=true;buttons();try{$('uploadText').textContent='0 / '+file.size+' 字节';
-  const v=await uploadSlice('/api/upload/restore/'+prefix+p.name+'/skipbad'+(pad?'_pad':''),file,loaded=>{$('up').value=100*loaded/file.size;$('uploadText').textContent=loaded+' / '+file.size+' 字节';});
-  /* The device counted the partition's CURRENT bad blocks. When image + holes
-   * no longer fit, the write stops at the partition end; say exactly how much
-   * will be missing and let the user force it (the tail is often 0xFF). */
-  const bad=(v.restore&&v.restore.bad)||0;
-  if(bad*g.erase+file.size+pad>p.size){
-   const over=(bad*g.erase+file.size+pad-p.size)/1024;
-   if(!confirm('检查：'+p.name+' 现有 '+bad+' 个坏块（'+(bad*g.erase/1048576).toFixed(2)+' MiB），加紧凑镜像 '+(file.size/1048576).toFixed(2)+' MiB，超过分区 '+(p.size/1048576).toFixed(2)+' MiB 约 '+over.toFixed(0)+' KiB。\n继续写入会填到分区末尾即停，超出的尾部不会写入。\n仍要强行写入？')){
-    await post('/api/cancel');log('已取消：未写入任何块');sending=false;buttons();refresh();return;}
-   log('已确认强行写入：坏块 '+bad+' 个，预计尾部 '+((bad*g.erase+file.size+pad-p.size)/1024).toFixed(0)+' KiB 不写入');}
-  const doneState=await confirmSlice(v);
-  if(doneState&&doneState.state!=='success')throw Error(doneState.error||('状态 '+doneState.state));
-  log('恢复完成：'+p.name+'（skipbad）');}catch(e){log('恢复未执行：'+e.message);refresh();}sending=false;buttons();return;}
+ if(file.size>maxUpload)throw Error('紧凑（skipbad）备份 '+mb(file.size)+' MiB 超过单包上限，且紧凑写不能切片：请改用 padbad 或整片备份');
+ if(file.size>p.size)throw Error('skipbad 备份不能大于分区');
+ if(p.raw)throw Error(p.name+' 按固定偏移读，紧凑写会移动内容：请用 padbad');
+ if(!okPad())throw Error('已取消：未写入任何块');
+ $('uploadText').textContent='0 / '+file.size+' 字节';
+ const v=await uploadSlice('/api/upload/restore/'+prefix+p.name+'/skipbad'+(pad?'_pad':''),file,loaded=>{$('up').value=100*loaded/file.size;$('uploadText').textContent=loaded+' / '+file.size+' 字节';});
+ /* The device counted the partition's CURRENT bad blocks. When image + holes
+  * no longer fit, the write stops at the partition end; say exactly how much
+  * will be missing and let the user force it (the tail is often 0xFF). */
+ const bad=(v.restore&&v.restore.bad)||0;
+ if(bad*g.erase+file.size+pad>p.size){
+  const over=(bad*g.erase+file.size+pad-p.size)/1024;
+  if(!confirm('检查：'+p.name+' 现有 '+bad+' 个坏块（'+(bad*g.erase/1048576).toFixed(2)+' MiB），加紧凑镜像 '+(file.size/1048576).toFixed(2)+' MiB，超过分区 '+(p.size/1048576).toFixed(2)+' MiB 约 '+over.toFixed(0)+' KiB。\n继续写入会填到分区末尾即停，超出的尾部不会写入。\n仍要强行写入？')){
+   await post('/api/cancel');throw Error('已取消：未写入任何块');}
+  log('已确认强行写入：坏块 '+bad+' 个，预计尾部 '+((bad*g.erase+file.size+pad-p.size)/1024).toFixed(0)+' KiB 不写入');}
+ const doneState=await confirmSlice(v);
+ if(doneState&&doneState.state!=='success')throw Error(doneState.error||('状态 '+doneState.state));
+ log('恢复完成：'+p.name+'（skipbad）');return;}
 const kind=mode==='oob'?{oob:k.oob,stride:k.stride}:{oob:0,stride:g.page};
-if(mode!=='oob'&&!okPad())return log('已取消：未写入任何块');
+if(mode!=='oob'&&!okPad())throw Error('已取消：未写入任何块');
 const plan=buildPlan([p],kind,false,file.size);
-if(!plan.length)return log('该分区全部落在受保护区间，未写入');
+if(!plan.length)throw Error('该分区全部落在受保护区间，未写入');
+await runPlan(plan,file,prefix);}
+async function writeCard(c){if(sending)return;
+if(!(c.file&&c.file.files[0])&&!whole)return log('请先选择 '+c.p.name+' 的镜像');
 sending=true;buttons();
-try{await runPlan(plan,file,prefix);}catch(e){log('恢复停止：'+e.message);refresh();}
+try{await restoreOne(c);}catch(e){log('恢复停止：'+e.message);refresh();}
 sending=false;buttons();refresh();}
-$('wrun').onclick=async()=>{const file=$('rfile').files[0];if(!file||!whole)return;
-const parts=wrows.filter(r=>r.cb.checked&&!r.cb.disabled).map(r=>r.part);
-if(!parts.length)return log('没有勾选任何可写分区');
-const plan=buildPlan(parts,whole,true,file.size);
-if(!plan.length)return log('计划为空：所选分区都落在受保护区间');
+async function restoreAll(){const parts=cards.filter(c=>c.pick&&c.pick.checked&&!c.pick.disabled);
+if(!parts.length)return log('没有勾选任何分区');
+for(const c of parts)if(!(c.file&&c.file.files[0])&&!whole)return log(c.p.name+' 没有镜像：请在该分区选择文件，或先选整片备份');
+if(!confirm('按顺序恢复 '+parts.length+' 个分区：\n'+parts.map(c=>c.p.name).join('、')+'\n\n每个分区单独校验、写入并回读；任一分区失败即停止。'))return;
 sending=true;buttons();
-log('整片恢复：'+plan.length+' 片，共 '+(plan.reduce((a,q)=>a+q.imgLen,0)/1048576).toFixed(1)+' MiB，按分区依次写入');
-try{await runPlan(plan,file,'');}catch(e){log('整片恢复停止：'+e.message+'（已完成的分区保持，未写入的分区未动）');refresh();}
+try{for(let i=0;i<parts.length;i++){const c=parts[i];$('status').textContent='一键恢复 '+(i+1)+'/'+parts.length+'：'+c.p.name;
+ await restoreOne(c);log('已完成 '+c.p.name+'（'+(i+1)+'/'+parts.length+'）');}
+ log('一键恢复结束：共 '+parts.length+' 个分区');}
+catch(e){log('一键恢复停止：'+e.message+'（已完成的保持，未开始的未动）');}
+sending=false;buttons();refresh();}
+$('restoreAll').onclick=restoreAll;$('unlockAll').onclick=unlockAll;
+async function loadBootcmd(){if(!isSG())return;
+try{const r=await fetch('/api/bootcmd',{cache:'no-store'});const v=await r.json();
+ if(!r.ok)throw Error(v.error||('HTTP '+r.status));
+ $('bootcmd').value=v.bootcmd||'';
+ $('bootcmdNote').textContent=v.crc_ok?'CRC 正常':'CRC 异常：设备会拒绝写入，请先恢复 env 块';
+ $('bootcmdNote').className='hint '+(v.crc_ok?'good':'bad');}
+catch(e){$('bootcmdNote').textContent='读取失败：'+e.message;$('bootcmdNote').className='hint bad';}}
+function openEnv(){$('envBox').open=true;loadBootcmd();$('envBox').scrollIntoView({block:'center'});}
+$('bootcmdRead').onclick=loadBootcmd;
+$('bootcmdWrite').onclick=async()=>{const text=$('bootcmd').value.trim();
+if(!text)return log('bootcmd 不能为空');
+if(!/^[\x20-\x7e]+$/.test(text))return log('bootcmd 只能是可见 ASCII 单行（不能换行）');
+if(!confirm('写入 bootcmd？\n'+text+'\n\n会擦写 512 KiB env 块，保留其他变量；写错可能无法启动，需要整片备份或串口救援。'))return;
+sending=true;buttons();
+try{await post('/api/bootcmd',text);log('bootcmd 已写入并回读校验');await loadBootcmd();}
+catch(e){log('写入失败：'+e.message);}
+sending=false;buttons();refresh();};
+$('ubiReset').onclick=async()=>{if(!confirm('重建 UBI：擦除 ubiconcat0（32 MiB）与 ubiconcat1（179 MiB），写入空 UBI。\n\nZWRT 系统在 kernel1，不会被擦；但 overlay、配置和插件全部丢失，不可恢复。\n\n确认继续？'))return;
+sending=true;buttons();
+try{await post('/api/ubi-reset');log('已开始重建 UBI（共 211 MiB），进度见下方；完成前请勿断电');}
+catch(e){log('重建失败：'+e.message);}
 sending=false;buttons();refresh();};
 $('confirm').onclick=async()=>{if(!state||state.state!=='ready')return;const id=state.id,digest=state.result.sha256;const ok=confirm('确认写入 '+state.result.kind+'？\nSHA256 '+digest+'\n请勿断电。');if(!ok)return;$('confirm').disabled=true;try{render(await post('/api/confirm',id+'\n'+digest+'\n'));}catch(e){log(e.message);refresh();}};
 $('upgrade').onclick=async()=>{const f=$('upgfile').files[0];if(!f)return log('请先选择 bootweb 镜像（.img）');if(f.size>1024*1024+64)return log('镜像超过 1 MiB 上限');sending=true;buttons();try{const v=await post('/api/upgrade',await f.arrayBuffer());log('镜像校验通过（sha256='+v.sha256+'），正在写入：先 0x4500000 暂存校验，后 0x4300000 运行槽；请留意下方 phase 进度');}catch(e){log('升级失败：'+e.message);}sending=false;buttons();refresh();};

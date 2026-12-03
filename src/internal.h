@@ -15,6 +15,7 @@ uint32_t bw_be32(const uint8_t *);
 uint32_t bw_le32(const uint8_t *);
 uint32_t bw_crc32_linux(const void *, size_t);
 uint32_t bw_crc32_ubi(const void *, size_t);
+uint32_t bw_crc32_seed(uint32_t, const void *, size_t);
 /* Build a complete PEB-aligned UBI stream from a raw squashfs root:
  * layout volume (rootfs static + empty rootfs_data dynamic) + rootfs PEBs.
  * The caller writes the stream through the ordinary bad-block-skipping path. */
@@ -24,6 +25,12 @@ int bw_ubi_build(const void *, size_t, uint32_t, void *, size_t, size_t *,
 /* Streaming variant: plan once, then emit one 128 KiB PEB at a time so the
  * device never needs a second copy of the whole UBI image in RAM. */
 #define BW_UBI_VTBL_SIZE (128u * 172u)
+/* Internal: lay down UBI headers on ONE range (used by bw_ubi_reset, and by
+ * tests on a short range so the 211 MiB concat need not be simulated). */
+BW_API int bw_ubi_format_range(const struct bw_port *, uint32_t offset, uint32_t size,
+                        uint32_t image_seq, int with_layout, void *work,
+                        size_t work_bytes, uint32_t *done, uint32_t total,
+                        uint32_t *skipped, char error[BW_ERROR_SIZE]);
 struct bw_ubi_plan {
     const uint8_t *root;
     size_t root_len;

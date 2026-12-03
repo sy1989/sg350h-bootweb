@@ -220,9 +220,15 @@ def main():
         subprocess.run([str(zig), "objcopy", "--output-target", "binary", str(elf),
                         str(build / (name + ".bin"))], check=True)
     if args.vendor_write:
-        print("Built C core. WRITE build: erase/page-write/reset are live for root+kernel "
-              "(D840N also dtb), plus the gated env-repair block; stage2/recovery stay locked. "
-              "No device was contacted.")
+        if args.sg350h:
+            print("Built C core. WRITE build: single-partition restore, the bootcmd editor and the "
+                  "UBI rebuild are live above 0x180000 (U-Boot code closed, bootweb window still "
+                  "protected); the package writer and stage2/recovery stay locked. "
+                  "No device was contacted.")
+        else:
+            print("Built C core. WRITE build: erase/page-write/reset are live for root+kernel "
+                  "(D840N also dtb), plus the gated env-repair block; stage2/recovery stay locked. "
+                  "No device was contacted.")
     elif args.f7005_write_test:
         print("Built C core. F7005 WRITE TEST build: erase/_write_oob run once on an "
               "already-erased block in 0xb00000..0xf00000, then the block is erased again. "

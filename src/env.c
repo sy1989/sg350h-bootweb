@@ -59,6 +59,201 @@ static const char *value(const uint8_t *blk,const char *key,size_t klen) {
     }
     return 0;
 }
+/* ---- editable env blocks (SG350H: 512 KiB, CRC over the whole block) ----
+ * The 128 KiB path above is the D840N block with its envver marker and the
+ * template repair. The SG350H env is a different animal: 0x80000 bytes at
+ * 0x180000, CRC over ALL of it, no envver, and the operator only ever wants
+ * to change bootcmd (the vendor keeps the MAC and mtdparts there). These
+ * helpers therefore never rebuild from a template: they rewrite one value and
+ * keep every other variable exactly as it was. */
+#define ENV_HEAD 4u
+#define ENV_SCAN 0x10000u          /* variables fit in the first 64 KiB */
+#define ENV_MAX_VARS 128u
+#define ENV_KEY_MAX 31u
+#define BW_ENV_VALUE_MAX 1024u
+struct env_var { uint32_t at, len; };
+
+/* CRC over [offset+4, offset+size) in scratch-sized chunks. */
+static int stream_crc(const struct bw_port *p,uint32_t offset,uint32_t size,
+                      uint8_t *buf,size_t buf_bytes,uint32_t *stored,
+                      uint32_t *calculated,char error[BW_ERROR_SIZE]) {
+    uint32_t at=ENV_HEAD,c=0xffffffffu;
+    if(!p||!p->read||!buf||buf_bytes<64||size<=ENV_HEAD)
+        return bw_fail(error,"env block is too small");
+    if(p->read(p->context,offset,buf,ENV_HEAD))return bw_fail(error,"env block read failed");
+    *stored=bw_le32(buf);
+    while(at<size) {
+        size_t take=size-at;
+        if(take>buf_bytes)take=buf_bytes;
+        if(p->read(p->context,offset+at,buf,take))return bw_fail(error,"env block read failed");
+        c=bw_crc32_seed(c,buf,take);at+=(uint32_t)take;
+    }
+    *calculated=c^0xffffffffu;return 0;
+}
+/* NUL-separated k=v list starting at byte 4. Returns -1 when a variable runs
+ * past the scanned window (a damaged block, never silently accepted). */
+static int env_parse(const uint8_t *buf,uint32_t scan,struct env_var *vars,
+                     unsigned max,unsigned *count) {
+    uint32_t at=ENV_HEAD;unsigned n=0;
+    *count=0;
+    while(at<scan&&buf[at]) {
+        uint32_t end=at;
+        while(end<scan&&buf[end])end++;
+        if(end==scan)return -1;
+        if(n==max)return -1;
+        vars[n].at=at;vars[n].len=end-at;n++;
+        at=end+1;
+    }
+    *count=n;return 0;
+}
+int bw_env_check_block(const struct bw_port *p,uint32_t offset,uint32_t size,
+                       void *scratch,size_t scratch_bytes,
+                       struct bw_env_status *st,char error[BW_ERROR_SIZE]) {
+    uint8_t *buf=scratch;uint32_t stored=0,calc=0,scan,at;
+    if(!p||!st||!buf||scratch_bytes<ENV_SCAN)
+        return bw_fail(error,"env check needs a 64 KiB buffer");
+    bw_zero(st,sizeof(*st));
+    if(stream_crc(p,offset,size,buf,ENV_SCAN,&stored,&calc,error))return -1;
+    st->crc_stored=stored;st->crc_calc=calc;st->crc_ok=stored==calc;
+    st->version_ok=1;              /* this block has no envver */
+    st->needs_repair=!st->crc_ok;
+    scan=size<ENV_SCAN?size:ENV_SCAN;
+    if(p->read(p->context,offset,buf,scan))return bw_fail(error,"env block read failed");
+    /* Scan for ethaddr without a second array: it is the only field the page
+     * shows, and a broken terminator must not invalidate the CRC verdict. */
+    at=ENV_HEAD;
+    while(at<scan&&buf[at]) {
+        uint32_t end=at;
+        while(end<scan&&buf[end])end++;
+        if(end==scan)break;
+        if(end-at>8&&buf[at+7]=='='&&bw_equal(buf+at,"ethaddr",7)) {
+            size_t copy=end-at-8;if(copy>17)copy=17;
+            bw_copy(st->ethaddr,buf+at+8,copy);st->ethaddr[17]=0;break;
+        }
+        at=end+1;
+    }
+    return 0;
+}
+int bw_env_get(const struct bw_port *p,uint32_t offset,uint32_t size,
+               const char *key,char *out,size_t out_bytes,
+               void *scratch,size_t scratch_bytes,char error[BW_ERROR_SIZE]) {
+    uint8_t *buf=scratch;uint32_t scan;struct env_var vars[ENV_MAX_VARS];unsigned n,i;
+    size_t klen;
+    if(!p||!p->read||!buf||!key||!out||!out_bytes)
+        return bw_fail(error,"env read needs a buffer and a key");
+    out[0]=0;klen=text_len(key);
+    if(!klen||klen>ENV_KEY_MAX)return bw_fail(error,"env key is too long");
+    scan=size<ENV_SCAN?size:ENV_SCAN;
+    if(scratch_bytes<scan)return bw_fail(error,"env read needs a 64 KiB buffer");
+    if(p->read(p->context,offset,buf,scan))return bw_fail(error,"env block read failed");
+    if(env_parse(buf,scan,vars,ENV_MAX_VARS,&n))return bw_fail(error,"env block has no terminator");
+    for(i=0;i<n;i++) {
+        const char *s=(const char *)buf+vars[i].at;size_t len=vars[i].len;
+        if(len>klen&&s[klen]=='='&&bw_equal(s,key,klen)) {
+            size_t copy=len-klen-1;
+            if(copy>out_bytes-1)copy=out_bytes-1;
+            bw_copy(out,s+klen+1,copy);out[copy]=0;
+            return 0;
+        }
+    }
+    return 0;                       /* absent: empty value, not an error */
+}
+/* Rewrite ONE variable, keep the rest verbatim, then erase, write and read the
+ * whole block back. The MAC, mtdparts and every vendor variable stay as they
+ * were; only the value named by key changes (bootcmd in practice).
+ * work must hold 2*ENV_SCAN: the original variable area and the rebuilt one. */
+int bw_env_set(const struct bw_port *p,uint32_t offset,uint32_t size,
+               const char *key,const char *value,void *work,size_t work_bytes,
+               char error[BW_ERROR_SIZE]) {
+    uint8_t *orig=work,*out=orig+ENV_SCAN;
+    uint8_t zero[BW_PAGE_SIZE];
+    struct env_var vars[ENV_MAX_VARS];unsigned n,i,matched=0;
+    size_t klen,vlen,pos=0,blob;uint32_t stored=0,calc=0,crc_at;
+    if(!p||!p->read||!p->erase||!p->write_page||!orig||!key||!value||
+       work_bytes<2*ENV_SCAN||size<ENV_SCAN||size%BW_PAGE_SIZE||
+       offset%BW_ERASE_SIZE)
+        return bw_fail(error,"env write needs read/erase/write and a 256 KiB buffer");
+    if(!(p->capabilities&BW_CAP_ENV_REPAIR))return bw_fail(error,"env write gate is locked");
+    klen=text_len(key);vlen=text_len(value);
+    if(!klen||klen>ENV_KEY_MAX)return bw_fail(error,"env key is too long");
+    if(vlen>BW_ENV_VALUE_MAX)return bw_fail(error,"env value is longer than 1024 bytes");
+    for(i=0;i<klen;i++)
+        if(!((key[i]>='a'&&key[i]<='z')||(key[i]>='A'&&key[i]<='Z')||
+             (key[i]>='0'&&key[i]<='9')||key[i]=='_'||key[i]=='.'||key[i]=='-'))
+            return bw_fail(error,"env key has invalid characters");
+    for(i=0;i<vlen;i++)
+        if((unsigned char)value[i]<0x20||(unsigned char)value[i]>0x7e)
+            return bw_fail(error,"env value must be printable ASCII without line breaks");
+    if(stream_crc(p,offset,size,orig,ENV_SCAN,&stored,&calc,error))return -1;
+    if(stored!=calc)
+        return bw_fail(error,"env CRC is invalid; restore the env block before editing it");
+    if(p->read(p->context,offset,orig,ENV_SCAN))return bw_fail(error,"env block read failed");
+    if(env_parse(orig,ENV_SCAN,vars,ENV_MAX_VARS,&n))
+        return bw_fail(error,"env block has no terminator");
+    /* Rebuild at out+4: replace the matched variable in place, keep order,
+     * append when it is absent. The stored CRC covers the zero padding too. */
+    blob=ENV_HEAD;
+    for(i=0;i<n;i++) {
+        const char *s=(const char *)orig+vars[i].at;size_t len=vars[i].len;
+        if(len>klen&&s[klen]=='='&&bw_equal(s,key,klen)) {
+            if(blob+klen+1+vlen+1>ENV_SCAN)return bw_fail(error,"env variable area exceeds 64 KiB");
+            bw_copy(out+blob,key,klen);out[blob+klen]='=';
+            bw_copy(out+blob+klen+1,value,vlen);blob+=klen+1+vlen;
+            out[blob++]=0;matched=1;
+        } else {
+            if(len>ENV_SCAN||blob+len+1>ENV_SCAN)return bw_fail(error,"env variable area exceeds 64 KiB");
+            bw_copy(out+blob,s,len);blob+=len;out[blob++]=0;
+        }
+    }
+    if(!matched) {
+        if(blob+klen+1+vlen+1>ENV_SCAN)return bw_fail(error,"env variable area exceeds 64 KiB");
+        bw_copy(out+blob,key,klen);out[blob+klen]='=';
+        bw_copy(out+blob+klen+1,value,vlen);blob+=klen+1+vlen;
+        out[blob++]=0;
+    }
+    pos=blob;                        /* bytes of real data, CRC prefix included */
+    {uint32_t c=0xffffffffu;size_t left=size-ENV_HEAD;
+     c=bw_crc32_seed(c,out+ENV_HEAD,pos-ENV_HEAD);
+     left-=pos-ENV_HEAD;bw_zero(zero,sizeof(zero));
+     while(left) {size_t take=left>sizeof(zero)?sizeof(zero):left;
+         c=bw_crc32_seed(c,zero,take);left-=take;}
+     crc_at=c^0xffffffffu;}
+    out[0]=(uint8_t)crc_at;out[1]=(uint8_t)(crc_at>>8);
+    out[2]=(uint8_t)(crc_at>>16);out[3]=(uint8_t)(crc_at>>24);
+    /* Preflight every block before the first erase: a bad env block is not
+     * something to discover half-way through. */
+    {uint32_t at;
+     for(at=0;at<size;at+=BW_ERASE_SIZE) {
+         int b=p->is_bad?p->is_bad(p->context,offset+at):0;
+         if(b<0)return bw_fail(error,"env bad-block query failed");
+         if(b)return bw_fail(error,"env block is marked bad");
+     }
+     for(at=0;at<size;at+=BW_ERASE_SIZE)
+         if(p->erase(p->context,offset+at))return bw_fail(error,"env block erase failed");}
+    bw_zero(zero,sizeof(zero));
+    for(pos=0;pos<size;pos+=BW_PAGE_SIZE) {
+        const uint8_t *src;
+        if(pos+BW_PAGE_SIZE<=blob)src=out+pos;
+        else {
+            size_t have=blob>pos?blob-pos:0;
+            /* Every later page is all-zero; only the one page that straddles
+             * the end of the variables carries data. Zero it every time --
+             * reusing the previous tail page wrote the block head again. */
+            bw_zero(zero,sizeof(zero));
+            if(have)bw_copy(zero,out+pos,have);
+            src=zero;
+        }
+        if(p->write_page(p->context,offset+(uint32_t)pos,src))
+            return bw_fail(error,"env page write failed");
+    }
+    /* Full-block readback: the CRC and the new value must both be there. */
+    if(stream_crc(p,offset,size,orig,ENV_SCAN,&stored,&calc,error))return -1;
+    if(stored!=calc)return bw_fail(error,"env readback crc mismatch");
+    {size_t check=blob<ENV_SCAN?blob:ENV_SCAN;
+     if(p->read(p->context,offset,orig,check))return bw_fail(error,"env readback failed");
+     if(!bw_equal(orig,out,check))return bw_fail(error,"env readback differs");}
+    return 0;
+}
 static int mac_valid(const char *s) {
     unsigned i;
     if(!s||text_len(s)<17)return 0;
