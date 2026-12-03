@@ -190,8 +190,9 @@ int bw_self_upgrade(const void *image,size_t n,uint32_t layout,uint32_t target,
     if(bw_upgrade_validate(image,n,error))return -1;
     /* Advanced-mode target: 128 KiB aligned, inside the 4 MiB bootweb window.
      * Check the whole image footprint (target + blocks*BW_ERASE_SIZE), not
-     * just the first block, so a write can never spill into the next partition
-     * (0x4700000 is `tags`). Arithmetic is done in 64-bit then range-checked. */
+     * just the first block, so a write can never run past the window end
+     * (0x4700000 is still inside `others`; `tags` starts at 0x4800000).
+     * Arithmetic is done in 64-bit then range-checked. */
     if(target%BW_ERASE_SIZE)
         return bw_fail(error,"upgrade target must be 128 KiB aligned");
     if(target<BW_SG350H_BOOTWEB_OFFSET||(uint64_t)target+BW_ERASE_SIZE>window_end)
