@@ -27,13 +27,13 @@ aside select{width:100%;padding:8px 10px;background:var(--panel-2);color:inherit
 .bulk{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin:10px 0}
 .bulk button{margin:0}
 .pc .pick{flex:0 0 auto;width:16px;height:16px;margin:0;accent-color:var(--accent)}
-#envBox,#wholeBox{margin-top:14px;border-top:1px solid var(--border);padding-top:10px}
-#envBox summary,#wholeBox summary{cursor:pointer;color:var(--muted);font-size:.86rem}
-#envBox textarea{width:100%;margin-top:8px;padding:10px 12px;background:var(--panel-2);color:inherit;border:1px solid var(--border);border-radius:10px;font:13px/1.5 ui-monospace,SFMono-Regular,Consolas,monospace;resize:vertical}
-#envBox .row,#ubiBox .row{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-top:8px}
-#envBox .row button,#ubiBox button{margin:0}
+#wholeBox{margin-top:14px;border-top:1px solid var(--border);padding-top:10px}
+#wholeBox summary{cursor:pointer;color:var(--muted);font-size:.86rem}
+#viewTools textarea{width:100%;margin-top:8px;padding:10px 12px;background:var(--panel-2);color:inherit;border:1px solid var(--border);border-radius:10px;font:13px/1.5 ui-monospace,SFMono-Regular,Consolas,monospace;resize:vertical}
+#ubiBox .row{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-top:8px}
+#ubiBox button{margin:0}
 #ubiBox{margin-top:16px;padding:12px 14px;border:1px dashed var(--warn-border);border-radius:12px}
-#ubiBox.hidden,#envBox.hidden{display:none}
+#ubiBox.hidden{display:none}
 /* Advanced-mode switch in the top bar (opt-in per browser). */
 .adv{display:flex;align-items:center;gap:7px;margin:0 0 0 auto;padding:6px 13px;border:1px solid var(--border);border-radius:999px;font-size:.82rem;color:var(--muted);cursor:pointer;user-select:none}
 .adv input{margin:0;accent-color:var(--accent)}
@@ -46,3 +46,22 @@ aside select{width:100%;padding:8px 10px;background:var(--panel-2);color:inherit
 .pc .pcwarn{margin:8px 0 0;padding:8px 11px;border:1px solid var(--warn-border);border-radius:9px;font-size:.78rem;line-height:1.55}
 .pc .pcwarn label{margin:7px 0 0;display:flex;gap:7px;align-items:flex-start;font-size:.78rem}
 .pc .pcwarn input{margin:3px 0 0;flex:0 0 auto;accent-color:var(--accent)}
+/* Left column switches between the partition page and the bootweb/bootcmd
+ * page; the device serves one document, so this is a display switch. */
+#vnav{display:grid;gap:6px;margin:14px 0 0}
+#vnav button{margin:0;padding:8px 12px;background:transparent;color:var(--muted);border:1px solid var(--border);border-radius:10px;font-size:.86rem;text-align:left}
+#vnav button.on{color:var(--fg);border-color:var(--accent);background:var(--panel-2)}
+/* Per-partition progress: one bar per card, so a bulk restore shows each
+ * partition's own state instead of a single global number. */
+.pc .pbar{display:block;margin-top:8px;height:6px}
+.pc .pbar[hidden]{display:none}
+.pc .pst{margin-top:4px;font-size:.75rem}
+.chk{display:flex;gap:8px;align-items:flex-start;margin-top:8px;font-size:.82rem;color:var(--warn-fg)}
+.chk[hidden],.adv[hidden]{display:none}
+.chk input{margin:3px 0 0;flex:0 0 auto;accent-color:var(--accent)}
+#viewTools details{border-top:1px solid var(--border);padding-top:12px;margin-top:14px}
+#viewTools details:first-of-type{border-top:0;margin-top:0;padding-top:0}
+#viewTools summary{cursor:pointer;color:var(--muted);font-size:.86rem}
+#viewTools .row{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-top:10px}
+#viewTools .row button{margin:0}
+#viewTools input[type=file]{margin-top:8px;font-size:.82rem}

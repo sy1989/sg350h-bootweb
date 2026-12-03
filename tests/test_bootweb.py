@@ -1109,7 +1109,7 @@ class HttpTests(unittest.TestCase):
             try:
                 code, page = request("GET", "/")
                 self.assertEqual(code, 200)
-                self.assertLessEqual(len(page), 57344)
+                self.assertLessEqual(len(page), 65536)
                 code, data = request("GET", "/api/state")
                 state = json.loads(data)
                 self.assertFalse(state["can_confirm"])
@@ -2034,6 +2034,20 @@ class WholeFlashSliceTests(unittest.TestCase):
         _, out = self.plan()
         self.assertEqual(out["blanks"], {"ff": True, "zero": True,
                                          "live": False, "tailMarker": True})
+
+    def test_the_window_is_located_inside_the_file_before_it_is_read(self):
+        """The offset differs with the shape of the file: +1 MiB in a
+        partition-sized "others" dump, exactly 0x4300000 in a whole dump (its
+        offsets are absolute), and page+spare per page when OOB is present.
+        A file that stops before the window yields nothing -- that write
+        cannot touch bootweb, so there is nothing to warn about."""
+        _, out = self.plan()
+        w = out["windows"]
+        self.assertEqual(w["others"], {"start": 0x100000, "len": 0x400000})
+        self.assertEqual(w["whole"], {"start": 0x4300000, "len": 0x400000})
+        self.assertIsNone(w["short"])
+        self.assertEqual(w["oobOthers"]["start"], 0x100000 // 0x800 * (0x800 + 64))
+        self.assertEqual(w["oobOthers"]["len"], 0x400000 // 0x800 * (0x800 + 64))
 
     def test_pad_plan_covers_every_writable_block_once(self):
         state, out = self.plan()

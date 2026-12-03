@@ -112,6 +112,21 @@
     return true;
   }
 
+  /* Where the bootweb window sits inside a file, or null when the file stops
+   * before it (a short image cannot erase that window, so nothing to warn
+   * about). rel is the window's offset INSIDE the file: 0x100000 for a
+   * partition-sized "others" dump, 0x4300000 for a whole-flash dump, whose
+   * offsets are absolute. stride is page+spare when the dump carries OOB, so
+   * the byte position of a page depends on the shape of the file. */
+  function windowSlice(rel, stride, page, fileBytes, win) {
+    if (!(rel >= 0 && page > 0 && stride >= page && win > 0)) return null;
+    const start = Math.floor(rel / page) * stride;
+    if (start >= fileBytes) return null;
+    const pages = Math.min(win / page, Math.floor((fileBytes - start) / stride));
+    if (pages < 1) return null;
+    return {start: start, len: pages * stride};
+  }
+
   /* One partition's backup -> how it must be written. Same size table the
    * firmware applies in bw_restore_validate(), so the page can explain the
    * decision before a byte is uploaded; the device still re-checks it.
@@ -154,7 +169,7 @@
 
   const api = {geom: geom, spares: spares, wholeKind: wholeKind,
                writableRuns: writableRuns, plan: plan, fileKind: fileKind,
-               blankBytes: blankBytes};
+               blankBytes: blankBytes, windowSlice: windowSlice};
   root.BWCore = api;
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
 })(typeof globalThis !== 'undefined' ? globalThis : this);

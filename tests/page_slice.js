@@ -70,8 +70,19 @@ const blanks = {
                              g.page + 64, g.page),
 };
 
+// Where the window sits in a file decides whether it can be read at all: a
+// partition-sized "others" dump has it at +1 MiB, a whole dump at 0x4300000
+// (absolute), and a short file stops before it.
+const windows = {
+  others: api.windowSlice(0x100000, g.page, g.page, 6 * 1048576, 4 * 1048576),
+  whole: api.windowSlice(0x4300000, g.page, g.page, 256 * 1048576, 4 * 1048576),
+  oobOthers: api.windowSlice(0x100000, g.page + g.oob, g.page,
+                             6 * 1048576 / g.page * (g.page + g.oob), 4 * 1048576),
+  short: api.windowSlice(0x100000, g.page, g.page, 1048576, 4 * 1048576),
+};
+
 console.log(JSON.stringify({
-  geometry: g, kinds, files, blanks,
+  geometry: g, kinds, files, blanks, windows,
   runs: Object.fromEntries(parts.map(p => [p.name, api.writableRuns(p, g)])),
   pad: summary(pad), oob: summary(oob), single: summary(single),
   firmware: Object.assign(summary(firmware), {last: firmware[firmware.length - 1]}),

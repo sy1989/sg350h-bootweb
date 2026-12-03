@@ -15,10 +15,11 @@ WEB = ROOT / "web"
 # (cards, table switch, unlock gate) needed room; 40 KiB still leaves the
 # SG350H image in its two erase blocks (0x40000). The per-card restore UI
 # (checkboxes, unlock-all, bootcmd editor, UBI reset, the missing-bootcmd
-# banner) put it at ~46 KiB, and the basic/advanced split with the whole-dump
-# button at ~49 KiB. 56 KiB still leaves ~27 KiB of the 256 KiB image free
-# (payload is ~224 KiB of 256 KiB), and beyond that the image stops fitting.
-LIMIT = 57344
+# banner) put it at ~46 KiB, the basic/advanced split with the whole-dump
+# button at ~49 KiB, and the separate bootweb/bootcmd page with per-card
+# progress at ~59 KiB. 64 KiB leaves ~20 KiB of the 256 KiB image free
+# (payload is ~235 KiB of 256 KiB); past that the image stops fitting.
+LIMIT = 65536
 
 LINK = '<link rel="stylesheet" href="app.css">'
 SCRIPTS = ('<script src="core.js"></script>', '<script src="app.js"></script>')

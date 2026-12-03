@@ -3,7 +3,7 @@
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>设备恢复</title>
 <link rel="stylesheet" href="app.css">
-<div class="top"><h1 id="title">设备轻量恢复</h1><label class="adv" title="显示全部分区卡片"><input id="advMode" type="checkbox">高级模式</label><button id="theme" type="button" title="切换亮色/暗色">亮色</button></div>
+<div class="top"><h1 id="title">设备轻量恢复</h1><label class="adv" id="advBox" title="ZWRT 表下显示全部分区卡片"><input id="advMode" type="checkbox">高级模式</label><button id="theme" type="button" title="切换亮色/暗色">亮色</button></div>
 <section id="notice" class="warning" role="alert" hidden></section>
 <div class="shell" id="shell">
 <aside id="side">
@@ -11,47 +11,54 @@
 <label for="ptable">手动切换（左侧决定下方分区与校验目标）
 <select id="ptable"><option value="">跟随设备当前布局</option></select></label>
 <p id="pnote" class="hint"></p>
+<nav id="vnav" aria-label="页面切换"><button id="vParts" type="button" class="on">分区刷写</button><button id="vTools" type="button">bootweb 与 bootcmd</button></nav>
 <nav id="pnav" aria-label="分区列表"></nav>
 </aside>
 <main>
 <section><h2>设备信息</h2><pre id="device">正在连接…</pre>
 <small>本页地址 <code id="here">…</code> · 设备恢复地址 <code id="addr">…</code> · 电脑请设为同网段静态地址（如 <code id="pcip">…</code>/24），链路自动协商（100M/1G/2.5G）</small></section>
 <section id="restoreSel" class="hidden"><h2>分区刷写</h2>
-<p id="cardHint" class="hint">高级模式：每个分区一张卡片，选镜像 → 选模式 → 刷写，或勾选后统一「一键恢复」。带锁的分区点卡片或「一键解锁」并确认危险提示后才可写；解锁不会自动打勾。U-Boot 代码区（0x0–0x180000）无论是否解锁都始终拒绝。</p>
+<p id="cardHint" class="hint">每个分区一张卡片：选镜像 → 选模式 → 刷写，或勾选后统一「一键恢复」。带锁的分区点卡片或「一键解锁」并确认危险提示后才可写；解锁不会自动打勾。U-Boot 代码区（0x0–0x180000）无论是否解锁都始终拒绝。</p>
 <div class="bulk" id="bulkRow"><button id="unlockAll" type="button">一键解锁（不勾选）</button><button id="restoreAll" type="button" disabled>一键恢复（勾选的分区）</button><span id="bulkNote" class="hint"></span></div>
 <p id="bootcmdWarn" class="warning" hidden>bootcmd 里没有加载本页的命令（<code>nand read … 0x4300000</code> → <code>bootm 0x93000000</code>）：下次开机不会进入恢复页，而是直接启动系统（原厂 <code>zxboot</code> 就是这样）。<button id="bootcmdFix" type="button">补上启动命令</button>把这条命令接到原命令前面，原命令留作兜底；写入前会让你确认完整内容。</p>
 <div id="cards"></div>
-<details id="wholeBox" class="hidden" open><summary>整片备份恢复（原厂 14 分区表，256 MiB，U-Boot 除外）</summary>
-<input id="rfile" type="file" aria-label="整片备份镜像"><p id="wsum" class="warning"></p>
+<details id="wholeBox" class="hidden" open><summary>整片恢复（原厂 14 分区表，256 MiB，U-Boot 除外）</summary>
+<div class="row"><button id="rpick" type="button">选择整片备份文件…</button><input id="rfile" type="file" hidden aria-label="整片备份镜像"><span id="rname" class="hint">未选择文件</span></div>
+<p id="wsum" class="warning"></p>
+<label class="chk" id="wbwLine" hidden><input id="wbw" type="checkbox">同时把 bootcmd 改成系统启动命令（不打算重刷 bootweb 时勾选）</label>
 <div class="row"><button id="restoreWholeBtn" type="button" disabled>恢复整片（U-Boot 除外）</button><span id="wholeNote" class="hint"></span></div>
-<small>只按原厂 14 分区表切片：文件偏移就是 Flash 偏移。点按钮后按分区顺序逐个写回，0x0–0x180000 的 U-Boot 代码区永不写入；每片 ≤16 MiB 分片上传，任一分区失败即停止。整片备份会把 0x4300000 处的 bootweb 一并覆盖，恢复后要重新刷 bootweb。高级模式下改成勾选后「一键恢复」，可以只挑几个分区。</small></details>
-<details id="envBox" class="envbox"><summary>U-Boot 环境变量：编辑 bootcmd（env 不按镜像刷写）</summary>
-<label for="bootcmd">bootcmd</label>
-<textarea id="bootcmd" rows="3" spellcheck="false" placeholder="例如：mtd read kernel1 0x88000000 0 0x2000000; bootm 0x88000000"></textarea>
-<div class="row"><button id="bootcmdRead" type="button">重新读取</button><button id="bootcmdWrite" type="button" disabled>写入 bootcmd</button><span id="bootcmdNote" class="hint"></span></div>
-<small>只替换 bootcmd，其余变量（MAC、mtdparts、bootargs）逐字节保留；整块 512 KiB 擦写后回读 CRC。写错可能无法启动，仍需整片备份或串口救援。</small></details>
+<small>只按原厂 14 分区表切片：文件偏移就是 Flash 偏移。点按钮后按分区偏移顺序逐个写回，每个分区单独显示进度，0x0–0x180000 的 U-Boot 代码区永不写入；每片 ≤16 MiB 分片上传，任一分区失败即停止。整片备份会把 0x4300000 处的 bootweb 一并覆盖，恢复后要重新刷 bootweb；只想挑几个分区写，就勾选后「一键恢复」。</small></details>
 <details id="ubiBox" class="hidden"><summary>重建 UBI 分区（ZWRT 重置 overlay）</summary>
 <p class="hint">擦除 ubiconcat0（32 MiB）与 ubiconcat1（179 MiB）并在开头写入空 UBI：等价于原厂 <code>ubiformat</code> + 首启重建 <code>rootfs_data</code>。ZWRT 的系统在 kernel1 里，不受影响；但 overlay、配置和插件全部清空，不可恢复。</p>
 <button id="ubiReset" type="button">重建 UBI</button><span id="ubiNote" class="hint"></span></details>
 <small>单分区文件：大小=分区 → padbad；更小 → skipbad（紧凑写）；等于「页数×(页大小+芯片 OOB)」→ oob。手动模式仍按大小复检。末尾不是整块的固件（如 0x6ea800 的 FIT）上传前确认一次，带 <code>_pad</code> 后缀才接受：擦除按整块，只写文件覆盖的页，其余自然是 0xFF。dump 仍请整块对齐。<br>
 OOB 大小属于 NAND 芯片（并口常见 64 B，SPI-NAND 128 B），本页取设备上报的几何，只接受与当前芯片一致的 stride。OOB 备份里的 spare 只在前两字节非 0xFF 时作坏块标记；原厂备份工具不支持 <code>--bb=dumpall</code>，这类备份的 spare 恒为 0xFF，坏块一律由设备开机扫描的坏块表与擦写失败决定。<br>
 坏块只损失自己那 128 KiB：padbad 遇到镜像为 0xFF 的坏块就原位跳过并计数，有真实数据才在擦除前失败。skipbad 数据顺延到后面的好块，好块用尽就停在分区末尾、绝不写进下一个分区。紧凑备份不能切片。<br>
-env 卡片的按钮是 bootcmd 编辑器，不是分区刷写；整片备份仍会按原样恢复 env。<br>
-写 <code>others</code> 就是写 bootweb（分区内 +1 MiB 起 4 MiB）：选文件时页面会检查这 4 MiB，没有内容就提示会刷掉 bootweb，可在第 3 节重刷，并可选同时恢复 bootcmd。</small>
+env 卡片不再放编辑器：改 bootcmd 在左侧「bootweb 与 bootcmd」页；整片备份仍会按原样恢复 env。<br>
+写 <code>others</code> 就是写 bootweb（分区内 +1 MiB 起 4 MiB）：选文件时会检查这 4 MiB，没有内容就在卡片上提示会刷掉 bootweb，可在「bootweb 与 bootcmd」页重刷，并可选同时恢复 bootcmd。</small>
 </section>
-<section><h2>1. 上传并校验更新包</h2><p>选择系统 sysupgrade.bin 或 uboot-update.tar。完整上传并通过全部检查之前，不擦除 Flash。</p><p>单包上限：<span id="limit">120 MiB</span>。</p>
+<section id="viewTools" class="hidden"><h2>bootweb 与 bootcmd</h2>
+<details open><summary>bootweb 自升级（写 0x4300000，暂存槽可回退）</summary>
+<label for="upgfile">bootweb 镜像（.img）</label><input id="upgfile" type="file" accept=".img,.bin">
+<div class="row"><button id="upgrade" type="button" disabled>升级 bootweb</button><span id="upgNote" class="hint"></span></div>
+<small>校验 uImage 头/数据 CRC → 写 0x4500000 暂存槽并回读 → 通过后才重写 0x4300000，暂存副本留作 TTL 回退。进度见下方日志。</small></details>
+<details open><summary>bootcmd（env 块里只改这一个变量）</summary>
+<label for="bootcmd">bootcmd</label>
+<textarea id="bootcmd" rows="3" spellcheck="false" placeholder="例如：mtd read kernel1 0x88000000 0 0x2000000; bootm 0x88000000"></textarea>
+<div class="row"><button id="bootcmdRead" type="button">重新读取</button><button id="bootcmdWrite" type="button" disabled>写入 bootcmd</button><span id="bootcmdNote" class="hint"></span></div>
+<small>只替换 bootcmd，其余变量（MAC、mtdparts、bootargs）逐字节保留；整块 512 KiB 擦写后回读 CRC。写错可能无法启动，仍需整片备份或串口救援。</small>
+<p id="envInfo" class="hint"></p></details>
+</section>
+<section id="pkg1" class="pkg hidden"><h2>上传并校验更新包</h2><p>选择系统 sysupgrade.bin 或 uboot-update.tar。完整上传并通过全部检查之前，不擦除 Flash。</p><p>单包上限：<span id="limit">120 MiB</span>。</p>
 <input id="file" type="file" accept=".bin,.tar,.img,.ubi,.itb" aria-label="更新包"><br>
 <button id="upload" disabled>上传并校验</button><button id="cancel" disabled>清除未执行任务</button>
 <label for="up">上传进度</label><progress id="up" max="100" value="0"></progress><div id="uploadText"></div></section>
-<section><h2>2. 校验结果与确认</h2><pre id="summary">尚未上传</pre>
+<section id="pkg2" class="pkg hidden"><h2>校验结果与确认</h2><pre id="summary">尚未上传</pre>
 <div id="confirmation" class="hidden"><p class="warning">U-Boot 更新中断电可能无法开机，需要前级串口救援。本工具不承诺自动回滚。请保持供电和网线连接。</p>
 <label>输入 <span id="boardName">设备型号</span> 确认板型 <input id="board" type="text" autocomplete="off" spellcheck="false"></label>
 <label><input id="agree" type="checkbox">我已阅读校验结果，确认本次更新，并已准备串口救援。</label>
 <button id="confirm" class="danger" disabled>确认写入</button></div></section>
-<section id="upgSec" class="hidden"><h2>3. bootweb 自升级</h2><div id="upgSel"><label for="upgfile">bootweb 镜像（.img）</label><input id="upgfile" type="file" accept=".img,.bin"><br>
-<button id="upgrade" disabled>升级 bootweb</button>
-<small>校验 uImage 头/数据 CRC → 写 0x4500000 暂存槽并回读 → 通过后才重写 0x4300000，暂存副本留作 TTL 回退。失败请按 docs/INSTALL-SG350H.md 恢复。</small></div></section>
-<section><h2>4. 进度与日志</h2><p id="status">等待设备</p><progress id="progress" max="100" value="0"></progress><pre id="logs" aria-live="polite"></pre>
+<section><h2>进度与日志</h2><p id="status">等待设备</p><progress id="progress" max="100" value="0"></progress><pre id="logs" aria-live="polite"></pre>
 <small>浏览器断连不会自动重试刷写。重新打开本页只查询现有任务；写入后仍需重启验证。</small><br>
 <button id="boot" disabled>启动已安装系统</button><button id="reboot" disabled>重启</button></section>
 </main>

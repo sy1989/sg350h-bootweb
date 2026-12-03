@@ -17,6 +17,16 @@ const advKey='bootweb-advanced';let advanced=false;try{advanced=localStorage.get
 $('advMode').checked=advanced;
 $('advMode').onchange=()=>{advanced=$('advMode').checked;try{localStorage.setItem(advKey,advanced?'1':'0');}catch(e){}
 drawnSig='';drawParts(true);detectWhole();buttons();};
+/* The left column switches between two pages: the partition work and the
+ * bootweb/bootcmd corner. The device serves one document, so this is a display
+ * switch, not a navigation -- nothing is lost when switching back. */
+let view='parts';
+function showView(v){view=v;
+$('restoreSel').classList.toggle('hidden',!isSG()||v!=='parts');
+$('viewTools').classList.toggle('hidden',!isSG()||v!=='tools');
+$('vParts').classList.toggle('on',v==='parts');$('vTools').classList.toggle('on',v==='tools');
+if(v==='tools')loadBootcmd();}
+$('vParts').onclick=()=>showView('parts');$('vTools').onclick=()=>showView('tools');
 const layoutNote=v=>v.layout==='f7005'?'（u-boot/others/parameter tags/kernel/ubi）':v.layout==='d840n-ubi'?'（boot/bootweb/kernel/dtb/ubi）':v.layout==='sg350h'||v.layout==='sg350h-stock'?'（左侧可切原厂/ZWRT 两张表）':'';
 const mb=n=>Math.round(n/1048576);
 const isSG=()=>state&&(state.layout==='sg350h'||state.layout==='sg350h-stock');
@@ -43,11 +53,13 @@ let tables=null,tableTried=false,tableId='',drawnSig='',cards=[],opened={},check
 let envTried=false,autoKey='',lastPhase='',missLogged=false;
 const tableParts=()=>{const id=tableId||runningTable();const t=tables&&tables.find(x=>x.id===id);
 return t?t.partitions:((state&&state.partitions)||[]);};
-/* What the current mode puts on screen: ZWRT keeps kernel1 (the system slot),
- * the vendor table keeps nothing but the whole-dump block. */
-const BASIC={stock:[],zwrt:['kernel1']};
-const visibleParts=()=>{if(advanced)return tableParts();
-const list=BASIC[tableNow()]||[];return tableParts().filter(p=>list.indexOf(p.name)>=0);};
+/* What the current table puts on screen. The vendor table has no advanced
+ * mode at all: its fifteen partitions ARE the page (that is how a stock unit
+ * gets repaired), so they are always listed. ZWRT is the opposite -- one
+ * system slot plus the UBI rebuild is the whole story, everything else only
+ * shows up behind 高级模式. */
+const showAll=()=>tableNow()==='stock'||advanced;
+const visibleParts=()=>showAll()?tableParts():tableParts().filter(p=>p.name==='kernel1');
 function fillTableSel(){const s=$('ptable'),cur=tableId;while(s.firstChild)s.removeChild(s.firstChild);
 const o=document.createElement('option');o.value='';o.textContent='跟随设备当前布局';s.appendChild(o);
 for(const t of tables||[]){const x=document.createElement('option');x.value=t.id;
@@ -80,22 +92,21 @@ const k=BWCore.fileKind(f.size,c.p,geom(),Math.min((state&&state.upload_capacity
 c.note.textContent=f.name+' · '+(f.size/1048576).toFixed(2)+' MiB — '+k.note;c.note.className='pd '+(k.ok?'good':'bad');buttons();
 await scanOthers(c,f);buttons();}
 function drawParts(force){const parts=visibleParts();const id=tableId||runningTable();
-const sig=id+'|'+(advanced?'adv':'basic')+'|'+parts.map(p=>p.name+(opened[p.name]?'+':'')).join(',');
+const sig=id+'|'+(showAll()?'all':'one')+'|'+parts.map(p=>p.name+(opened[p.name]?'+':'')).join(',');
 if(!force&&sig===drawnSig)return;drawnSig=sig;
 const box=$('cards'),nav=$('pnav');box.textContent='';nav.textContent='';cards=[];
 nav.hidden=!parts.length;
-/* Basic view has nothing else in this section: open the block it does show. */
-if(!advanced&&wholeVisible())$('wholeBox').open=true;
 $('pnote').textContent=id?(id===runningTable()?'与设备当前运行的分区表一致。':'与设备当前运行的分区表不同：写入按此表校验；两张表物理重叠（原厂 kernel0 = ubiconcat0，usercfg…plugin = ubiconcat1）。'):'';
 for(const p of parts){const lock=locked(p),el=document.createElement('div'),ph=document.createElement('div');
 const pick=document.createElement('input'),b=document.createElement('b'),sz=document.createElement('span');
 const note=document.createElement('div'),row=document.createElement('div');
 const file=document.createElement('input'),mode=document.createElement('select'),btn=document.createElement('button');
+const bar=document.createElement('progress'),st=document.createElement('div');
 el.id='pc-'+p.name;el.className='pc'+(lock?' locked':'');
 ph.className='ph';pick.type='checkbox';pick.className='pick';pick.disabled=lock;
 pick.checked=!lock&&(checked[p.name]!==undefined?checked[p.name]:!!whole);
 pick.setAttribute('aria-label','选择 '+p.name+' 参与一键恢复');
-pick.hidden=!advanced;   /* ticking only exists with the bulk row */
+pick.hidden=!showAll();   /* ticking only exists where the bulk row is */
 pick.onchange=e=>{checked[p.name]=e.target.checked;buttons();};
 pick.onclick=e=>e.stopPropagation();
 b.textContent=p.name;sz.className='sz';
@@ -103,15 +114,16 @@ sz.textContent=(p.size/1048576).toFixed(1)+' MiB @ '+hex(p.offset)+(p.raw?' · �
 ph.append(pick,b,sz);note.className='pd';
 row.className='row';file.type='file';file.setAttribute('aria-label',p.name+' 镜像');btn.type='button';
 for(const [v,t] of [['','自动判别'],['padbad','padbad 绝对偏移'],['skipbad','skipbad 紧凑'],['oob','oob 带 spare']]){const o=document.createElement('option');o.value=v;o.textContent=t;mode.appendChild(o);}
-row.append(file,mode,btn);el.append(ph,note,row);
-const c={p,el,pick,file,mode,btn,note};note.textContent=lock?'受保护：'+lockWhy(p)+'。点击卡片解锁（会再确认一次）。':'';
+row.append(file,mode,btn);bar.className='pbar';bar.max=100;bar.value=0;bar.hidden=true;
+st.className='pst hint';el.append(ph,note,row,bar,st);
+const c={p,el,pick,file,mode,btn,note,bar,st};note.textContent=lock?'受保护：'+lockWhy(p)+'。点击卡片解锁（会再确认一次）。':'';
 if(p.name==='env'){
  /* env is not a flash target: one variable (bootcmd) is edited in place and
   * every other vendor variable is preserved. Whole-dump restore still covers
   * the block when the operator ticks it. */
  const edit=document.createElement('button');edit.type='button';edit.textContent='编辑 bootcmd';edit.onclick=openEnv;
  row.textContent='';row.append(edit);c.btn=edit;
- note.textContent=lock?'受保护：'+lockWhy(p)+'。解锁后可编辑 bootcmd。':'env 不按镜像刷写：此处只改 bootcmd，其他变量保留。';
+ note.textContent=lock?'受保护：'+lockWhy(p)+'。解锁后可在「bootweb 与 bootcmd」页改 bootcmd。':'env 不按镜像刷写：改 bootcmd 在左侧「bootweb 与 bootcmd」页，其他变量保留。';
 } else if(lock){file.disabled=mode.disabled=true;btn.textContent='解锁';btn.onclick=()=>unlock(p);
  el.onclick=e=>{if(e.target!==btn&&e.target!==pick)unlock(p);};}
 else{btn.textContent='刷写';file.onchange=()=>cardPick(c);mode.onchange=()=>cardPick(c);btn.onclick=()=>writeCard(c);}
@@ -138,13 +150,21 @@ const key=f.name+':'+f.size;if(!force&&key===autoKey)return;autoKey=key;
 let n=0;for(const c of cards){if(c.el.classList.contains('locked'))continue;
 checked[c.p.name]=true;if(c.pick)c.pick.checked=true;n++;}
 $('bulkNote').textContent='整片备份已自动勾选 '+n+' 个可写分区';buttons();}
-function detectWhole(){const f=$('rfile').files[0];whole=f&&wholeVisible()?wholeKind(f.size):null;
-if(f&&wholeVisible())$('wholeBox').open=true;
-if(!f){$('wsum').textContent='';autoKey='';buttons();return;}
+async function detectWhole(){const f=$('rfile').files[0];whole=f&&wholeVisible()?wholeKind(f.size):null;
+$('rname').textContent=f?f.name+' · '+(f.size/1048576).toFixed(2)+' MiB':'未选择文件';
+if(!f){$('wsum').textContent='';$('wbwLine').hidden=true;autoKey='';buttons();return;}
 if(!wholeVisible()){$('wsum').textContent='整片备份是原厂 14 分区表的照片，当前表不是原厂表：先在上面切到「原厂 14 分区表」，或改用分区卡片逐个恢复（ZWRT 还可以用下面的「重建 UBI」）。';autoKey='';buttons();return;}
 if(!whole){$('wsum').textContent='不是整片备份（'+f.size+' 字节）：单分区文件请在上方对应分区卡片里上传。';autoKey='';buttons();return;}
-$('wsum').textContent='识别为整片备份（'+(whole.oob?'带 OOB，每页 '+whole.stride+' 字节':'不带 OOB')+'）：'+((state&&state.partitions)||[]).length+' 个分区。可写分区已自动打钩，点「一键恢复」执行。';
-autoCheck(true);}
+const head='识别为整片备份（'+(whole.oob?'带 OOB，每页 '+whole.stride+' 字节':'不带 OOB')+'）：'+tableParts().length+' 个分区。';
+/* A whole dump is addressed in absolute flash offsets, so the very bytes that
+ * will land on 0x4300000 are at 0x4300000 in the file. Same check as the
+ * "others" card: an empty window means this restore erases bootweb. */
+const r=await bootwebScan(f,BOOTWEB_AT,whole.oob?whole.stride:geom().page);
+if(r==='blank'){$('wsum').textContent=head+'其中 bootweb 窗口（0x4300000–0x4700000）是空的：恢复会把 bootweb 抹掉，重启回不到本页，结束后到「bootweb 与 bootcmd」页重刷一次。';
+ $('wbwLine').hidden=false;
+ log('检查整片备份：bootweb 窗口（0x4300000–0x4700000）无内容——恢复会清掉 bootweb，可在「bootweb 与 bootcmd」页重刷');}
+else $('wsum').textContent=head+'可写分区已自动打钩：点「恢复整片」按分区顺序写回，或「一键恢复」只写勾选的分区。';
+autoCheck(true);buttons();}
 const ubiVisible=()=>state&&state.layout==='sg350h'&&(tableId||runningTable())==='zwrt';
 /* A whole-flash dump is a picture of the VENDOR 14-partition table (that is
  * what the factory tool dumps, and what the offsets in the file mean). On the
@@ -171,20 +191,17 @@ const bootcmdMissing=()=>!!(state&&state.bootcmd&&state.bootcmd.checked&&!state.
 const BOOTWEB_WIN=0x400000, BOOTWEB_AT=0x4300000;
 /* rel is the window's byte offset inside the image: 0x100000 for a
  * partition-sized dump, 0x4300000 for a whole-flash dump (absolute offsets). */
-async function bootwebScan(file,rel,stride){if(rel<0||rel>=geom().flash)return 'touch';
-const g=geom(),start=Math.floor(rel/g.page)*stride;
-if(start>=file.size)return 'touch';        /* the write stops before the window */
-const pages=Math.min(BOOTWEB_WIN/g.page,Math.floor((file.size-start)/stride));
-if(pages<1)return 'touch';
-const buf=new Uint8Array(await file.slice(start,start+pages*stride).arrayBuffer());
+async function bootwebScan(file,rel,stride){const g=geom(),w=BWCore.windowSlice(rel,stride,g.page,file.size,BOOTWEB_WIN);
+if(!w)return 'touch';        /* the write stops before the window */
+const buf=new Uint8Array(await file.slice(w.start,w.start+w.len).arrayBuffer());
 return BWCore.blankBytes(buf,stride,g.page)?'blank':'content';}
 async function scanOthers(c,file){if(!c.bw)return 'touch';
 const g=geom(),k=c.kind||{},mode=c.mode.value||k.mode;
 const stride=(mode==='oob'&&k.stride)?k.stride:g.page;
 let r='touch';try{r=await bootwebScan(file,BOOTWEB_AT-c.p.offset,stride);}catch(e){return 'touch';}
 const was=c.bwBlank;c.bwBlank=r==='blank';c.bw.hidden=!c.bwBlank;
-if(c.bwBlank){c.bwLine.textContent='镜像在 bootweb 窗口（0x4300000–0x4700000）里没有内容：刷写会把 bootweb 刷掉。本页不受影响（服务跑在 RAM 里），重启后回不到这里，到第 3 节「bootweb 自升级」重刷一次即可。';
- if(!was)log('检查 '+c.p.name+'：bootweb 窗口（0x4300000–0x4700000）无内容——写入会清掉 bootweb，可在第 3 节重刷，或勾选「同时恢复 bootcmd」');}
+if(c.bwBlank){c.bwLine.textContent='镜像在 bootweb 窗口（0x4300000–0x4700000）里没有内容：刷写会把 bootweb 刷掉。本页不受影响（服务跑在 RAM 里），重启后回不到这里，到左侧「bootweb 与 bootcmd」页重刷一次即可。';
+ if(!was)log('检查 '+c.p.name+'：bootweb 窗口（0x4300000–0x4700000）无内容——写入会清掉 bootweb，可在「bootweb 与 bootcmd」页重刷，或勾选「同时恢复 bootcmd」');}
 return r;}
 /* The value "恢复 bootcmd" writes: the current command with the bootweb chain
  * cut out, or the table's own system command when nothing is left. The read and
@@ -212,31 +229,37 @@ c.bwBlank=r==='blank';if(c.bw)c.bw.hidden=!c.bwBlank;
 if(r!=='blank')return false;
 const want=!!(c.bwBox&&c.bwBox.checked);
 const text=want?(await systemBootcmd()).text:'';
-if(!confirm('检查：'+c.p.name+' 镜像在 bootweb 窗口（0x4300000–0x4700000）里没有内容。\n\n写入会擦掉 bootweb。本页仍能继续操作（服务在 RAM 里运行），但重启后回不到这里：到第 3 节「bootweb 自升级」重刷一次即可。\n\n'+
+if(!confirm('检查：'+c.p.name+' 镜像在 bootweb 窗口（0x4300000–0x4700000）里没有内容。\n\n写入会擦掉 bootweb。本页仍能继续操作（服务在 RAM 里运行），但重启后回不到这里：到左侧「bootweb 与 bootcmd」页重刷一次即可。\n\n'+
  (want?('已勾选「恢复 bootcmd」：写入后把 bootcmd 改成\n'+text+'\n重启直接启动系统，不再回到本页。')
      :'未勾选「恢复 bootcmd」：bootcmd 保持原样，重启会去加载空的 0x4300000——必须先重刷 bootweb。')+
  '\n\n确认写入？'))throw Error('已取消：未写入任何块');
 return true;}
 function buttons(){const ready=state&&state.state==='ready';const canUpg=state&&state.can_upgrade&&isSG();
 const rIdle=state&&['idle','success','failed'].includes(state.state);
-const picked=cards.filter(c=>c.pick&&c.pick.checked&&!c.pick.disabled);
-/* Basic view: no cards, so the only restore entry is the whole-dump button,
- * and it must not be pressable before a dump is actually recognised. */
+const picked=cards.filter(c=>c.pick&&c.pick.checked&&!c.pick.disabled),all=showAll();
 $('cards').classList.toggle('hidden',!cards.length);
-$('bulkRow').classList.toggle('hidden',!advanced);
-$('cardHint').classList.toggle('hidden',!advanced);
-$('restoreWholeBtn').classList.toggle('hidden',advanced);
+$('bulkRow').classList.toggle('hidden',!all||!cards.length);
+$('cardHint').classList.toggle('hidden',!all);
 $('restoreWholeBtn').disabled=sending||!rIdle||!whole;
-$('wholeNote').textContent=advanced?'':(whole?'已识别：写回 '+(tableParts().length-1)+' 个分区':'选好文件后按钮才可用');
+$('wholeNote').textContent=whole?'已识别：按分区顺序写回 '+(tableParts().length-1)+' 个分区':'选好文件后按钮才可用';
 $('unlockAll').disabled=sending||!isSG()||!cards.some(c=>c.el.classList.contains('locked'));
 $('restoreAll').disabled=sending||!rIdle||!picked.length;
 $('bulkNote').textContent=picked.length?'已勾选 '+picked.length+' 个分区':'勾选分区后可一键恢复';
-$('upload').disabled=sending||!state||state.state!=='idle';$('cancel').disabled=sending||!state||!['ready','failed','receiving'].includes(state.state);$('confirmation').classList.toggle('hidden',!ready);$('confirm').disabled=!ready||!state.can_confirm||$('board').value.trim().toLowerCase()!==model().trim().toLowerCase()||!$('agree').checked;$('reboot').disabled=sending||!state||!state.can_reboot;$('boot').disabled=sending||!state||['receiving','queued','writing'].includes(state.state);$('upgrade').disabled=sending||!canUpg||!$('upgfile').files[0];$('upgSec').classList.toggle('hidden',!isSG());$('restoreSel').classList.toggle('hidden',!isSG());$('side').classList.toggle('hidden',!isSG());$('shell').classList.toggle('single',!isSG());
+/* The package writer is locked on this board (WRITE builds), and the vendor
+ * table now has the whole-dump button instead -- so those two sections are
+ * only shown to the other models that still use them. */
+$('pkg1').hidden=$('pkg2').hidden=!!isSG();
+$('upload').disabled=sending||!state||state.state!=='idle';$('cancel').disabled=sending||!state||!['ready','failed','receiving'].includes(state.state);$('confirmation').classList.toggle('hidden',!ready);$('confirm').disabled=!ready||!state.can_confirm||$('board').value.trim().toLowerCase()!==model().trim().toLowerCase()||!$('agree').checked;$('reboot').disabled=sending||!state||!state.can_reboot;$('boot').disabled=sending||!state||['receiving','queued','writing'].includes(state.state);
+$('upgrade').disabled=sending||!canUpg||!$('upgfile').files[0];
+$('upgNote').textContent=!isSG()?'':(!state||!state.can_upgrade?'当前构建不能写（RAM 版），请用 --vendor-write 版本':'');
+$('advBox').hidden=!(isSG()&&tableNow()==='zwrt');
+$('restoreSel').classList.toggle('hidden',!isSG()||view!=='parts');$('viewTools').classList.toggle('hidden',!isSG()||view!=='tools');
+$('side').classList.toggle('hidden',!isSG());$('shell').classList.toggle('single',!isSG());
 $('bootcmdWrite').disabled=sending||!state||!state.can_env;
 $('wholeBox').classList.toggle('hidden',!wholeVisible());
-if(!wholeVisible()&&whole){whole=null;autoKey='';$('wsum').textContent='';}
+if(!wholeVisible()&&whole){whole=null;autoKey='';$('wsum').textContent='';$('wbwLine').hidden=true;}
 $('ubiBox').classList.toggle('hidden',!ubiVisible());$('ubiReset').disabled=sending||!state||!state.can_ubi||!rIdle;
-if(!advanced&&ubiVisible())$('ubiBox').open=true;
+if(!all&&ubiVisible())$('ubiBox').open=true;
 $('ubiNote').textContent=ubiVisible()&&state&&!state.can_ubi?'当前构建不能写（RAM 版），请用 --vendor-write 版本':(state&&state.ubi_skipped?'上次跳过 '+state.ubi_skipped+' 个坏块':'');
 for(const c of cards){const lock=c.el.classList.contains('locked');
  if(c.p.name==='env'){c.btn.disabled=sending||!state||!state.can_env;continue;}
@@ -273,7 +296,8 @@ buttons();}
 async function refresh(){if(polling)return;polling=true;try{const r=await fetch('/api/state',{cache:'no-store'});if(!r.ok)throw Error('HTTP '+r.status);render(await r.json());}catch(e){const writing=state&&state.state==='writing';$('status').textContent=writing?'擦写进行中，连接暂时不可用（请勿断电，页面会自动重连）':'连接中断：'+e.message+'。不会自动重试写入。';$('status').className=writing?'':'bad';$('upload').disabled=$('confirm').disabled=$('reboot').disabled=true;}finally{polling=false;}}
 $('board').oninput=buttons;$('agree').onchange=buttons;$('upgfile').onchange=buttons;
 $('ptable').onchange=()=>{tableId=$('ptable').value;drawParts(true);detectWhole();buttons();};
-$('rfile').onchange=detectWhole;
+$('rpick').onclick=()=>$('rfile').click();
+$('rfile').onchange=()=>{$('wbw').checked=false;$('wbwLine').hidden=true;detectWhole();};
 function showFile(){const f=$('file').files[0];if(!f){$('uploadText').textContent='';$('uploadText').className='';return;}const bad=f.size<1536||f.size>maxUpload;$('uploadText').textContent=f.name+' · '+(f.size/1048576).toFixed(1)+' MiB'+(bad?'（超出上限 '+mb(maxUpload)+' MiB）':'');$('uploadText').className=bad?'bad':'good';buttons();}
 $('file').onchange=showFile;
 $('upload').onclick=()=>{const file=$('file').files[0];if(!file)return log('请先选择更新包');if(file.size<1536||file.size>maxUpload)return log('文件长度超出上限 '+mb(maxUpload)+' MiB');sending=true;buttons();const tgt=isSG()?(tableId||runningTable()):'';const upPath=tgt==='stock'?'/api/upload/stock':tgt==='zwrt'?'/api/upload/zwrt':'/api/upload';const x=new XMLHttpRequest();x.open('POST',upPath);x.setRequestHeader('X-Bootweb-Token',token);x.setRequestHeader('Content-Type','application/octet-stream');x.upload.onprogress=e=>{if(e.lengthComputable){$('up').value=100*e.loaded/e.total;$('uploadText').textContent=e.loaded+' / '+e.total+' 字节';}};x.onload=()=>{sending=false;try{const v=JSON.parse(x.responseText);if(x.status>=400)throw Error(v.error||'校验失败');render(v);log('完整上传与校验结束');}catch(e){log(e.message);refresh();}buttons();};x.onerror=()=>{sending=false;log('上传连接中断，不会执行或重试写入');refresh();};x.send(file);};
@@ -294,16 +318,25 @@ await new Promise(done=>setTimeout(done,300));
 try{s=await (await fetch('/api/state',{cache:'no-store'})).json();}catch(e){continue;}
 render(s);if(s.state!=='writing'&&s.state!=='queued'&&s.state!=='validating')return s;}
 throw Error('等待写入完成超时，请刷新页面查看状态');}
-async function runPlan(plan,file,prefix){const total=plan.reduce((a,q)=>a+q.imgLen,0);let sent=0;
+/* Per-card progress: the page issues one slice at a time, so the bytes the
+ * device has accepted for THIS partition are its progress -- no extra protocol
+ * needed, and several partitions can be shown at once during a bulk restore. */
+function cardProg(c,pct,txt){if(!c||!c.bar)return;c.bar.hidden=false;
+c.bar.value=Math.max(0,Math.min(100,Math.round(pct)));if(c.st)c.st.textContent=txt||'';}
+async function runPlan(plan,file,prefix,card){const total=plan.reduce((a,q)=>a+q.imgLen,0);let sent=0;
+cardProg(card,0,'准备写入 '+plan.length+' 个分片');
 for(let i=0;i<plan.length;i++){const q=plan[i];
 $('status').textContent='恢复 '+(i+1)+'/'+plan.length+'：'+q.name+' @'+hex(q.offset)+' · '+(q.len/1048576).toFixed(1)+' MiB';
+cardProg(card,100*sent/total,'写入 '+hex(q.offset)+' · 分片 '+(i+1)+'/'+plan.length);
 const v=await uploadSlice('/api/upload/restore/'+(prefix||'')+q.name+'/'+q.mode+'/'+q.offset,file.slice(q.imgStart,q.imgStart+q.imgLen),loaded=>{
-$('up').value=100*(sent+loaded)/total;$('uploadText').textContent=((sent+loaded)/1048576).toFixed(1)+' / '+(total/1048576).toFixed(1)+' MiB';});
+$('up').value=100*(sent+loaded)/total;$('uploadText').textContent=((sent+loaded)/1048576).toFixed(1)+' / '+(total/1048576).toFixed(1)+' MiB';
+cardProg(card,100*(sent+loaded)/total,'上传 '+((sent+loaded)/1048576).toFixed(1)+' / '+(total/1048576).toFixed(1)+' MiB');});
 sent+=q.imgLen;
 const doneState=await confirmSlice(v);
 log('已写 '+q.name+' '+hex(q.offset)+' + '+(q.len/1048576).toFixed(1)+' MiB（'+q.mode+'）'+(q.pad?'，末尾补 '+q.pad+' 字节 0xFF':'')+(doneState&&doneState.restore&&doneState.restore.skipped?'，跳过 '+doneState.restore.skipped+' 个坏块':''));
 if(doneState&&doneState.state!=='success')throw Error(q.name+'：'+(doneState.error||('状态 '+doneState.state)));}
 $('uploadText').textContent=(sent/1048576).toFixed(1)+' / '+(total/1048576).toFixed(1)+' MiB · 完成';
+cardProg(card,100,'完成：写 '+(sent/1048576).toFixed(1)+' MiB');
 log('恢复结束：共写入 '+(sent/1048576).toFixed(1)+' MiB');}
 async function restoreWhole(c){const file=$('rfile').files[0];
 if(!wholeVisible())throw Error('整片备份只按原厂 14 分区表切片：请先切表，或在该分区卡片里单独选文件');
@@ -312,7 +345,7 @@ const p=c.p,prefix=(tableId&&tableId!==runningTable())?tableId+'/':'';
 const blank=p.name==='others'?await othersGuard(c,file,BOOTWEB_AT,whole.oob?whole.stride:geom().page):false;
 const plan=buildPlan([p],whole,true,file.size);
 if(!plan.length)throw Error(p.name+'：全部落在受保护区间，未写入');
-await runPlan(plan,file,prefix);
+await runPlan(plan,file,prefix,c);
 if(blank&&c.bwBox&&c.bwBox.checked)await restoreBootcmd();}
 async function restoreOne(c){const file=c.file&&c.file.files[0];
 if(file)return restoreFile(c,file);
@@ -339,7 +372,8 @@ if(mode==='skipbad'){
  if(p.raw)throw Error(p.name+' 按固定偏移读，紧凑写会移动内容：请用 padbad');
  if(!okPad())throw Error('已取消：未写入任何块');
  $('uploadText').textContent='0 / '+file.size+' 字节';
- const v=await uploadSlice('/api/upload/restore/'+prefix+p.name+'/skipbad'+(pad?'_pad':''),file,loaded=>{$('up').value=100*loaded/file.size;$('uploadText').textContent=loaded+' / '+file.size+' 字节';});
+ cardProg(c,0,'紧凑写入 0 / '+(file.size/1048576).toFixed(2)+' MiB');
+ const v=await uploadSlice('/api/upload/restore/'+prefix+p.name+'/skipbad'+(pad?'_pad':''),file,loaded=>{$('up').value=100*loaded/file.size;$('uploadText').textContent=loaded+' / '+file.size+' 字节';cardProg(c,100*loaded/file.size,'紧凑写入 '+(loaded/1048576).toFixed(1)+' / '+(file.size/1048576).toFixed(1)+' MiB');});
  /* The device counted the partition's CURRENT bad blocks. When image + holes
   * no longer fit, the write stops at the partition end; say exactly how much
   * will be missing and let the user force it (the tail is often 0xFF). */
@@ -351,48 +385,61 @@ if(mode==='skipbad'){
   log('已确认强行写入：坏块 '+bad+' 个，预计尾部 '+((bad*g.erase+file.size+pad-p.size)/1024).toFixed(0)+' KiB 不写入');}
  const doneState=await confirmSlice(v);
  if(doneState&&doneState.state!=='success')throw Error(doneState.error||('状态 '+doneState.state));
+ cardProg(c,100,'完成：写 '+(file.size/1048576).toFixed(1)+' MiB');
  log('恢复完成：'+p.name+'（skipbad）');return;}
 const kind=mode==='oob'?{oob:k.oob,stride:k.stride}:{oob:0,stride:g.page};
 if(mode!=='oob'&&!okPad())throw Error('已取消：未写入任何块');
 const blank=p.name==='others'?await othersGuard(c,file,BOOTWEB_AT-p.offset,kind.stride):false;
 const plan=buildPlan([p],kind,false,file.size);
 if(!plan.length)throw Error('该分区全部落在受保护区间，未写入');
-await runPlan(plan,file,prefix);
+await runPlan(plan,file,prefix,c);
 if(blank&&c.bwBox&&c.bwBox.checked)await restoreBootcmd();}
 async function writeCard(c){if(sending)return;
 if(!(c.file&&c.file.files[0])&&!whole)return log('请先选择 '+c.p.name+' 的镜像');
-sending=true;buttons();
-try{await restoreOne(c);}catch(e){log('恢复停止：'+e.message);refresh();}
+sending=true;buttons();cardProg(c,0,'等待写入');
+try{await restoreOne(c);}catch(e){cardProg(c,0,'失败：'+e.message);log('恢复停止：'+e.message);refresh();}
 sending=false;buttons();refresh();}
 async function restoreAll(){const parts=cards.filter(c=>c.pick&&c.pick.checked&&!c.pick.disabled);
 if(!parts.length)return log('没有勾选任何分区');
 for(const c of parts)if(!(c.file&&c.file.files[0])&&!whole)return log(c.p.name+' 没有镜像：请在该分区选择文件，或先选整片备份');
 if(!confirm('按顺序恢复 '+parts.length+' 个分区：\n'+parts.map(c=>c.p.name).join('、')+'\n\n每个分区单独校验、写入并回读；任一分区失败即停止。'))return;
-sending=true;buttons();
-try{for(let i=0;i<parts.length;i++){const c=parts[i];$('status').textContent='一键恢复 '+(i+1)+'/'+parts.length+'：'+c.p.name;
+sending=true;buttons();let cur=null;
+try{for(let i=0;i<parts.length;i++){const c=parts[i];cur=c;
+ $('status').textContent='一键恢复 '+(i+1)+'/'+parts.length+'：'+c.p.name;
+ cardProg(c,0,'等待写入');
  await restoreOne(c);log('已完成 '+c.p.name+'（'+(i+1)+'/'+parts.length+'）');}
  log('一键恢复结束：共 '+parts.length+' 个分区');}
-catch(e){log('一键恢复停止：'+e.message+'（已完成的保持，未开始的未动）');}
+catch(e){cardProg(cur,0,'失败：'+e.message);log('一键恢复停止：'+e.message+'（已完成的保持，未开始的未动）');}
 sending=false;buttons();refresh();}
 $('restoreAll').onclick=restoreAll;$('unlockAll').onclick=unlockAll;
-/* Basic view: the whole dump IS the operation -- no ticking and no cards.
- * Order is the vendor table's offset order; `env` is skipped because the
- * `boot` span already covers its 512 KiB tail; the U-Boot code region simply
- * produces no slices and is reported as skipped. */
+/* Whole dump = the vendor table written in offset order. `env` is skipped
+ * because the `boot` span already covers its 512 KiB tail, and the U-Boot code
+ * region simply yields no slices. The bootweb window is checked first: this is
+ * the one operation that always rewrites it, so the operator learns before the
+ * first erase, not after the last one. */
 async function restoreWholeAll(){const file=$('rfile').files[0];
 if(!wholeVisible())return log('整片备份只按原厂 14 分区表切片：请先把左侧切到「原厂 14 分区表」');
 if(!file||!whole)return log('请先选择整片备份文件');
 const list=tableParts().filter(p=>p.name!=='env');
 const prefix=(tableId&&tableId!==runningTable())?tableId+'/':'';
-if(!confirm('恢复整片备份：按原厂 14 分区表写回 '+list.length+' 个分区，U-Boot 代码区（0x0–0x180000）除外。\n\n会覆盖 kernel0/kernel1/usercfg/…/plugin、parameter tags 与 VID 校准块（每机不同），0x4300000 处的 bootweb 也会被还原成备份里的内容——完成后要重新刷 bootweb 才能再进本页。\n\n任一分区失败即停止，已完成的不回滚。确认继续？'))return;
+const blank=(await bootwebScan(file,BOOTWEB_AT,whole.oob?whole.stride:geom().page))==='blank';
+$('wbwLine').hidden=!blank;
+const want=blank&&$('wbw').checked;
+if(!confirm('恢复整片备份：按原厂 14 分区表写回 '+list.length+' 个分区，U-Boot 代码区（0x0–0x180000）除外。\n\n会覆盖 kernel0/kernel1/usercfg/…/plugin、parameter tags 与 VID 校准块（每机不同），env 也按备份恢复。'+
+ (blank?'\n\n检查：备份里 bootweb 窗口（0x4300000–0x4700000）是空的，写完后 bootweb 就没了，重启回不到本页——结束后到「bootweb 与 bootcmd」页重刷。'+
+   (want?'\n已勾选同时恢复 bootcmd：结束后把 bootcmd 改成系统启动命令。':'\n未勾选：bootcmd 按备份恢复，若它指向 0x4300000，重启前必须先重刷 bootweb。'):'')+
+ '\n\n任一分区失败即停止，已完成的不回滚。确认继续？'))return;
 sending=true;buttons();
-try{for(let i=0;i<list.length;i++){const p=list[i];
+try{let done=0;
+for(let i=0;i<list.length;i++){const p=list[i],c=cards.find(x=>x.p.name===p.name);
  $('status').textContent='整片恢复 '+(i+1)+'/'+list.length+'：'+p.name;
  const plan=buildPlan([p],whole,true,file.size);
- if(!plan.length){log(p.name+'：全部落在 U-Boot 代码区，跳过');continue;}
- await runPlan(plan,file,prefix);
- log('已完成 '+p.name+'（'+(i+1)+'/'+list.length+'）');}
- log('整片恢复结束：共 '+list.length+' 个分区。重启后需要重新安装 bootweb。');}
+ if(!plan.length){log(p.name+'：全部落在 U-Boot 代码区，跳过');cardProg(c,0,'跳过：U-Boot 代码区');continue;}
+ cardProg(c,0,'等待写入');
+ await runPlan(plan,file,prefix,c);
+ done++;log('已完成 '+p.name+'（'+(i+1)+'/'+list.length+'）');}
+ log('整片恢复结束：'+done+'/'+list.length+' 个分区。'+(blank?'bootweb 已不在，重启前到「bootweb 与 bootcmd」页重刷。':''));
+ if(want)await restoreBootcmd();}
 catch(e){log('整片恢复停止：'+e.message+'（已完成的保持，未开始的未动）');}
 sending=false;buttons();refresh();}
 $('restoreWholeBtn').onclick=restoreWholeAll;
@@ -401,9 +448,14 @@ try{const r=await fetch('/api/bootcmd',{cache:'no-store'});const v=await r.json(
  if(!r.ok)throw Error(v.error||('HTTP '+r.status));
  $('bootcmd').value=v.bootcmd||'';
  $('bootcmdNote').textContent=v.crc_ok?'CRC 正常':'CRC 异常：设备会拒绝写入，请先恢复 env 块';
- $('bootcmdNote').className='hint '+(v.crc_ok?'good':'bad');}
+ $('bootcmdNote').className='hint '+(v.crc_ok?'good':'bad');
+ const e=(state&&state.env)||{};
+ $('envInfo').textContent='env 块 '+hex(v.offset)+' · '+(v.size/1024)+' KiB · 4 字节 CRC 覆盖整块 · '+(v.crc_ok?'CRC 正常':'CRC 异常')+
+  (e.ethaddr?' · MAC '+e.ethaddr:'')+' — 只有 bootcmd 会被替换，其余变量逐字节保留。';}
 catch(e){$('bootcmdNote').textContent='读取失败：'+e.message;$('bootcmdNote').className='hint bad';}}
-function openEnv(){$('envBox').open=true;loadBootcmd();$('envBox').scrollIntoView({block:'center'});}
+/* The env card's button no longer opens an inline editor: it takes the
+ * operator to the page that owns bootcmd. */
+function openEnv(){showView('tools');loadBootcmd();}
 $('bootcmdRead').onclick=loadBootcmd;
 /* One write path for both buttons: validate, confirm with the exact text, then
  * let the device rewrite the single variable and read the block back. */
@@ -429,7 +481,7 @@ try{const r=await fetch('/api/bootcmd',{cache:'no-store'});const v=await r.json(
 catch(e){return log('读取当前 bootcmd 失败，未写入：'+e.message);}
 if(hasChain(cur))return log('当前 bootcmd 已经包含启动本页的命令');
 const text=BOOTWEB_CHAIN+(cur?'; '+cur:'');
-$('bootcmd').value=text;writeBootcmd(text);};
+$('bootcmd').value=text;showView('tools');writeBootcmd(text);};
 $('ubiReset').onclick=async()=>{if(!confirm('重建 UBI：擦除 ubiconcat0（32 MiB）与 ubiconcat1（179 MiB），写入空 UBI。\n\nZWRT 系统在 kernel1，不会被擦；但 overlay、配置和插件全部丢失，不可恢复。\n\n确认继续？'))return;
 sending=true;buttons();
 try{await post('/api/ubi-reset');log('已开始重建 UBI（共 211 MiB），进度见下方；完成前请勿断电');}
