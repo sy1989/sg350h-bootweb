@@ -117,7 +117,7 @@ bootweb 住在 **others 分区尾部的 4 MiB 窗口 `0x4300000..0x4700000`**（
 | 6 | `kernel1` | 14 | `GN25L95_datas` |
 | 7 | `others` | | |
 
-ZWRT 表 7 个 mtd：`boot`(0)、`ubiconcat0`(1)、`kernel1`(2)、`others`(3)、`parameter tags`(4)、`ubiconcat1`(5)、`GN25L95_datas`(6)。页面卡片标注的是这套 DTB 编号；写入 API 仍用内部名（`tags`/`plugin`/`vid`），两者只差显示。
+ZWRT 表 7 个 mtd：`boot`(0)、`ubiconcat0`(1)、`kernel1`(2)、`others`(3)、`parameter tags`(4)、`ubiconcat1`(5)、`GN25L95_datas`(6)。页面卡片标注的是这套 DTB 编号；写入 API 仍用内部名（`tags`/`plugin`/`vid`），两者只差显示。这 7 个只是 DTB 里的编号：ZWRT 内核把 `boot`、`others`、`parameter tags`、`GN25L95_datas` 注册成只读分区（DTS 里的 `read-only;`），`spi-nand` 节点又带 `partitions-only;` 不暴露整片 master，所以从 Linux 侧（`mtd`/`nandwrite`/`fw_setenv`）都写不进去——写这些位置只能走 U-Boot 提示符或本页（RAM 里跑，不经内核）。
 
 ### bootweb 自身的两个槽
 

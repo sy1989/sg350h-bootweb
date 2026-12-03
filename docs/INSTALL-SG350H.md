@@ -220,77 +220,63 @@ CRC 结论；改完点「写入 bootcmd」。同一页「高级模式」里的 b
 横幅和「补上启动命令」按钮，点一下会读回设备上的当前值、拼成 `nand read 0x93000000 0x4300000 0x80000;
 bootm 0x93000000; <原命令>`，确认后写入（读长度是旧的 0x40000 也算「缺命令」，会一起改成 0x80000）——否则下次开机跑的是原厂 `zxboot`，页面再也回不来。
 
-## 在 ZWRT 系统里写（SSH）
+## 在 ZWRT 系统里写（SSH）——写不了，要回 U-Boot
 
-刷过一次之后，重装/升级不必再接 TTL：ZWRT 起来后用 SSH 按物理偏移写这 4 个块即可。
+**ZWRT 起来以后，从 Linux 侧写不进 `others`，也改不了 bootcmd。** 这不是权限问题，是设备树把这几块注册成只读分区了。
 
-要写的位置是 `others` 分区尾部：`others` 是 6 MiB @0x4200000，bootweb 在 **+0x100000**（物理 0x4300000）。
-`others` 头部 +0 是 BootImageNum tag、+0x580000 是 ZXICVID，所以**不能整分区写**，只能按偏移擦写。
-
-### 路线 A：自带的 `mtd`（不用装任何东西）
-
-`mtd` 在 `DEFAULT_PACKAGES` 里，每台 ZWRT 都有 `/sbin/mtd`。它支持按分区偏移写、写前自动擦块：
+`zx279133-star-sg350h.dts` 的分区表里，`boot`、`others`、`parameter tags`、`GN25L95_datas` 四个节点都带
+`read-only;`（并行 NAND 与 SPI-NAND 两份表各写了一遍）。`ofpart` 解析器把它翻成 `mask_flags = MTD_WRITEABLE`，
+`add_mtd_partitions()` 再把这一位从分区 flags 里清掉，于是：
 
 ```
-cat /proc/mtd                          # 记下 others 的编号，下文按 mtd3 写（以 /proc/mtd 为准）
-cat /sys/class/mtd/mtd3/erasesize      # 必须是 0x20000
-scp bootweb-sg350h.img root@<设备IP>:/tmp/
-
+cat /sys/class/mtd/mtd3/flags     # 没有 0x400（MTD_WRITEABLE）这一位
+cat /proc/mtd                    # 分区编号以这里为准；others 通常是 mtd3
 mtd -p 0x100000 write /tmp/bootweb-sg350h.img mtd3
-
-dd if=/dev/mtd3 bs=2048 skip=512 count=256 2>/dev/null | sha256sum
-sha256sum /tmp/bootweb-sg350h.img      # 两个值必须一样
+# Could not open mtd device: mtd3 / Can't open device for writing!
 ```
 
-`0x100000/2048 = 512` 页、`0x80000/2048 = 256` 页；`/dev/mtdN` 读到的是纯数据区（OOB 走 `/dev/mtdN_oob`），
-所以能直接和文件比 sha256。
+`/dev/mtdN` 的 open 在 `mtdchar_open()` 里就检查这一位，带 `O_RDWR` 直接失败，所以 `flash_erase`、`nandwrite`、
+`nanddump -w` 全部在第一步退出。`chmod`、root、`flash_unlock` 都解不开：`flash_unlock` 解的是 `MTD_POWERUP_LOCK`，
+和 `read-only` 是两个东西。
 
-⚠️ **`-p` 这条分支的坏块检查有缺陷**（`package/system/mtd/src/mtd.c`）：擦除用的是 `e + part_offset`
-（正确），但坏块判断 `mtd_block_is_bad(fd, e)` 用的是**分区内相对偏移** `e`，从 0 开始。所以 `-p 0x100000`
-时它查的是 mtd3 最前面几块，不是真正要写的这 4 块。目标区里若有坏块，它不会跳过，而是写到坏块上报错/写不全。
-因此这条路线的前提是 **0x4300000 起 4 块全好**（页面自检的 `window` 项查的就是这个），写完必须用上面的 `dd`
-比 sha256；对不上就走路线 B 或 TTL。想省心可以直接用页面「bootweb 自升级」，它自己按好块顺序写并回读校验。
+也没有“整片设备”可以按绝对偏移绕：`spi-nand` 的 flash 节点带 `partitions-only;`，驱动走的是
+`mtd_device_parse_register_partitions_only()`，**master 不注册**，`/dev/mtd0` 就是 `boot` 分区本身。
 
-### 路线 B：mtd-utils（`opkg install nand-utils`）
+同理 env 所在的 `boot` 分区（0x180000..0x200000）也是只读，`fw_setenv` 在这台机器上一样写不了。这是原厂有意的：
+系统起来之后碰不到引导区。
 
-包名**不是** `mtd-utils`：ZWRT 的 `package/utils/mtd-utils`（2.3.0）只导出两个子包，`flash_erase`/`nandwrite`/
-`nanddump`/`nandtest`/`mtdinfo` 都在 `nand-utils` 里：
+### 能写的只有两处
 
-```
-opkg update && opkg install nand-utils
-which flash_erase nandwrite nanddump
+| 路径 | 为什么能写 |
+|---|---|
+| U-Boot 提示符（TTL） | `nand erase` / `nand write` 直接给 SPI-NAND 控制器下命令，不看 Linux 分区表 |
+| bootweb 页面（写版固件） | 固件在 RAM 里跑，调 U-Boot 的 `nand.read/write` 回调，同样不经内核 |
 
-flash_erase /dev/mtd3 8 4              # 0x100000 / 0x20000 = 8；擦 4 块 = 512 KiB
-nandwrite -p -s 0x100000 /dev/mtd3 /tmp/bootweb-sg350h.img
-
-nanddump -o -s 0x100000 -l 0x80000 /dev/mtd3 | sha256sum
-sha256sum /tmp/bootweb-sg350h.img
-```
-
-- `-o`（omap）让 `nanddump` 丢掉 OOB，输出才和文件逐字节可比；不带它每 2048 字节会多出 64/128 字节。
-- `flash_erase`/`nandwrite` 自己会跳过坏块，和 bootcmd 里 `nand_read_skip_bad` 的读法一致，所以两边拼得回去。
-- 只擦 4 块：镜像本身就固定 512 KiB（`mk_sg350h_img.py` 打印 `nand write length: 0x80000`）。
-- 别用 `mtd erase others` / `mtd write ... others`：那会从 0x4200000 开始，把 BootImageNum tag 一起抹掉。
-
-`nand-utils` 装不上（没有 opkg 源 / 设备没网）时有三条退路：改走上面的路线 A；在 ZWRT 源码里
-`make package/utils/mtd-utils/compile V=s` 把二进制 scp 过去；或回 U-Boot 用 `nand erase`/`nand write`，
-那条路完全不依赖 Linux 侧工具。
-改 ZWRT 的 bootcmd（**保留后半段原命令一个字都不动**）：
+所以第二次刷入和第一次一样：接 TTL，`tftpboot` + `nand erase` + `nand write`。已经装过 bootweb 的机器更省事：
+`bootm 0x93000000 serve` 进页面点「bootweb 自升级」，它按好块顺序写 0x4300000 并回读 SHA256。
 
 ```
-printenv bootcmd     # 先抄下当前值，ZWRT 默认是 mtd read kernel1 0x88000000 0 0x2000000; bootm 0x88000000
-setenv bootcmd 'nand read 0x93000000 0x4300000 0x80000; bootm 0x93000000; mtd read kernel1 0x88000000 0 0x2000000; bootm 0x88000000'
-saveenv
+tftpboot 0x93000000 bootweb-sg350h.img
+nand erase 0x4300000 0x400000
+nand write 0x93000000 0x4300000 0x80000
+nand read 0x93000000 0x4300000 0x80000; bootm 0x93000000 serve
 ```
 
-两个地址不冲突：bootweb 用 0x93000000，kernel1 用 0x88000000。`bootdelay` 只有 1 秒时先
-`setenv bootdelay 3; saveenv`，否则很难打断。
+### 一个不要用的口子
 
-`fw_setenv` 也能改，但要先确认 `/etc/fw_env.config` 指向 `/dev/mtd0` 的 **0x180000**、长度 **0x80000**，
-并且 `fw_printenv` 能读出完整变量表再用——配置不对时它会按错误的 env 大小重写整块，把 `ethaddr`、`mtdparts`
-一起冲掉。拿不准就走 TTL `setenv`，或用写版固件的页面（「bootweb 与 env」页只替换 `bootcmd`，其余逐字节保留）。
+`/dev/mtdblockN` 的写路径**不检查** `MTD_WRITEABLE`（只有 `mtdchar` 查），所以内核编了 `CONFIG_MTD_BLOCK` 时
+`dd of=/dev/mtdblock3` 理论上能写进去。别这么干：mtdblock 有写回缓存、按整块对齐擦写，会绕开 OOB 与坏块处理，
+一旦把 `others` 开头的 BootImageNum tag（+0）或 ZXICVID（+0x580000）写坏，`zxboot` 认不出分区表，比 bootweb 坏了
+严重得多。真要在 Linux 侧改这块，只能改 DTS 去掉 `read-only` 重编内核——为一个 512 KiB 的窗口动引导区保护，不值得。
 
-已经装过 bootweb 的机器有更省事的路：进页面用「bootweb 自升级」，它自己写 0x4300000 并回读 SHA256，不需要 mtd-utils。
+### 附：如果哪天分区变成可写
+
+`mtd -p` 的坏块检查有缺陷（`package/system/mtd/src/mtd.c`）：擦除用 `e + part_offset`（对），但
+`mtd_block_is_bad(fd, e)` 用的是**分区内相对偏移**、从 0 开始，`-p 0x100000` 时查的是分区头部几块而不是目标区。
+要跳坏块得用 `nand-utils`（包名不是 `mtd-utils`，2.3.0 只导出 `nand-utils` 与 `ubi-utils`）：
+`flash_erase /dev/mtdN 8 4` + `nandwrite -p -s 0x100000`，它的坏块判断用 `-s` 起点，是对的；校验用
+`nanddump -o`（`-o` 丢掉 OOB，输出才能和文件逐字节比 sha256）。
+
 
 ## 回退
 
