@@ -572,9 +572,18 @@ const text=BOOTWEB_CHAIN+(cur?'; '+cur:'');
 $('bootcmd').value=text;showView('tools');writeBootcmd(text);};
 /* Opt-in auto-fix right after an upgrade: the fresh image can only be reached
  * on the NEXT boot if bootcmd loads it. Same read -> prepend chain -> write as
- * the manual button, but the checkbox is the confirmation. Fail closed when
- * the env block CRC is bad (the device would reject the write anyway) or the
- * current value cannot be read; never build the command from a stale box. */
+ * the manual button. The box is on by default, but writing env is the one
+ * action that can still strand the unit, so the first time it actually fires in
+ * this browser the exact text is shown and confirmed once; accepting remembers
+ * it. Fail closed when the env block CRC is bad (the device would reject the
+ * write anyway) or the current value cannot be read; never build the command
+ * from a stale box. */
+const ackKey='bootweb-bootcmd-autofix-ack';
+function autofixAsk(text){try{if(localStorage.getItem(ackKey)==='1')return true;}catch(e){}
+ const ok=confirm('自动补启动命令要写 env 的 bootcmd（「升级后自动检查并补上」默认勾选，本浏览器首次执行确认一次）：\n\n'+text+
+  '\n\n只替换 bootcmd，其余变量逐字节保留；写错可能无法启动，仍需串口或整片备份。确认写入？');
+ if(ok)try{localStorage.setItem(ackKey,'1');}catch(e){}
+ return ok;}
 async function autoFixBootcmd(){if(!autoFix||!isSG())return;
 let cur='';
 try{const r=await fetch('/api/bootcmd',{cache:'no-store'});const v=await r.json();
@@ -585,7 +594,8 @@ catch(e){return log('自动补启动命令失败，未写入：'+e.message);}
 if(hasChain(cur))return log('bootcmd 已包含启动本页的命令，无需自动补');
 const text=BOOTWEB_CHAIN+(cur?'; '+cur:'');
 $('bootcmd').value=text;
-log('自动补启动命令（勾选即授权，写入前再核对一次）：'+text);
+if(!autofixAsk(text))return log('已跳过自动补启动命令：bootcmd 未改，重启前请手动补上或重刷 bootweb');
+log('自动补启动命令：'+text);
 await writeBootcmdRaw(text);}
 /* Same validation as writeBootcmd but without confirm -- the opt-in already
  * authorized it. One write path only for both; the only difference is prompt. */

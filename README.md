@@ -214,7 +214,7 @@ env 是 `0x180000` 起的 512 KiB 单副本（CRC 覆盖整块、无 envver、�
 
 ### bootweb 自升级
 
-`POST /api/upgrade`：校验 uImage 头（magic/头 CRC/长度/load=ep=`0x93000000`/数据 CRC/type）→ 检查目标块都是好块 → 写入目标地址一次并整块回读 SHA256。默认目标是 `0x4300000`（bootcmd 加载的地址）；高级模式勾选框在「bootweb 与 env」页右上角，勾上才显示目标地址输入框、并打开 env 块备份与刷写；`POST /api/upgrade/<十进制地址>` 可选窗口内任意 128 KiB 对齐地址，下限 `0x4300000`，**上限按所选镜像动态算**（`0x4700000 − 镜像占用块数×128 KiB`），未选镜像时不显示上限，写到别处**不改变下次启动的镜像**。没有暂存副本：写失败或中途断电后目标 unusable，须 TTL + tftp 恢复（见 `docs/INSTALL-SG350H.md`）。执行放在服务主循环里，浏览器断开不中断；阶段 `upgrade` → `complete` → `upgrade-done`，失败为 `upgrade-failed`。页面「升级后自动检查并补上 bootcmd」勾选后，升级完成会读当前 bootcmd、缺启动链就自动补上（勾选即授权写 env，CRC 异常时拒写）。
+`POST /api/upgrade`：校验 uImage 头（magic/头 CRC/长度/load=ep=`0x93000000`/数据 CRC/type）→ 检查目标块都是好块 → 写入目标地址一次并整块回读 SHA256。默认目标是 `0x4300000`（bootcmd 加载的地址）；高级模式勾选框在「bootweb 与 env」页右上角，勾上才显示目标地址输入框、并打开 env 块备份与刷写；`POST /api/upgrade/<十进制地址>` 可选窗口内任意 128 KiB 对齐地址，下限 `0x4300000`，**上限按所选镜像动态算**（`0x4700000 − 镜像占用块数×128 KiB`），未选镜像时不显示上限，写到别处**不改变下次启动的镜像**。没有暂存副本：写失败或中途断电后目标 unusable，须 TTL + tftp 恢复（见 `docs/INSTALL-SG350H.md`）。执行放在服务主循环里，浏览器断开不中断；阶段 `upgrade` → `complete` → `upgrade-done`，失败为 `upgrade-failed`。页面「升级后自动检查并补上 bootcmd」**默认勾选**：升级完成会读当前 bootcmd，缺启动链就自动补上——但本浏览器**第一次真正要写时会把完整命令弹出来确认一次**（`localStorage` 记住已确认，之后直接写；取消则只记日志、env 不动），CRC 异常时一律拒写。
 
 ## 已知限制
 
