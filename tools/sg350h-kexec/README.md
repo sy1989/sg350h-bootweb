@@ -1,4 +1,31 @@
-# SG350H 免 TTL 安装（kexec 诊断内核）
+# SG350H 免 TTL 安装
+
+> **2026-12-03 结论：kexec 路线作废，用 `mtdblkwrite`（本目录）。**
+>
+> 查 ZWRT 源码 `target/linux/generic/config-7.3` 发现 `# CONFIG_KEXEC is not set`、
+> `# CONFIG_KEXEC_FILE is not set` —— 设备上 kallsyms 那两处命中的是假阳性，kexec 两条
+> syscall 都不可用。同时 `CONFIG_MTD_BLOCK=y`，`/dev/mtdblock0..7` 全在，而 `mtdblock`
+> 的 `erase_write()` 不查 `MTD_WRITEABLE`（DTB 的 `read-only` 只拦 `mtdchar` 的 O_RDWR），
+> 所以从 ZWRT 里直接整块擦写是可行的，不需要换内核。
+>
+> 下面 kexec / fdtpatch 的内容保留作背景（F7005 那套的对照），**不要再执行**。
+
+## mtdblkwrite（现行方案）
+
+```
+mtdblkwrite blank <mtdN> <offset> <len> [bs]             # 只读：检查是否全 0xFF
+mtdblkwrite probe <mtdblockN> <mtdN> <offset> [bs]       # 零变化探针：原样擦写回
+mtdblkwrite write <mtdblockN> <mtdN> <offset> <file> [bs]# 写入并回读逐字节校验
+```
+
+- 目标区非空白时拒绝写入（`-f` 强制），probe 同理；
+- 每次写完 `fsync` + `close`（`mtdblock_release` 会刷 cache）+ `sync`，再从 `/dev/mtdN`
+  （只读通道，走 `mtd_read`，绕过 mtdblock cache）回读逐字节比较；
+- 静态 aarch64 musl，38 KB，`zig cc -target aarch64-linux-musl -static`（`build.sh`）。
+
+---
+
+# 历史方案：kexec 诊断内核
 
 ZWRT / 原厂的 `/dev/mtd0`(boot) 与 `/dev/mtd3`(others) 都由 DTB 标了 `read-only`，内核里
 `fw_setenv`、`mtd write`、`dd` 全部 -EPERM。这里换一个思路：**不改 flash 里的 DTB，只在
