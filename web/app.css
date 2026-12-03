@@ -62,7 +62,7 @@ aside select{width:100%;padding:8px 10px;background:var(--panel-2);color:inherit
 .chk.dim{opacity:.5;color:var(--muted)}
 #viewTools details{border-top:1px solid var(--border);padding-top:12px;margin-top:14px}
 #viewTools details:first-of-type{border-top:0;margin-top:0;padding-top:0}
-#viewTools summary{cursor:pointer;color:var(--muted);font-size:.86rem}
+details summary{cursor:pointer;color:var(--muted);font-size:.86rem}
 #viewTools .row{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-top:10px}
 #viewTools .row button{margin:0}
 #viewTools input[type=file]{margin-top:8px;font-size:.82rem}
