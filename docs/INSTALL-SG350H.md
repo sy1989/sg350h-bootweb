@@ -220,25 +220,51 @@ CRC 结论；改完点「写入 bootcmd」。同一页「高级模式」里的 b
 横幅和「补上启动命令」按钮，点一下会读回设备上的当前值、拼成 `nand read 0x93000000 0x4300000 0x80000;
 bootm 0x93000000; <原命令>`，确认后写入（读长度是旧的 0x40000 也算「缺命令」，会一起改成 0x80000）——否则下次开机跑的是原厂 `zxboot`，页面再也回不来。
 
-## 在 ZWRT 系统里写（SSH + mtd-utils）
+## 在 ZWRT 系统里写（SSH）
 
 刷过一次之后，重装/升级不必再接 TTL：ZWRT 起来后用 SSH 按物理偏移写这 4 个块即可。
 
 要写的位置是 `others` 分区尾部：`others` 是 6 MiB @0x4200000，bootweb 在 **+0x100000**（物理 0x4300000）。
-`others` 头部 +0 是 BootImageNum tag、+0x580000 是 ZXICVID，所以**不能整分区 `mtd write`**，只能按偏移擦写。
+`others` 头部 +0 是 BootImageNum tag、+0x580000 是 ZXICVID，所以**不能整分区写**，只能按偏移擦写。
+
+### 路线 A：自带的 `mtd`（不用装任何东西）
+
+`mtd` 在 `DEFAULT_PACKAGES` 里，每台 ZWRT 都有 `/sbin/mtd`。它支持按分区偏移写、写前自动擦块：
 
 ```
 cat /proc/mtd                          # 记下 others 的编号，下文按 mtd3 写（以 /proc/mtd 为准）
 cat /sys/class/mtd/mtd3/erasesize      # 必须是 0x20000
-cat /sys/class/mtd/mtd3/flags          # 没有 writable 就先 flash_unlock /dev/mtd3
-
 scp bootweb-sg350h.img root@<设备IP>:/tmp/
+
+mtd -p 0x100000 write /tmp/bootweb-sg350h.img mtd3
+
+dd if=/dev/mtd3 bs=2048 skip=512 count=256 2>/dev/null | sha256sum
+sha256sum /tmp/bootweb-sg350h.img      # 两个值必须一样
+```
+
+`0x100000/2048 = 512` 页、`0x80000/2048 = 256` 页；`/dev/mtdN` 读到的是纯数据区（OOB 走 `/dev/mtdN_oob`），
+所以能直接和文件比 sha256。
+
+⚠️ **`-p` 这条分支的坏块检查有缺陷**（`package/system/mtd/src/mtd.c`）：擦除用的是 `e + part_offset`
+（正确），但坏块判断 `mtd_block_is_bad(fd, e)` 用的是**分区内相对偏移** `e`，从 0 开始。所以 `-p 0x100000`
+时它查的是 mtd3 最前面几块，不是真正要写的这 4 块。目标区里若有坏块，它不会跳过，而是写到坏块上报错/写不全。
+因此这条路线的前提是 **0x4300000 起 4 块全好**（页面自检的 `window` 项查的就是这个），写完必须用上面的 `dd`
+比 sha256；对不上就走路线 B 或 TTL。想省心可以直接用页面「bootweb 自升级」，它自己按好块顺序写并回读校验。
+
+### 路线 B：mtd-utils（`opkg install nand-utils`）
+
+包名**不是** `mtd-utils`：ZWRT 的 `package/utils/mtd-utils`（2.3.0）只导出两个子包，`flash_erase`/`nandwrite`/
+`nanddump`/`nandtest`/`mtdinfo` 都在 `nand-utils` 里：
+
+```
+opkg update && opkg install nand-utils
+which flash_erase nandwrite nanddump
 
 flash_erase /dev/mtd3 8 4              # 0x100000 / 0x20000 = 8；擦 4 块 = 512 KiB
 nandwrite -p -s 0x100000 /dev/mtd3 /tmp/bootweb-sg350h.img
 
 nanddump -o -s 0x100000 -l 0x80000 /dev/mtd3 | sha256sum
-sha256sum /tmp/bootweb-sg350h.img       # 两个值必须一样
+sha256sum /tmp/bootweb-sg350h.img
 ```
 
 - `-o`（omap）让 `nanddump` 丢掉 OOB，输出才和文件逐字节可比；不带它每 2048 字节会多出 64/128 字节。
@@ -246,6 +272,9 @@ sha256sum /tmp/bootweb-sg350h.img       # 两个值必须一样
 - 只擦 4 块：镜像本身就固定 512 KiB（`mk_sg350h_img.py` 打印 `nand write length: 0x80000`）。
 - 别用 `mtd erase others` / `mtd write ... others`：那会从 0x4200000 开始，把 BootImageNum tag 一起抹掉。
 
+`nand-utils` 装不上（没有 opkg 源 / 设备没网）时有三条退路：改走上面的路线 A；在 ZWRT 源码里
+`make package/utils/mtd-utils/compile V=s` 把二进制 scp 过去；或回 U-Boot 用 `nand erase`/`nand write`，
+那条路完全不依赖 Linux 侧工具。
 改 ZWRT 的 bootcmd（**保留后半段原命令一个字都不动**）：
 
 ```
