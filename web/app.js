@@ -30,6 +30,9 @@ function showView(v){view=v;
 $('restoreSel').classList.toggle('hidden',!isSG()||v!=='parts');
 $('viewWhole').classList.toggle('hidden',!isSG()||v!=='whole');
 $('viewTools').classList.toggle('hidden',!isSG()||v!=='tools');
+/* The partition list belongs to the partition page only: the other two pages
+ * are not addressed by it. */
+$('sideTable').classList.toggle('hidden',v!=='parts');
 $('vParts').classList.toggle('on',v==='parts');$('vWhole').classList.toggle('on',v==='whole');$('vTools').classList.toggle('on',v==='tools');
 if(v==='tools')loadBootcmd();}
 $('vParts').onclick=()=>showView('parts');$('vWhole').onclick=()=>showView('whole');$('vTools').onclick=()=>showView('tools');
@@ -76,7 +79,9 @@ return t?t.partitions:((state&&state.partitions)||[]);};
  * system slot plus the UBI rebuild is the whole story, everything else only
  * shows up behind 高级模式. */
 const showAll=()=>tableNow()==='stock'||advanced;
-const visibleParts=()=>showAll()?tableParts():tableParts().filter(p=>p.name==='kernel1');
+/* env is not a card: it is boot's 512 KiB tail and its whole-block read/write
+ * lives on the bootweb/env page. */
+const visibleParts=()=>(showAll()?tableParts():tableParts().filter(p=>p.name==='kernel1')).filter(p=>p.name!=='env');
 function fillTableSel(){const s=$('ptable'),cur=tableId;while(s.firstChild)s.removeChild(s.firstChild);
 const o=document.createElement('option');o.value='';o.textContent='跟随设备当前布局';s.appendChild(o);
 for(const t of tables||[]){const x=document.createElement('option');x.value=t.id;
@@ -90,7 +95,7 @@ const stock=tables&&tables.find(t=>t.id==='stock'),parts=stock?stock.partitions:
 AStock.forEach((name,i)=>{const p=name==='whole'?{size:0x10000000,offset:0}:parts.find(x=>x.name===name);if(!p)return;
 const row=document.createElement('label'),t=document.createElement('span');
 row.textContent='mtd'+i+' · '+(L10[name]||name)+'  ';
-t.textContent=(p.size/1048576).toFixed(1)+' MiB @ '+hex(p.offset)+(i===0?' · 整片视图':i===1?' · U-Boot 默认跳过':'');
+t.textContent=(p.size/1048576).toFixed(1)+' MiB @ '+hex(p.offset)+(i===0?' · 整片视图':i===1?' · 默认跳过（U-Boot+env）':'');
 t.className='hint';row.appendChild(t);box.appendChild(row);});}
 /* Partitions the operator must unlock first. Only "boot" is left: it holds the
  * U-Boot code (0x0..0x180000) that the device refuses in every configuration,
@@ -148,14 +153,7 @@ for(const [v,t] of [['','自动判别'],['padbad','padbad 绝对偏移'],['skipb
 row.append(file,mode,btn);bar.className='pbar';bar.max=100;bar.value=0;bar.hidden=true;
 st.className='pst hint';el.append(ph,note,row,bar,st);
 const c={p,el,pick,file,mode,btn,note,bar,st};note.textContent=lock?'受保护：'+lockWhy(p)+'。点击卡片解锁（会再确认一次）。':'';
-if(p.name==='env'){
- /* env is not a flash target: one variable (bootcmd) is edited in place and
-  * every other vendor variable is preserved. Whole-dump restore still covers
-  * the block when the operator ticks it. */
- const edit=document.createElement('button');edit.type='button';edit.textContent='编辑 bootcmd';edit.onclick=openEnv;
- row.textContent='';row.append(edit);c.btn=edit;
- note.textContent=lock?'受保护：'+lockWhy(p)+'。解锁后可在「bootweb 与 bootcmd」页改 bootcmd。':'env 不按镜像刷写：改 bootcmd 在左侧「bootweb 与 bootcmd」页，其他变量保留。';
-} else if(lock){file.disabled=mode.disabled=true;btn.textContent='解锁';btn.onclick=()=>unlock(p);
+if(lock){file.disabled=mode.disabled=true;btn.textContent='解锁';btn.onclick=()=>unlock(p);
  el.onclick=e=>{if(e.target!==btn&&e.target!==pick)unlock(p);};}
 else{btn.textContent='刷写';file.onchange=()=>cardPick(c);mode.onchange=()=>{c.modeTouched=!!mode.value;cardPick(c);};btn.onclick=()=>writeCard(c);}
 if(p.name==='others'&&!lock){
@@ -186,7 +184,7 @@ const head='识别为整片备份（'+(whole.oob?'带 OOB，每页 '+whole.strid
  * will land on 0x4300000 are at 0x4300000 in the file. Same check as the
  * "others" card: an empty window means this restore erases bootweb. */
 const r=await bootwebScan(f,BOOTWEB_AT,whole.oob?whole.stride:geom().page);
-if(r==='blank'){$('wsum').textContent=head+'bootweb 窗口（0x4300000–0x4700000）是空的：写完 bootweb 就没了，重启回不到本页，结束后到「bootweb 与 bootcmd」页重刷。';
+if(r==='blank'){$('wsum').textContent=head+'bootweb 窗口（0x4300000–0x4700000）是空的：写完 bootweb 就没了，重启回不到本页，结束后到「bootweb 与 env」页重刷。';
  $('wbwLine').hidden=false;
  log('检查整片备份：bootweb 窗口无内容，写完会清掉 bootweb');}
 else $('wsum').textContent=head+'点「一键刷写整片」按原厂表顺序写回。';
@@ -216,7 +214,7 @@ const bootcmdMissing=()=>!!(state&&state.bootcmd&&state.bootcmd.checked&&!state.
  * the next power-on has nothing to load, and a bootcmd still pointing at
  * 0x4300000 stops the unit dead. So: say it, point at the bootweb upgrade
  * section, and offer the bootcmd restore in the same operation. */
-const BOOTWEB_WIN=0x400000, BOOTWEB_AT=0x4300000;
+const BOOTWEB_WIN=0x400000, BOOTWEB_AT=0x4300000, ENV_SIZE=0x80000;
 /* rel is the window's byte offset inside the image: 0x100000 for a
  * partition-sized dump, 0x4300000 for a whole-flash dump (absolute offsets). */
 async function bootwebScan(file,rel,stride){const g=geom(),w=BWCore.windowSlice(rel,stride,g.page,file.size,BOOTWEB_WIN);
@@ -228,8 +226,8 @@ const g=geom(),k=c.kind||{},mode=c.mode.value||k.mode;
 const stride=(mode==='oob'&&k.stride)?k.stride:g.page;
 let r='touch';try{r=await bootwebScan(file,BOOTWEB_AT-c.p.offset,stride);}catch(e){return 'touch';}
 const was=c.bwBlank;c.bwBlank=r==='blank';c.bw.hidden=!c.bwBlank;
-if(c.bwBlank){c.bwLine.textContent='镜像在 bootweb 窗口（0x4300000–0x4700000）里没有内容：刷写会把 bootweb 刷掉。本页不受影响（服务跑在 RAM 里），重启后回不到这里，到左侧「bootweb 与 bootcmd」页重刷一次即可。';
- if(!was)log('检查 '+c.p.name+'：bootweb 窗口（0x4300000–0x4700000）无内容——写入会清掉 bootweb，可在「bootweb 与 bootcmd」页重刷，或勾选「同时恢复 bootcmd」');}
+if(c.bwBlank){c.bwLine.textContent='镜像在 bootweb 窗口（0x4300000–0x4700000）里没有内容：刷写会把 bootweb 刷掉。本页不受影响（服务跑在 RAM 里），重启后回不到这里，到左侧「bootweb 与 env」页重刷一次即可。';
+ if(!was)log('检查 '+c.p.name+'：bootweb 窗口（0x4300000–0x4700000）无内容——写入会清掉 bootweb，可在「bootweb 与 env」页重刷，或勾选「同时恢复 bootcmd」');}
 return r;}
 /* The value "恢复 bootcmd" writes: the current command with the bootweb chain
  * cut out, or the table's own system command when nothing is left. The read and
@@ -257,7 +255,7 @@ c.bwBlank=r==='blank';if(c.bw)c.bw.hidden=!c.bwBlank;
 if(r!=='blank')return false;
 const want=!!(c.bwBox&&c.bwBox.checked);
 const text=want?(await systemBootcmd()).text:'';
-if(!confirm('检查：'+c.p.name+' 镜像在 bootweb 窗口（0x4300000–0x4700000）里没有内容。\n\n写入会擦掉 bootweb。本页仍能继续操作（服务在 RAM 里运行），但重启后回不到这里：到左侧「bootweb 与 bootcmd」页重刷一次即可。\n\n'+
+if(!confirm('检查：'+c.p.name+' 镜像在 bootweb 窗口（0x4300000–0x4700000）里没有内容。\n\n写入会擦掉 bootweb。本页仍能继续操作（服务在 RAM 里运行），但重启后回不到这里：到左侧「bootweb 与 env」页重刷一次即可。\n\n'+
  (want?('已勾选「恢复 bootcmd」：写入后把 bootcmd 改成\n'+text+'\n重启直接启动系统，不再回到本页。')
      :'未勾选「恢复 bootcmd」：bootcmd 保持原样，重启会去加载空的 0x4300000——必须先重刷 bootweb。')+
  '\n\n确认写入？'))throw Error('已取消：未写入任何块');
@@ -269,7 +267,7 @@ $('cards').classList.toggle('hidden',!cards.length);
 $('bulkRow').classList.toggle('hidden',!all||!cards.length);
 $('cardHint').classList.toggle('hidden',!all);
 $('restoreWholeBtn').disabled=sending||!rIdle||!whole;
-$('wholeNote').textContent=whole?'已识别：按分区顺序写回 '+(tableParts().length-1)+' 个分区':'选好文件后按钮才可用';
+$('wholeNote').textContent=whole?'已识别：按原厂表顺序写回（boot 分区默认跳过）':'选好文件后按钮才可用';
 $('unlockAll').disabled=sending||!isSG()||!cards.some(c=>c.el.classList.contains('locked'));
 $('restoreAll').disabled=sending||!rIdle||!picked.length;
 $('bulkNote').textContent=picked.length?'已勾选 '+picked.length+' 个分区':'勾选分区后可一键恢复';
@@ -289,11 +287,11 @@ if(!canUboot)$('includeUboot').checked=false;
 $('ubootLine').classList.toggle('dim',!canUboot);
 $('side').classList.toggle('hidden',!isSG());$('shell').classList.toggle('single',!isSG());
 $('bootcmdWrite').disabled=sending||!state||!state.can_env;
+const ef=$('envfile').files[0];$('envWrite').disabled=sending||!state||!state.can_env||!ef||ef.size!==ENV_SIZE;
 $('ubiBox').classList.toggle('hidden',!ubiVisible());$('ubiReset').disabled=sending||!state||!state.can_ubi||!rIdle;
 if(!all&&ubiVisible())$('ubiBox').open=true;
 $('ubiNote').textContent=ubiVisible()&&state&&!state.can_ubi?'当前构建不能写（RAM 版），请用 --vendor-write 版本':(state&&state.ubi_skipped?'上次跳过 '+state.ubi_skipped+' 个坏块':'');
 for(const c of cards){const lock=c.el.classList.contains('locked');
- if(c.p.name==='env'){c.btn.disabled=sending||!state||!state.can_env;continue;}
  c.btn.disabled=sending||!rIdle||(!lock&&!c.file.files[0]);}}
 function render(v){const changed=!state||state.state!==v.state;state=v;token=v.token;if(v.upload_capacity)maxUpload=v.upload_capacity;document.title=model()+' 恢复';$('title').textContent=model()+' 轻量恢复';$('boardName').textContent=model();$('notice').textContent=v.notice;$('notice').hidden=!v.notice;
 if(isSG()&&!tables&&!tableTried)loadTables().then(()=>{drawParts(true);detectWhole();});
@@ -463,23 +461,24 @@ try{for(let i=0;i<parts.length;i++){const c=parts[i];cur=c;
 catch(e){cardProg(cur,0,'失败：'+e.message);log('一键恢复停止：'+e.message+'（已完成的保持，未开始的未动）');}
 sending=false;buttons();refresh();}
 $('restoreAll').onclick=restoreAll;$('unlockAll').onclick=unlockAll;
-/* Whole dump = the vendor table written in offset order. `env` is skipped
- * because the `boot` span already covers its 512 KiB tail, and the U-Boot code
- * region simply yields no slices. The bootweb window is checked first: this is
- * the one operation that always rewrites it, so the operator learns before the
- * first erase, not after the last one. */
-/* Slice list for the whole-flash page: always the VENDOR table, `env` folded
- * into boot's tail (never a separate write), and the U-Boot code region added
- * back as a protected hole UNLESS this build unlocked it and the operator
- * ticked "include U-Boot". On a default build the device refuses 0x0–0x180000
- * anyway, so the page excludes it too. */
+/* Whole dump = the vendor table written in offset order. `env` is never a
+ * separate write (it is boot's tail), and by default the whole boot partition
+ * yields no slices at all. The bootweb window is checked first: this is the one
+ * operation that always rewrites it, so the operator learns before the first
+ * erase, not after the last one. */
+/* Slice list for the whole-flash page: always the VENDOR table, `env` never a
+ * separate write, and the WHOLE boot partition (0x0..0x200000: U-Boot code
+ * 0x0..0x180000 + env 0x180000..0x200000) added back as one protected hole
+ * UNLESS this build unlocked it and the operator ticked "include boot". env is
+ * per-device data (MAC, mtdparts, bootcmd) and has its own read/write page, so
+ * a whole dump no longer rewrites it by default. */
 function wholeSliceParts(){const stock=tables&&tables.find(t=>t.id==='stock');
 const src=stock?stock.partitions:tableParts();
 const withUboot=!!(state&&state.can_uboot_write)&&$('includeUboot').checked;
 return src.filter(p=>p.name!=='env').map(p=>{
  if(p.name!=='boot'||withUboot)return p;
  const pr=(p.protected||[]).slice();
- if(!pr.some(r=>r.offset===0&&r.size>=0x180000))pr.push({offset:0,size:0x180000});
+ if(!pr.some(r=>r.offset===0&&r.size>=0x200000))pr.push({offset:0,size:0x200000});
  return Object.assign({},p,{protected:pr});});}
 async function restoreWholeAll(){const file=$('rfile').files[0];
 if(!wholeVisible())return log('整片写只适用于 SG350H');
@@ -490,8 +489,8 @@ const prefix='stock/';
 const blank=(await bootwebScan(file,BOOTWEB_AT,whole.oob?whole.stride:geom().page))==='blank';
 $('wbwLine').hidden=!blank;
 const want=blank&&$('wbw').checked;
-if(!confirm('一键刷写整片：按原厂表写回 '+list.length+' 个分区，U-Boot 代码区'+(withUboot?'一并写入（已勾选解锁）':'除外')+'。会覆盖 kernel0/kernel1/usercfg…plugin、parameter tags 与 VID 校准块（每机不同），env 按 boot 尾部写回。'+
- (blank?'\n\n备份里 bootweb 窗口是空的：写完 bootweb 就没了，重启回不到本页——结束后到「bootweb 与 bootcmd」页重刷。'+(want?'\n已勾选同时恢复 bootcmd。':'\n未勾选：若 bootcmd 指向 0x4300000，重启前必须先重刷 bootweb。'):'')+
+if(!confirm('一键刷写整片：按原厂表写回 '+list.length+' 个分区，boot 分区（0x0–0x200000：U-Boot 代码 + env）'+(withUboot?'一并写入（已勾选解锁）':'除外，env 不写')+'。会覆盖 kernel0/kernel1/usercfg…plugin、parameter tags 与 VID 校准块（每机不同）。'+
+ (blank?'\n\n备份里 bootweb 窗口是空的：写完 bootweb 就没了，重启回不到本页——结束后到「bootweb 与 env」页重刷。'+(want?'\n已勾选同时恢复 bootcmd。':'\n未勾选：若 bootcmd 指向 0x4300000，重启前必须先重刷 bootweb。'):'')+
  '\n\n任一分区失败即停止，不回滚。确认继续？'))return;
 sending=true;buttons();
 try{let done=0;
@@ -502,7 +501,7 @@ for(let i=0;i<list.length;i++){const p=list[i],c=cards.find(x=>x.p.name===p.name
  cardProg(c,0,'等待写入');
  await runPlan(plan,file,prefix,c);
  done++;log('已完成 '+p.name+'（'+(i+1)+'/'+list.length+'）');}
- log('整片写结束：'+done+'/'+list.length+' 个分区。'+(blank?'bootweb 已不在，重启前到「bootweb 与 bootcmd」页重刷。':''));
+ log('整片写结束：'+done+'/'+list.length+' 个分区。'+(blank?'bootweb 已不在，重启前到「bootweb 与 env」页重刷。':''));
  if(want)await restoreBootcmd();}
 catch(e){log('整片写停止：'+e.message+'（已完成的保持，未开始的未动）');}
 sending=false;buttons();refresh();}
@@ -517,9 +516,21 @@ try{const r=await fetch('/api/bootcmd',{cache:'no-store'});const v=await r.json(
  $('envInfo').textContent='env 块 '+hex(v.offset)+' · '+(v.size/1024)+' KiB · 4 字节 CRC 覆盖整块 · '+(v.crc_ok?'CRC 正常':'CRC 异常')+
   (e.ethaddr?' · MAC '+e.ethaddr:'')+' — 只有 bootcmd 会被替换，其余变量逐字节保留。';}
 catch(e){$('bootcmdNote').textContent='读取失败：'+e.message;$('bootcmdNote').className='hint bad';}}
-/* The env card's button no longer opens an inline editor: it takes the
- * operator to the page that owns bootcmd. */
-function openEnv(){showView('tools');loadBootcmd();}
+/* The env block is raw bytes, not a flash target the card list can write: a
+ * 512 KiB block dump goes through the ordinary restore path with padbad, and
+ * bootcmd keeps its own single-variable path above. */
+$('envfile').onchange=()=>{const f=$('envfile').files[0];
+$('envNote').textContent=f?f.name+' · '+f.size+' 字节'+(f.size===ENV_SIZE?'':'（必须整块 '+ENV_SIZE+' 字节）'):'';
+$('envWrite').disabled=sending||!f||f.size!==ENV_SIZE;};
+$('envRead').onclick=loadBootcmd;
+$('envWrite').onclick=async()=>{const f=$('envfile').files[0];if(!f||f.size!==ENV_SIZE)return log('env 镜像必须整块 512 KiB');
+if(!confirm('写入 env 块（0x180000–0x200000，512 KiB）？\n\n整块按镜像覆盖：bootcmd、MAC、mtdparts 都变成镜像里的值，用别的机器的备份会把 MAC 一起改掉。\n\n确认写入？'))return;
+sending=true;buttons();
+try{const v=await uploadSlice('/api/upload/restore/env/padbad',f);const d=await confirmSlice(v);
+if(d&&d.state!=='success')throw Error(d.error||('状态 '+d.state));
+log('env 块已整块写入并回读校验');await loadBootcmd();}
+catch(e){log('env 块写入失败：'+e.message);}
+sending=false;buttons();refresh();};
 $('bootcmdRead').onclick=loadBootcmd;
 /* One write path for both buttons: validate, confirm with the exact text, then
  * let the device rewrite the single variable and read the block back. */
@@ -586,4 +597,4 @@ $('cancel').onclick=async()=>{try{$('board').value='';$('agree').checked=false;r
 $('boot').onclick=async()=>{if(!confirm('确认退出恢复模式，继续启动设备上已安装的系统？'))return;try{await post('/api/boot');log('已请求启动系统：本页将失去连接');}catch(e){log(e.message);}};
 $('reboot').onclick=async()=>{if(!confirm('确认重启？重启后须检查系统与 U-Boot，才算完成升级验证。'))return;try{await post('/api/reboot');log('已请求重启');}catch(e){log(e.message);}};
 let timer=null;function schedule(){clearTimeout(timer);const busy=sending||(state&&state.state==='writing');timer=setTimeout(()=>{if(!document.hidden)refresh();schedule();},busy?4000:1500);}
-refresh();schedule();document.addEventListener('visibilitychange',()=>{if(!document.hidden)refresh();});
+showView(view);refresh();schedule();document.addEventListener('visibilitychange',()=>{if(!document.hidden)refresh();});

@@ -76,9 +76,9 @@ python tools/mk_sg350h_img.py            # -> out/bootweb-sg350h.img
 \* 「可写」指校验层不阻止。写版固件（`--vendor-write`）已通过发现式擦写路径实现这些分区的裸分区恢复、bootcmd 编辑与重建 UBI；只读版（`--vendor-ram`）只做校验与读。
 
 页面恢复时这些范围是**按分区**发布给浏览器的（`/api/state` 的 `partitions[].writable` 与
-`protected`）：整片 dump 被切成 ≤16 MiB 的片，`boot` 只会排它尾部 512 KiB（即 `env`），
+`protected`）：整片 dump 被切成 ≤16 MiB 的片，`boot` 默认整段跳过（U-Boot 代码 + env），
 `others` 整段 6 MiB 都可写，包括 0x4300000 处的 bootweb（页面在选文件时会检查这 4 MiB：没有内容就提示会刷掉 bootweb、
-提示到「bootweb 与 bootcmd」页重刷，并可选同时恢复 bootcmd）。只有含 U-Boot 代码区的请求在擦除前被拒绝，
+提示到「bootweb 与 env」页重刷，并可选同时恢复 bootcmd）。只有含 U-Boot 代码区的请求在擦除前被拒绝，
 不会写一半再失败。
 
 每张分区卡片带 mtd 编号与勾选框：灰显分区的「解锁」和「一键解锁（不勾选）」
@@ -87,8 +87,8 @@ python tools/mk_sg350h_img.py            # -> out/bootweb-sg350h.img
 
 「整片写」是左栏独立的一页，固定按**原厂分区表**切片，与当前选中的表无关：分区按原厂 DTB 顺序列出并标
 `mtd0`（整片视图）~`mtd14`（GN25L95_datas），编号取自 `src/fdt.c:366` 的校验表，不是内部表行号；
-env 是 boot 尾部子区、不单独占 mtd，随 boot 写入。默认跳过 U-Boot 代码区（0x0..0x180000）；
-「同时写入 U-Boot 代码区」勾选框仅在固件报 `can_uboot_write=true` 时可用，否则灰色禁用——勾选才把这段一起写。
+env 是 boot 尾部子区、不单独占 mtd，也不随整片写：整块读写在「bootweb 与 env」页。默认跳过整个 boot 分区（0x0..0x200000，含 U-Boot 代码与 env）；
+「同时写入 boot 分区」勾选框仅在固件报 `can_uboot_write=true` 时可用，否则灰色禁用——勾选才把这段一起写。
 
 需要真正解锁 U-Boot 代码区的人自行编译（放开后才会在 `/api/state` 报告 `can_uboot_write`）：
 
@@ -162,8 +162,8 @@ saveenv
 - env 为单副本 512 KiB（0x180000 起，CRC 覆盖整块）；写坏只会打印
   `*** Warning - bad CRC, using default environment` 后继续启动，不会变砖。
 
-也可以直接在页面上改（写版固件）：`env` 卡片点「编辑 bootcmd」，文本框里就是当前值，旁边显示这一块的
-CRC 结论；改完点「写入 bootcmd」。设备只替换 `bootcmd` 一个变量，`ethaddr`、`mtdparts` 等厂商变量逐字节
+也可以直接在页面上改（写版固件）：左栏「bootweb 与 env」页的 bootcmd 段，文本框里就是当前值，下面显示这一块的
+CRC 结论；改完点「写入 bootcmd」。同一页的 bootenv 段可整块读写 512 KiB env 镜像（写入后回读校验）。设备只替换 `bootcmd` 一个变量，`ethaddr`、`mtdparts` 等厂商变量逐字节
 保留，整块 CRC 重算后回读校验。**CRC 本来就不对的块会拒绝写入**——先整块恢复 `env`，不要在坏块上叠写。
 串口 `setenv` 仍然是最后的兜底。
 

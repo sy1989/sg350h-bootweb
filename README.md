@@ -134,7 +134,9 @@ SPI-NAND（`spi-nand0`，2 KiB 页 / 128 KiB 块 / 256 MiB / OOB 128 B）与并�
 
 ## 写入与恢复（写版固件）
 
-页面左栏两个页：**分区刷写**（默认）与 **bootweb 与 bootcmd**，是同一文档的显示切换，切回来时文件选择、日志都还在。左栏顶部切换三张表：跟随设备 / 原厂 14 分区 / ZWRT 7 分区。`GET /api/layouts` 一次取回两张表。
+页面左栏三个页：**分区刷写**（默认）、**整片写**、**bootweb 与 env**，是同一文档的显示切换，切回来时文件选择、日志都还在。分区表下拉与分区列表只属于「分区刷写」页——另外两页不按它寻址。左栏顶部切换三张表：跟随设备 / 原厂 14 分区 / ZWRT 7 分区。`GET /api/layouts` 一次取回两张表。
+
+「分区刷写」只列真实分区：`env` 是 `boot` 尾部的 512 KiB 子区，不作为卡片出现，它的读取与整块写入都在「bootweb 与 env」页（bootcmd 单变量编辑也在那里）。
 
 ### 裸分区恢复
 
@@ -162,7 +164,7 @@ SPI-NAND（`spi-nand0`，2 KiB 页 / 128 KiB 块 / 256 MiB / OOB 128 B）与并�
 
 ### 整片写（独立页）
 
-256 MiB 的整片 pad dump 和 页数×(2048+OOB) 的 pad+OOB dump 不用手动切：左栏「整片写」页按文件长度认出整片，用 `/api/state` 的几何加**原厂分区表**切成每片 ≤16 MiB 的请求，按分区偏移升序「一键刷写」。offset 只有按原厂表解释才指对东西——页面固定按原厂表切片，与左栏当前选的表无关；分区按原厂 DTB 顺序列出并标 `mtd0`（整片视图）~`mtd14`（GN25L95_datas），env 是 boot 子区、不单独占 mtd。默认**不写 U-Boot 代码区**（`0x0..0x180000`）；只有用 `--allow-uboot-write` 构建的固件才在 `/api/state` 报 `can_uboot_write=true`，此时「同时写入 U-Boot 代码区」勾选框可用，勾上才把这段一起写入，未放开的构建该框灰色禁用。页面把每个分区减去保护区后的块区间排进计划：同一块只写一次（`env` 被 `boot` 尾部覆盖时自动跳过），任一分区失败立即停止，已完成的保持、后面的不动。整段包含保护区的请求（老接口、手工拼的 URL）在第一次擦除前被拒绝。
+256 MiB 的整片 pad dump 和 页数×(2048+OOB) 的 pad+OOB dump 不用手动切：左栏「整片写」页按文件长度认出整片，用 `/api/state` 的几何加**原厂分区表**切成每片 ≤16 MiB 的请求，按分区偏移升序「一键刷写」。offset 只有按原厂表解释才指对东西——页面固定按原厂表切片，与左栏当前选的表无关；分区按原厂 DTB 顺序列出并标 `mtd0`（整片视图）~`mtd14`（GN25L95_datas），env 是 boot 子区、不单独占 mtd。默认**整段跳过 boot 分区**（`0x0..0x200000`：U-Boot 代码 `0x0..0x180000` + env `0x180000..0x200000`）——env 是每机数据（MAC、mtdparts、bootcmd），整块读写放在「bootweb 与 env」页，不随整片写；只有用 `--allow-uboot-write` 构建的固件才在 `/api/state` 报 `can_uboot_write=true`，此时「同时写入 boot 分区」勾选框可用，勾上才把这段一起写入，未放开的构建该框灰色禁用。页面把每个分区减去保护区后的块区间排进计划：同一块只写一次，任一分区失败立即停止，已完成的保持、后面的不动。整段包含保护区的请求（老接口、手工拼的 URL）在第一次擦除前被拒绝。
 
 ### 分区卡片：勾选、解锁、一键恢复、逐分区进度
 
@@ -196,7 +198,7 @@ Bad eraseblock 1537 at 0x00000c020000
 
 ### bootcmd 编辑器与自检
 
-`GET /api/bootcmd` → 文本框 + 本块 CRC 结论 → `POST /api/bootcmd`（纯文本 ≤1024 字节、可打印 ASCII、不允许换行）。设备端 `bw_env_set()` 读前 64 KiB 解析变量表，就地替换/追加 `bootcmd=`，其余变量（`ethaddr`、`mtdparts`、厂商项）逐字节保留，整块 CRC 重算后写回并回读；块 CRC 本来就不对、值非法、写闸未开时拒绝。这是唯一会写 `env` 的日常操作，入口在左栏「bootweb 与 bootcmd」页。
+`GET /api/bootcmd` → 文本框 + 本块 CRC 结论 → `POST /api/bootcmd`（纯文本 ≤1024 字节、可打印 ASCII、不允许换行）。设备端 `bw_env_set()` 读前 64 KiB 解析变量表，就地替换/追加 `bootcmd=`，其余变量（`ethaddr`、`mtdparts`、厂商项）逐字节保留，整块 CRC 重算后写回并回读；块 CRC 本来就不对、值非法、写闸未开时拒绝。这是唯一会写 `env` 的日常操作，入口在左栏「bootweb 与 env」页。
 
 env 是 `0x180000` 起的 512 KiB 单副本（CRC 覆盖整块、无 envver、无副本序号），原厂 15 条变量顺序为 `baudrate`、`bootargs`、`bootcmd=zxboot`、…、`stdout`。`/api/env-repair` 对两套 SG350H 布局直接拒绝：旧机型的 128 KiB 双副本修复模板不能套用到这块单副本 env 上。
 
@@ -204,7 +206,7 @@ env 是 `0x180000` 起的 512 KiB 单副本（CRC 覆盖整块、无 envver、�
 
 ### 刷写 `others` 前先看 bootweb 窗口
 
-写 `others` 就等于写 bootweb：很多人手上的 `others` 备份来自没装 bootweb 的机器，那 4 MiB 要么全 0xFF、要么全 0x00。选文件时页面从文件里精确取出将要落到 `0x4300000` 的 4 MiB（`blankBytes()` 跳过 OOB spare），全 0xFF 或全 0x00 就出警告：会刷掉 bootweb，但本页不受影响（服务从 RAM 运行），重启后回不到本页，需到「bootweb 与 bootcmd」页重刷；可选「同时恢复 bootcmd」——从当前值里剪掉 `nand read … 0x4300000` 与紧随的 `bootm 0x93000000`（两句必须一起剪），剪空了用该表默认命令（原厂 `zxboot`；ZWRT `mtd read kernel1 …; bootm …`）。判定只看将要落盘的字节，不读设备现有 flash。
+写 `others` 就等于写 bootweb：很多人手上的 `others` 备份来自没装 bootweb 的机器，那 4 MiB 要么全 0xFF、要么全 0x00。选文件时页面从文件里精确取出将要落到 `0x4300000` 的 4 MiB（`blankBytes()` 跳过 OOB spare），全 0xFF 或全 0x00 就出警告：会刷掉 bootweb，但本页不受影响（服务从 RAM 运行），重启后回不到本页，需到「bootweb 与 env」页重刷；可选「同时恢复 bootcmd」——从当前值里剪掉 `nand read … 0x4300000` 与紧随的 `bootm 0x93000000`（两句必须一起剪），剪空了用该表默认命令（原厂 `zxboot`；ZWRT `mtd read kernel1 …; bootm …`）。判定只看将要落盘的字节，不读设备现有 flash。
 
 ### 重建 UBI（仅 ZWRT 表）
 
@@ -212,7 +214,7 @@ env 是 `0x180000` 起的 512 KiB 单副本（CRC 覆盖整块、无 envver、�
 
 ### bootweb 自升级
 
-`POST /api/upgrade`：校验 uImage 头（magic/头 CRC/长度/load=ep=`0x93000000`/数据 CRC/type）→ 检查目标块都是好块 → 写入目标地址一次并整块回读 SHA256。默认目标是 `0x4300000`（bootcmd 加载的地址）；高级模式勾选框在「bootweb 与 bootcmd」页右上角，勾上才显示目标地址输入框；`POST /api/upgrade/<十进制地址>` 可选窗口内任意 128 KiB 对齐地址，下限 `0x4300000`，**上限按所选镜像动态算**（`0x4700000 − 镜像占用块数×128 KiB`），未选镜像时不显示上限，写到别处**不改变下次启动的镜像**。没有暂存副本：写失败或中途断电后目标 unusable，须 TTL + tftp 恢复（见 `docs/INSTALL-SG350H.md`）。执行放在服务主循环里，浏览器断开不中断；阶段 `upgrade` → `complete` → `upgrade-done`，失败为 `upgrade-failed`。页面「升级后自动检查并补上 bootcmd」勾选后，升级完成会读当前 bootcmd、缺启动链就自动补上（勾选即授权写 env，CRC 异常时拒写）。
+`POST /api/upgrade`：校验 uImage 头（magic/头 CRC/长度/load=ep=`0x93000000`/数据 CRC/type）→ 检查目标块都是好块 → 写入目标地址一次并整块回读 SHA256。默认目标是 `0x4300000`（bootcmd 加载的地址）；高级模式勾选框在「bootweb 与 env」页右上角，勾上才显示目标地址输入框；`POST /api/upgrade/<十进制地址>` 可选窗口内任意 128 KiB 对齐地址，下限 `0x4300000`，**上限按所选镜像动态算**（`0x4700000 − 镜像占用块数×128 KiB`），未选镜像时不显示上限，写到别处**不改变下次启动的镜像**。没有暂存副本：写失败或中途断电后目标 unusable，须 TTL + tftp 恢复（见 `docs/INSTALL-SG350H.md`）。执行放在服务主循环里，浏览器断开不中断；阶段 `upgrade` → `complete` → `upgrade-done`，失败为 `upgrade-failed`。页面「升级后自动检查并补上 bootcmd」勾选后，升级完成会读当前 bootcmd、缺启动链就自动补上（勾选即授权写 env，CRC 异常时拒写）。
 
 ## 已知限制
 

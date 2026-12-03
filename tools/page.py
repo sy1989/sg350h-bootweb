@@ -38,6 +38,8 @@ def _strip(text):
     The sources stay commented for review; the embedded copy pays for every
     byte. Only comments that START a line are touched, and code after a
     closing */ on the same line is kept, so nothing but prose can disappear.
+    Leading indentation and blank lines go too: neither is significant in JS
+    without a template literal, and our scripts use none.
     """
     out, inside = [], False
     for line in text.splitlines():
@@ -59,8 +61,8 @@ def _strip(text):
             continue
         if s.startswith("//"):
             continue
-        out.append(line)
-    return "\n".join(out)
+        out.append(line.lstrip(" "))
+    return "\n".join(x for x in out if x)
 
 
 def render():
@@ -68,7 +70,10 @@ def render():
     html = _read("index.html")
     if LINK not in html:
         raise ValueError("web/index.html lost its app.css link")
-    html = html.replace(LINK, "<style>\n" + _read("app.css") + "\n</style>")
+    # CSS comments are review notes, not content: the embedded copy pays for
+    # every byte, so they are dropped here instead of in app.css.
+    css = re.sub(r"/\*.*?\*/", "", _read("app.css"), flags=re.S)
+    html = html.replace(LINK, "<style>\n" + css + "\n</style>")
     for tag, name in zip(SCRIPTS, ("core.js", "app.js")):
         if tag not in html:
             raise ValueError(f"web/index.html lost {tag}")
