@@ -378,11 +378,17 @@ function upgAddrParse(t){t=(''+t).trim().replace(/^0[xX]/,'');
 /* Snap UP, not down: an address inside a block still erases that whole block,
  * so 0x4300001 means "the block after 0x4300000", i.e. 0x4320000. */
 function upgAddrSnap(a){return Math.ceil(a/UPG_BLOCK)*UPG_BLOCK;}
-/* Offset shown in the upgrade field, clamped and snapped, WITHOUT needing a
- * chosen image: the bootcmd chain can be edited before the file is picked. */
-function upgAddrNow(){if(!$('upgAdv').checked)return UPG_START;
- const a=upgAddrParse($('upgAddr').value);if(a===null)return UPG_START;
- return Math.max(UPG_START,Math.min(upgAddrSnap(a),UPG_END-UPG_BLOCK));}
+/* One place decides the address that is really written, plus why it differs
+ * from the box: bad hex, below the floor, above the image-bound ceiling, or
+ * off the 128 KiB boundary. */
+let addrWhy='';
+function upgAddrChk(){const a=upgAddrParse($('upgAddr').value),max=upgMaxAddr();
+ if(a===null)return[UPG_START,'不是十六进制'];
+ if(a<UPG_START)return[UPG_START,'低于下限'];
+ const s=upgAddrSnap(a),cap=max===null?UPG_END-UPG_BLOCK:max;
+ if(s>cap)return[cap,'超过上限'];
+ return[s,a%UPG_BLOCK?'未对齐':''];}
+function upgAddrNow(){return $('upgAdv').checked?upgAddrChk()[0]:UPG_START;}
 function upgMaxAddr(){const f=$('upgfile').files[0];if(!f)return null;
  const payload=f.size-UPG_HDR;if(payload<1)return null;
  const blocks=Math.ceil(payload/UPG_BLOCK);
@@ -392,29 +398,28 @@ function upgradeTarget(){
  const max=upgMaxAddr();if(max===null)return {error:'请先选择 bootweb 镜像，才能确定可写地址上限'};
  const raw=upgAddrParse($('upgAddr').value);
  if(raw===null)return {error:'地址要写成十六进制，如 4300000'};
- const addr=upgAddrSnap(raw);   /* 未对齐时向上取到下一个 128 KiB 块，擦除单位就是块 */
- if(raw<UPG_START||addr>max)return {error:'地址须在 '+hex(UPG_START)+'~'+hex(max)+' 之间（按所选镜像大小计算）'};
+ const addr=upgAddrChk()[0];   /* 未对齐向上取块、越界夹到上限，都由这里定 */
  return {path:'/api/upgrade/'+addr,addr:addr};}
 function upgAddrRefresh(){const max=upgMaxAddr();let t=max===null?'上限选好文件后计算':'上限 '+hex(max);
- if($('upgAdv').checked){const a=upgAddrParse($('upgAddr').value);
-  if(a!==null&&a%UPG_BLOCK)t+='；未对齐，按 '+hex(upgAddrSnap(a))+' 写入';}
+ if($('upgAdv').checked){const[v,why]=upgAddrChk();
+  if(why)t+='；'+why+'，按 '+hex(v)+' 写入';else if(addrWhy)t+='；'+addrWhy;}
  $('upgAddrHint').textContent=t;}
 /* Leaving the field rewrites it to the block it really targets (the 0x is a
  * fixed prefix outside the input, so only bare hex is edited here), which
  * keeps what is shown equal to what is sent. */
 function upgAddrFix(){if(!$('upgAdv').checked)return;
- const a=upgAddrParse($('upgAddr').value);
- if(a!==null){const v=Math.max(UPG_START,Math.min(upgAddrSnap(a),UPG_END-UPG_BLOCK));
-  if($('upgAddr').value.trim()!==v.toString(16))$('upgAddr').value=v.toString(16);}
+ const[v,why]=upgAddrChk();
+ addrWhy=why?why+'，已改为 '+hex(v):'';
+ if($('upgAddr').value.trim()!==v.toString(16))$('upgAddr').value=v.toString(16);
  upgAddrRefresh();buttons();}
 $('board').oninput=buttons;$('agree').onchange=buttons;
-$('upgfile').onchange=()=>{upgAddrRefresh();buttons();};
+$('upgfile').onchange=()=>{upgAddrFix();buttons();};
 /* The field is always on screen; only the advanced switch makes it editable
  * (and only then does the parenthetical about the bound mean anything). */
 $('upgAdv').onchange=()=>{const on=$('upgAdv').checked;
- if(!on)$('upgAddr').value='4300000';   /* the non-advanced target is always 0x4300000 */
+ addrWhy='';if(!on)$('upgAddr').value='4300000';   /* the non-advanced target is always 0x4300000 */
  $('upgAddrLbl').hidden=!on;$('upgAddr').disabled=!on;$('envBox').hidden=!on;upgAddrRefresh();buttons();};
-$('upgAddr').oninput=()=>{upgAddrRefresh();buttons();};$('upgAddr').onchange=upgAddrFix;
+$('upgAddr').oninput=()=>{addrWhy='';upgAddrRefresh();buttons();};$('upgAddr').onchange=upgAddrFix;
 $('ptable').onchange=()=>{tableId=$('ptable').value;showView(view);drawParts(true);detectWhole();buttons();};
 $('rpick').onclick=()=>$('rfile').click();
 $('rfile').onchange=()=>{$('wbw').checked=false;$('wbwLine').hidden=true;detectWhole();};
