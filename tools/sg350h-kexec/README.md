@@ -94,8 +94,13 @@ ssh root@$IP 'cd /tmp/kx && cat /sys/firmware/fdt > fdt.bin && ./fdtpatch fdt.bi
     --dtb=fdt-rw.dtb --command-line="console=ttyAMA0,115200 rdinit=/init" ; \
   echo rc=$? ; cat /sys/kernel/kexec_loaded'
 
-ssh root@$IP 'cd /tmp/kx && LD_LIBRARY_PATH=/tmp/kx ./kexec -s -f -e'
+ssh root@$IP 'cd /tmp/kx && LD_LIBRARY_PATH=/tmp/kx ./kexec -f -e'
 ```
+
+`-s` 是 `--kexec-file-syscall`：这台机器 `kexec_load` 与 `kexec_file_load` 都在，显式走 file
+路径，`--dtb` 才会被采用。`-l` 报 EPERM/ENOSYS 就改成 `-l --mem-min=0x88000000
+--mem-max=0x9b000000` 走传统路径。`-e` 只带 `-f`（不加 `-f` 会走 `/sbin/shutdown`，那只是普通
+重启，看着像跳转失败）。
 
 判据（串口或 ssh 断了也没关系，它会自己重启回原系统）：
 
