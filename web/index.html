@@ -3,7 +3,7 @@
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>设备恢复</title>
 <link rel="stylesheet" href="app.css">
-<div class="top"><h1 id="title">设备轻量恢复</h1><label class="adv" id="advBox" title="ZWRT 表下显示全部分区卡片"><input id="advMode" type="checkbox">高级模式</label><button id="theme" type="button" title="切换亮色/暗色">亮色</button></div>
+<div class="top"><h1 id="title">设备轻量恢复</h1><button id="theme" type="button" title="切换亮色/暗色">亮色</button></div>
 <section id="notice" class="warning" role="alert" hidden></section>
 <div class="shell" id="shell">
 <aside id="side">
@@ -18,9 +18,8 @@
 <main>
 <section><h2>设备信息</h2><pre id="device">正在连接…</pre>
 <small>本页地址 <code id="here">…</code> · 设备恢复地址 <code id="addr">…</code> · 电脑请设为同网段静态地址（如 <code id="pcip">…</code>/24），链路自动协商（100M/1G/2.5G）</small></section>
-<section id="restoreSel" class="hidden"><h2>分区刷写</h2>
-<p id="cardHint" class="hint">每分区一张卡片：选镜像 → 选模式 → 刷写，或勾选后「一键恢复」。带锁分区要先点卡片或「一键解锁」并确认。U-Boot 代码区（0x0–0x180000）始终拒绝。</p>
-<div class="bulk" id="bulkRow"><button id="unlockAll" type="button">一键解锁（不勾选）</button><button id="restoreAll" type="button" disabled>一键恢复（勾选的分区）</button><span id="bulkNote" class="hint"></span></div>
+<section id="restoreSel" class="hidden"><h2>分区刷写 <label class="adv" id="advBox" title="ZWRT 表下显示全部分区卡片"><input id="advMode" type="checkbox">高级模式</label></h2>
+<p id="cardHint" class="hint">每分区一张卡片：选镜像 → 选模式 → 刷写；带锁分区先点卡片解锁。U-Boot 代码区（0x0–0x180000）始终拒绝。</p>
 <p id="bootcmdWarn" class="warning" hidden>bootcmd 里没有加载本页的命令（<code>nand read … 0x4300000</code> → <code>bootm 0x93000000</code>）：下次开机会直接启动系统（原厂 <code>zxboot</code> 就是这样）。<button id="bootcmdFix" type="button">补上启动命令</button>把它接到原命令前面、原命令兜底，写入前确认完整内容。</p>
 <div id="cards"></div>
 <div id="ubiCard" class="pc hidden"><div class="ph"><b>重建 UBI（ubiconcat0 + ubiconcat1）</b><span id="ubiSz" class="sz"></span></div><div class="pd">擦除后写入空 UBI（等价 ubiformat + 首启重建 rootfs_data）：overlay、配置、插件全部清空且不可恢复；kernel1 的系统不受影响。</div><div class="row"><button id="ubiReset" type="button">重建 UBI</button><span id="ubiNote" class="hint"></span></div></div>
@@ -69,7 +68,7 @@ env 不在分区刷写里：改 bootcmd、整块备份/刷写 env 在「bootweb 
 <label>输入 <span id="boardName">设备型号</span> 确认板型 <input id="board" type="text" autocomplete="off" spellcheck="false"></label>
 <label><input id="agree" type="checkbox">我已阅读校验结果，确认本次更新，并已准备串口救援。</label>
 <button id="confirm" class="danger" disabled>确认写入</button></div></section>
-<section><h2>进度与日志</h2><p id="status">等待设备</p><progress id="progress" max="100" value="0"></progress><pre id="logs" aria-live="polite"></pre>
+<section id="logSec"><pre id="logs" aria-live="polite" hidden></pre>
 <small>浏览器断连不会自动重试刷写。重新打开本页只查询现有任务；写入后仍需重启验证。</small><br>
 <button id="boot" disabled>启动已安装系统</button><button id="reboot" disabled>重启</button></section>
 </main>

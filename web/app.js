@@ -47,7 +47,8 @@ const mb=n=>Math.round(n/1048576);
 const isSG=()=>state&&(state.layout==='sg350h'||state.layout==='sg350h-stock');
 const runningTable=()=>state&&state.layout==='sg350h-stock'?'stock':state&&state.layout==='sg350h'?'zwrt':'';
 const states={idle:'等待上传',receiving:'接收中',validating:'校验中',ready:'校验通过，等待明确确认',queued:'已确认，等待执行',writing:'正在擦写及读回校验',success:'写入及读回完成；尚待重启验证',failed:'任务失败，未报告成功',cancelled:'任务已取消'};
-function log(s){$('logs').textContent+=(new Date().toLocaleTimeString()+' '+s+'\n');$('logs').scrollTop=$('logs').scrollHeight;}
+const pctOf=v=>v.total?Math.round(100*v.done/v.total):0;
+function log(s){const b=$('logs');b.hidden=false;b.textContent+=(new Date().toLocaleTimeString()+' '+s+'\n');b.scrollTop=b.scrollHeight;}
 /* A compacted restore stops at the partition end when new bad blocks leave no
  * slot for the tail. Say so once, with the size and whether it was padding. */
 function warnTruncated(name,r){if(!r||!r.truncated)return;
@@ -64,8 +65,11 @@ const buildPlan=(parts,kind,whole,fileBytes)=>BWCore.plan(parts,kind,whole,geom(
   Math.min((state&&state.upload_capacity)||16*1024*1024,16*1024*1024),fileBytes);
 /* Both SG350H tables, fetched once: the left column switches between the
  * vendor 14-partition table and the ZWRT concat table without a page reload. */
-let tables=null,tableTried=false,tableId='',drawnSig='',cards=[],opened={},checked={},whole=null;
+let tables=null,tableTried=false,tableId='',drawnSig='',cards=[],opened={},whole=null;
 let envTried=false,autoKey='',lastPhase='',missLogged=false;
+/* The whole-flash page has no cards of its own on screen, so its running
+ * partition is reported on the line next to the button. */
+let wholeNow='';
 /* mtd numbers come from the vendor DTB partition order (src/fdt.c): mtd0 is
  * the whole-flash view, env is a sub-range of boot (no own mtd), and the
  * vendor labels are "parameter tags" / "plugin_data" / "GN25L95_datas".
@@ -118,14 +122,9 @@ const LOCK={boot:'含 U-Boot 代码区（0x0–0x180000），写坏只能串口�
 const lockWhy=p=>LOCK[p.name]||(!p.writable?'含受保护块':'');
 const locked=p=>!opened[p.name]&&!!lockWhy(p);
 function unlock(p){if(!confirm('危险操作：'+p.name+' 属于受保护分区。\n'+lockWhy(p)+'。\n\n解锁后设备仍会拒绝写 U-Boot 代码区（0x0–0x180000），但这段其余内容写错可能导致无法开机，只能靠串口救砖。\n\n确认解锁本次会话？'))return;
-opened[p.name]=1;checked[p.name]=false;log('已解锁 '+p.name+'（未勾选）：仅本次页面会话有效');drawParts(true);}
-/* Unlocking is a view gate, not a selection: after this the operator still has
- * to tick the partition, so a stray "unlock all" can never queue a write. */
-function unlockAll(){const list=tableParts().filter(p=>locked(p));
-if(!list.length)return log('没有需要解锁的分区');
-if(!confirm('危险操作：将解锁 '+list.length+' 个受保护分区：'+list.map(p=>p.name).join('、')+'。\n\n解锁不会勾选它们；只有勾选后「一键恢复」才会写入。设备仍会拒绝 U-Boot 代码区（0x0–0x180000）。\n\n确认解锁本次会话？'))return;
-for(const p of list){opened[p.name]=1;checked[p.name]=false;}
-log('已解锁 '+list.length+' 个分区（未勾选）');drawParts(true);}
+opened[p.name]=1;log('已解锁 '+p.name+'：仅本次页面会话有效');drawParts(true);}
+/* Unlocking is a view gate, not a selection: the card is clicked by hand and
+ * only that one partition opens for this page session. */
 async function cardPick(c){const f=c.file.files[0];
 if(!f){c.note.textContent='';c.note.className='pd';
  if(c.bw){c.bw.hidden=true;c.bwBlank=false;}buttons();return;}
@@ -147,27 +146,26 @@ const box=$('cards'),nav=$('pnav');box.textContent='';nav.textContent='';cards=[
 nav.hidden=view!=='parts'||!parts.length;
 $('pnote').textContent=id?(id===runningTable()?'与设备当前运行的分区表一致。':'与设备当前运行的表不同：写入按此表校验；两表物理重叠（kernel0=ubiconcat0，usercfg…plugin=ubiconcat1）。'):'';
 for(const p of parts){const lock=locked(p),el=document.createElement('div'),ph=document.createElement('div');
-const pick=document.createElement('input'),b=document.createElement('b'),sz=document.createElement('span');
+const b=document.createElement('b'),sz=document.createElement('span');
 const note=document.createElement('div'),row=document.createElement('div');
 const file=document.createElement('input'),mode=document.createElement('select'),btn=document.createElement('button');
-const bar=document.createElement('progress'),st=document.createElement('div');
+const prog=document.createElement('div'),bar=document.createElement('progress'),st=document.createElement('span');
 el.id='pc-'+p.name;el.className='pc'+(lock?' locked':'');
-ph.className='ph';pick.type='checkbox';pick.className='pick';pick.disabled=lock;
-pick.checked=!lock&&(checked[p.name]!==undefined?checked[p.name]:false);
-pick.setAttribute('aria-label','选择 '+p.name+' 参与一键恢复');
-pick.hidden=!showAll();   /* ticking only exists where the bulk row is */
-pick.onchange=e=>{checked[p.name]=e.target.checked;buttons();};
-pick.onclick=e=>e.stopPropagation();
+ph.className='ph';
 b.textContent=partLabel(id,p);sz.className='sz';
 sz.textContent=(p.size/1048576).toFixed(1)+' MiB @ '+hex(p.offset)+(p.raw?' · 固定偏移':'')+(lock?' · 受保护':'');
-ph.append(pick,b,sz);note.className='pd';
+ph.append(b,sz);note.className='pd';
 row.className='row';file.type='file';file.setAttribute('aria-label',p.name+' 镜像');btn.type='button';
 for(const [v,t] of [['','自动判别'],['padbad','padbad 绝对偏移'],['skipbad','skipbad 紧凑'],['oob','oob 带 spare']]){const o=document.createElement('option');o.value=v;o.textContent=t;mode.appendChild(o);}
-row.append(file,mode,btn);bar.className='pbar';bar.max=100;bar.value=0;bar.hidden=true;
-st.className='pst hint';el.append(ph,note,row,bar,st);
-const c={p,el,pick,file,mode,btn,note,bar,st};note.textContent=lock?'受保护：'+lockWhy(p)+'。点击卡片解锁（会再确认一次）。':'';
+row.append(file,mode,btn);
+/* One progress line directly under this card's write button -- bar plus what
+ * it is doing right now -- and it stays out of the way until there is
+ * something to report. */
+prog.className='prow';prog.hidden=true;bar.className='pbar';bar.max=100;bar.value=0;st.className='hint';
+prog.append(bar,st);el.append(ph,note,row,prog);
+const c={p,el,file,mode,btn,note,prow:prog,bar,st};note.textContent=lock?'受保护：'+lockWhy(p)+'。点击卡片解锁（会再确认一次）。':'';
 if(lock){file.disabled=mode.disabled=true;btn.textContent='解锁';btn.onclick=()=>unlock(p);
- el.onclick=e=>{if(e.target!==btn&&e.target!==pick)unlock(p);};}
+ el.onclick=e=>{if(e.target!==btn)unlock(p);};}
 else{btn.textContent='刷写';file.onchange=()=>cardPick(c);mode.onchange=()=>{c.modeTouched=!!mode.value;cardPick(c);};btn.onclick=()=>writeCard(c);}
 if(p.name==='others'&&!lock){
  /* The image decides whether bootweb survives, so the warning belongs on the
@@ -283,15 +281,9 @@ if(!confirm('检查：'+c.p.name+' 镜像在 bootweb 窗口（0x4300000–0x4700
 return true;}
 function buttons(){const ready=state&&state.state==='ready';const canUpg=state&&state.can_upgrade&&isSG();
 const rIdle=state&&['idle','success','failed'].includes(state.state);
-const picked=cards.filter(c=>c.pick&&c.pick.checked&&!c.pick.disabled),all=showAll();
 $('cards').classList.toggle('hidden',!cards.length);
-$('bulkRow').classList.toggle('hidden',!all||!cards.length);
-$('cardHint').classList.toggle('hidden',!all);
 $('restoreWholeBtn').disabled=sending||!rIdle||!whole;
-$('wholeNote').textContent=whole?'已识别：按原厂表顺序写回（boot 分区默认跳过）':'选好文件后按钮才可用';
-$('unlockAll').disabled=sending||!isSG()||!cards.some(c=>c.el.classList.contains('locked'));
-$('restoreAll').disabled=sending||!rIdle||!picked.length;
-$('bulkNote').textContent=picked.length?'已勾选 '+picked.length+' 个分区':'勾选分区后可一键恢复';
+$('wholeNote').textContent=wholeNow||(whole?'已识别：按原厂表顺序写回（boot 分区默认跳过）':'选好文件后按钮才可用');
 /* The package writer is locked on this board (WRITE builds), and the vendor
  * table now has the whole-dump button instead -- so those two sections are
  * only shown to the other models that still use them. */
@@ -331,9 +323,12 @@ $('here').textContent=location.host;$('pcip').textContent=pc;
 $('limit').textContent=(v.max_squashfs_package?mb(v.max_squashfs_package)+' MiB（squashfs / 预构建 UBI）':'120 MiB');
 $('device').textContent='型号：'+model()+'\n版本：'+(v.version||'未知')+'\n板型标识：'+v.board+'\n基底：'+v.base+'\n分区布局：'+v.layout+layoutNote(v)+'\n运行方式：'+v.mode+'\n环境变量：'+(!v.env||!v.env.known?'不可用':(v.env.needs_repair?'CRC 异常（不会自动修复）':'CRC 正常')+(v.env.ethaddr?' · MAC '+v.env.ethaddr:''));
 drawParts();autoCheck();
-$('status').textContent=(states[v.state]||v.state)+(v.error?'：'+v.error:'');$('status').className=v.state==='failed'?'bad':v.state==='success'?'good':'';$('progress').value=v.total?Math.round(100*v.done/v.total):0;
+/* No global status pill: every operation reports on its own line -- the
+ * partition cards on the progress line under their button, bootweb and UBI on
+ * the note next to theirs. Only failures still go to the log. */
+const line=(states[v.state]||v.state)+(v.error?'：'+v.error:'');
 if(v.result){$('summary').textContent='类型：'+v.result.kind+'\n包 SHA256：'+v.result.sha256+'\n'+v.result.writes.map(s=>s.name+'：'+s.length+' 字节 / 容量 '+s.capacity+' 字节\nSHA256 '+s.sha256).join('\n');}else $('summary').textContent='尚未取得通过校验的包';
-if(v.phase)$('status').textContent+=' · '+v.phase;if(changed)log($('status').textContent);
+if(changed&&(v.state==='failed'||v.state==='cancelled'))log(line);
 if(v.phase&&v.phase!==lastPhase){lastPhase=v.phase;
  if(v.phase==='ubi-done')log('UBI 重建完成'+(v.ubi_skipped?'，跳过 '+v.ubi_skipped+' 个坏块':'')+'：重启后 overlay 会重新创建');
  else if(v.phase==='ubi-failed')log('UBI 重建失败：'+(v.error||'见状态'));
@@ -345,8 +340,11 @@ if(changed&&v.restore){
  const r=v.restore;
  if(r.skipped)log('本分区有 '+r.skipped+' 个坏块：不擦不写，'+(r.mode==='skipbad'?'紧凑写自动跳过，数据顺延到后面的好块':'镜像在该处为 0xFF，原位跳过、其余块按原偏移写入'));
  warnTruncated(r.partition,r);}
-buttons();}
-async function refresh(){if(polling)return;polling=true;try{const r=await fetch('/api/state',{cache:'no-store'});if(!r.ok)throw Error('HTTP '+r.status);render(await r.json());}catch(e){const writing=state&&state.state==='writing';$('status').textContent=writing?'擦写进行中，连接暂时不可用（请勿断电，页面会自动重连）':'连接中断：'+e.message+'。不会自动重试写入。';$('status').className=writing?'':'bad';$('upload').disabled=$('confirm').disabled=$('reboot').disabled=true;}finally{polling=false;}}
+buttons();
+/* Last, so it wins over the availability hint buttons() just wrote. */
+if(/^upgrade/.test(v.phase))$('upgNote').textContent=v.phase==='upgrade'?'写入中 '+pctOf(v)+'%（请勿断电）':v.phase==='upgrade-done'?'已写入并回读校验':'写入失败';
+if(/^ubi/.test(v.phase))$('ubiNote').textContent=v.phase==='ubi'?'重建中 '+pctOf(v)+'%（请勿断电）':v.phase==='ubi-done'?'重建完成':'重建失败';}
+async function refresh(){if(polling)return;polling=true;try{const r=await fetch('/api/state',{cache:'no-store'});if(!r.ok)throw Error('HTTP '+r.status);render(await r.json());}catch(e){const writing=state&&state.state==='writing';$('notice').textContent=writing?'擦写进行中，连接暂时不可用（请勿断电，页面会自动重连）':'连接中断：'+e.message+'。不会自动重试写入';$('notice').hidden=false;$('upload').disabled=$('confirm').disabled=$('reboot').disabled=true;}finally{polling=false;}}
 /* Advanced upgrade target: 128 KiB aligned, whole image must fit inside the
  * 4 MiB bootweb window. The device repeats these checks; the page checks too
  * so a typo never reaches flash. Default 0x4300000 is what bootcmd loads.
@@ -400,13 +398,12 @@ render(s);if(s.state!=='writing'&&s.state!=='queued'&&s.state!=='validating')ret
 throw Error('等待写入完成超时，请刷新页面查看状态');}
 /* Per-card progress: the page issues one slice at a time, so the bytes the
  * device has accepted for THIS partition are its progress -- no extra protocol
- * needed, and several partitions can be shown at once during a bulk restore. */
-function cardProg(c,pct,txt){if(!c||!c.bar)return;c.bar.hidden=false;
+ * needed. The line lives under that card's write button and nowhere else. */
+function cardProg(c,pct,txt){if(!c||!c.bar)return;c.prow.hidden=false;
 c.bar.value=Math.max(0,Math.min(100,Math.round(pct)));if(c.st)c.st.textContent=txt||'';}
 async function runPlan(plan,file,prefix,card){const total=plan.reduce((a,q)=>a+q.imgLen,0);let sent=0;
 cardProg(card,0,'准备写入 '+plan.length+' 个分片');
 for(let i=0;i<plan.length;i++){const q=plan[i];
-$('status').textContent='恢复 '+(i+1)+'/'+plan.length+'：'+q.name+' @'+hex(q.offset)+' · '+(q.len/1048576).toFixed(1)+' MiB';
 cardProg(card,100*sent/total,'写入 '+hex(q.offset)+' · 分片 '+(i+1)+'/'+plan.length);
 const v=await uploadSlice('/api/upload/restore/'+(prefix||'')+q.name+'/'+q.mode+'/'+q.offset,file.slice(q.imgStart,q.imgStart+q.imgLen),loaded=>{
 $('up').value=100*(sent+loaded)/total;$('uploadText').textContent=((sent+loaded)/1048576).toFixed(1)+' / '+(total/1048576).toFixed(1)+' MiB';
@@ -471,19 +468,6 @@ if(!(c.file&&c.file.files[0])&&!whole)return log('请先选择 '+c.p.name+' 的�
 sending=true;buttons();cardProg(c,0,'等待写入');
 try{await restoreOne(c);}catch(e){cardProg(c,0,'失败：'+e.message);log('恢复停止：'+e.message);refresh();}
 sending=false;buttons();refresh();}
-async function restoreAll(){const parts=cards.filter(c=>c.pick&&c.pick.checked&&!c.pick.disabled);
-if(!parts.length)return log('没有勾选任何分区');
-for(const c of parts)if(!(c.file&&c.file.files[0])&&!whole)return log(c.p.name+' 没有镜像：请在该分区选择文件，或先选整片备份');
-if(!confirm('按顺序恢复 '+parts.length+' 个分区：\n'+parts.map(c=>c.p.name).join('、')+'\n\n每个分区单独校验、写入并回读；任一分区失败即停止。'))return;
-sending=true;buttons();let cur=null;
-try{for(let i=0;i<parts.length;i++){const c=parts[i];cur=c;
- $('status').textContent='一键恢复 '+(i+1)+'/'+parts.length+'：'+c.p.name;
- cardProg(c,0,'等待写入');
- await restoreOne(c);log('已完成 '+c.p.name+'（'+(i+1)+'/'+parts.length+'）');}
- log('一键恢复结束：共 '+parts.length+' 个分区');}
-catch(e){cardProg(cur,0,'失败：'+e.message);log('一键恢复停止：'+e.message+'（已完成的保持，未开始的未动）');}
-sending=false;buttons();refresh();}
-$('restoreAll').onclick=restoreAll;$('unlockAll').onclick=unlockAll;
 /* Whole dump = the vendor table written in offset order. `env` is never a
  * separate write (it is boot's tail), and by default the whole boot partition
  * yields no slices at all. The bootweb window is checked first: this is the one
@@ -518,7 +502,7 @@ if(!confirm('一键刷写整片：按原厂表写回 '+list.length+' 个分区�
 sending=true;buttons();
 try{let done=0;
 for(let i=0;i<list.length;i++){const p=list[i],c=cards.find(x=>x.p.name===p.name);
- $('status').textContent='整片写 '+(i+1)+'/'+list.length+'：'+p.name;
+ wholeNow='整片写 '+(i+1)+'/'+list.length+'：'+p.name;buttons();
  const plan=buildPlan([p],whole,true,file.size);
  if(!plan.length){log(p.name+'：没有可写分片，跳过');cardProg(c,0,'跳过：无可写分片');continue;}
  cardProg(c,0,'等待写入');
@@ -527,7 +511,7 @@ for(let i=0;i<list.length;i++){const p=list[i],c=cards.find(x=>x.p.name===p.name
  log('整片写结束：'+done+'/'+list.length+' 个分区。'+(blank?'bootweb 已不在，重启前到「bootweb 与 env」页重刷。':''));
  if(want)await restoreBootcmd();}
 catch(e){log('整片写停止：'+e.message+'（已完成的保持，未开始的未动）');}
-sending=false;buttons();refresh();}
+wholeNow='';sending=false;buttons();refresh();}
 $('restoreWholeBtn').onclick=restoreWholeAll;
 async function loadBootcmd(){if(!isSG())return;
 try{const r=await fetch('/api/bootcmd',{cache:'no-store'});const v=await r.json();
