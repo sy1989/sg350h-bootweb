@@ -24,7 +24,14 @@ int bw_task_finish(struct bw_task *t) {
     li=bw_layout_info(t->layout);
     /* The entry gate already classified the installed base and the page shows
      * any warning; upload validation only checks the package and layout. */
-    if(!li||bw_validate_runtime(t->buffer,t->received,t->layout,&t->result,t->error)) {t->state=BW_FAILED;return -1;}
+    if(!li) {t->state=BW_FAILED;return bw_fail(t->error,"unsupported partition layout id");}
+    if(t->restore) {
+        /* Raw single-partition restore (SG350H): size-table mode dispatch. */
+        if(bw_restore_validate(t->buffer,t->received,t->layout,t->partition,
+                               t->restore_mode,&t->result,t->error)) {t->state=BW_FAILED;return -1;}
+        t->state=BW_READY;return 0;
+    }
+    if(bw_validate_runtime(t->buffer,t->received,t->layout,&t->result,t->error)) {t->state=BW_FAILED;return -1;}
     t->state=BW_READY;return 0;
 }
 int bw_task_confirm(struct bw_task *t,uint64_t id,const char *hash,const char *token) {
@@ -39,6 +46,7 @@ int bw_task_cancel(struct bw_task *t,const char *token) {
     if(t->state==BW_QUEUED||t->state==BW_WRITING||t->state==BW_SUCCESS)
         return bw_fail(t->error,"cannot clear a queued/writing/successful task (reboot required)");
     t->state=BW_IDLE;t->received=0;t->expected=0;t->id=0;t->error[0]=0;
+    t->restore=0;t->restore_mode=0;t->partition[0]=0;
     bw_zero(&t->result,sizeof(t->result));return 0;
 }
 int bw_task_run(struct bw_task *t,const struct bw_port *p,void *work,size_t n) {
@@ -49,6 +57,10 @@ int bw_task_run(struct bw_task *t,const struct bw_port *p,void *work,size_t n) {
     if(!bw_equal(digest,t->result.package_sha256,65)) {t->state=BW_FAILED;return bw_fail(t->error,"frozen upload changed after confirmation");}
     /* A raw squashfs root is converted to UBI PEB by PEB while writing, so the
      * upload buffer only holds the package and no UBI work area is needed. */
+    if(t->restore) {
+        if(bw_restore_execute(t->buffer,t->received,t->layout,&t->result,p,work,n,t->error)) {t->state=BW_FAILED;return -1;}
+        t->state=BW_SUCCESS;return 0;
+    }
     if(bw_execute(t->buffer,t->received,t->base,t->layout,p,work,n,0,0,t->error)) {t->state=BW_FAILED;return -1;}
     t->state=BW_SUCCESS;return 0;
 }

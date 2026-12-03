@@ -1342,3 +1342,172 @@ class SG350HUpgradeTests(unittest.TestCase):
         self.assertEqual(rc, -1)
         self.assertIn("gates are locked", err)
         self.assertEqual(nand.events, [])
+
+
+class SG350HRestoreTests(EngineHarness, unittest.TestCase):
+    """Raw single-partition restore: size-table mode dispatch (auto -> padbad /
+    skipbad, OOB-sized rejected), manual mode size cross-check, raw-address
+    partition constraints, and the padbad/skipbad write paths against the
+    sparse NAND model."""
+
+    def validate(self, data, partition, *, layout="sg350h-stock", mode=0):
+        return self.core.restore_validate(data, partition=partition, layout=layout, mode=mode)
+
+    def reject(self, data, partition, message, *, layout="sg350h-stock", mode=0):
+        with self.assertRaises(ValidationError) as raised:
+            self.validate(data, partition, layout=layout, mode=mode)
+        self.assertIn(message, str(raised.exception))
+
+    def execute_restore(self, data, result, nand, layout="sg350h-stock"):
+        error = C.create_string_buffer(192)
+        scratch = C.create_string_buffer(0x20000)
+        rc = self.core.lib.bw_restore_execute(data, len(data), LAYOUTS[layout],
+                                              C.byref(result), C.byref(nand.port),
+                                              scratch, len(scratch), error)
+        self.assertEqual(nand.errors, [])
+        return rc, error.value.decode()
+
+    def nand(self, layout="sg350h"):
+        return SparseNand(b"D" * 0x200000, layout=layout, sg350h_restore=True)
+
+    def test_partition_tables_and_raw_flags(self):
+        zwrt = self.core.partitions("sg350h")
+        stock = self.core.partitions("sg350h-stock")
+        self.assertEqual(self.core.partitions("d840n-ubi"), [])
+        self.assertEqual([p["name"] for p in zwrt],
+                         ["boot", "env", "ubiconcat0", "kernel1", "others", "tags",
+                          "ubiconcat1", "vid"])
+        self.assertEqual([p["name"] for p in stock],
+                         ["boot", "env", "kernel0", "kernel1", "others", "tags", "usercfg",
+                          "middleware", "wlan", "phoneapp0", "phoneapp1", "osgi0", "osgi1",
+                          "plugin", "vid"])
+        usercfg = next(p for p in stock if p["name"] == "usercfg")
+        self.assertEqual((usercfg["offset"], usercfg["size"]), (0x4c00000, 0x800000))
+        self.assertFalse(usercfg["raw"])
+        for name in ("boot", "kernel0", "kernel1", "others", "vid"):
+            self.assertTrue(next(p for p in stock if p["name"] == name)["raw"])
+        env = next(p for p in stock if p["name"] == "env")
+        self.assertEqual((env["offset"], env["size"]), (0x180000, 0x80000))
+        self.assertFalse(env["raw"])
+
+    def test_auto_detects_padbad_and_skipbad_by_size(self):
+        image = bytes(range(256)) * (0x800000 // 256)
+        result = self.validate(image, "usercfg")
+        self.assertEqual(result.restore_mode, 1)  # BW_RESTORE_PADBAD
+        self.assertEqual(result.writes[0].offset, 0x4c00000)
+        self.assertEqual(result.writes[0].capacity, 0x800000)
+        self.assertEqual(result.writes[0].length, len(image))
+        self.assertEqual(result.package_sha256.decode(), hashlib.sha256(image).hexdigest())
+        compact = image[:0x400000]
+        result = self.validate(compact, "usercfg")
+        self.assertEqual(result.restore_mode, 2)  # BW_RESTORE_SKIPBAD
+        self.assertEqual(result.writes[0].length, len(compact))
+
+    def test_rejects_oob_sized_misaligned_and_manual_mismatch(self):
+        image = bytes(range(256)) * (0x800000 // 256)
+        self.reject(image + b"\xff", "usercfg", "larger than the partition")
+        self.reject(image[:0x200001], "usercfg", "block-aligned")
+        self.reject(image[:0x400000], "usercfg", "exactly partition-sized", mode=1)
+        # A skipbad request for a partition-sized image is pointless but sound:
+        # it only survives when every block is good (checked at execute time).
+        result = self.validate(image, "usercfg", mode=2)
+        self.assertEqual(result.restore_mode, 2)
+
+    def test_raw_address_partitions_reject_skipbad(self):
+        image = bytes(range(256)) * (0x400000 // 256)
+        self.reject(image, "kernel0", "raw addresses")
+        # boot is only 2 MiB, so use a smaller (still aligned) skipbad image.
+        self.reject(b"\xff" * 0x20000, "boot", "raw addresses")
+
+    def test_unknown_partition_and_foreign_layouts(self):
+        self.reject(b"\xff" * 0x20000, "nope", "unknown partition name")
+        self.reject(b"\xff" * 0x20000, "usercfg", "requires an SG350H layout", layout="d840n-ubi")
+        self.reject(b"\xff" * 0x20000, "ubiconcat0", "requires an SG350H layout", layout="f7005")
+
+    def test_padbad_restore_writes_absolute_offsets(self):
+        image = (bytes(range(256)) * 512) * (0x800000 // (256 * 512))
+        result = self.validate(image, "usercfg")
+        nand = self.nand()
+        rc, err = self.execute_restore(image, result, nand)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(nand.read(0x4c00000, len(image)), image)
+        # The tail of the write stays inside the partition.
+        self.assertEqual(nand.read(0x5400000, 0x1000), b"\xff" * 0x1000)
+
+    def test_skipbad_restore_compacts_over_bad_blocks(self):
+        image = (bytes(range(256)) * 512) * (0x400000 // (256 * 512))
+        result = self.validate(image, "usercfg")
+        nand = self.nand()
+        nand.bad.add(0x4e00000)  # second block of usercfg went bad after backup
+        rc, err = self.execute_restore(image, result, nand)
+        self.assertEqual(rc, 0, err)
+        es = 0x20000
+        self.assertEqual(nand.read(0x4c00000, es), image[0:es])
+        self.assertEqual(nand.read(0x4e00000, es), b"\xff" * es)   # skipped, untouched
+        self.assertEqual(nand.read(0x4e20000, es), image[es:2 * es])
+        self.assertEqual(nand.read(0x4e40000, es), image[2 * es:3 * es])
+
+    def test_padbad_bad_block_with_data_fails_before_any_erase(self):
+        image = (bytes(range(256)) * 512) * (0x800000 // (256 * 512))
+        result = self.validate(image, "usercfg")
+        nand = self.nand()
+        nand.bad.add(0x4e00000)
+        rc, err = self.execute_restore(image, result, nand)
+        self.assertNotEqual(rc, 0)
+        self.assertIn("bad block appeared after the backup", err)
+        self.assertEqual(nand.events, [])
+
+    def test_padbad_bad_block_holding_erased_data_is_skipped(self):
+        pattern = bytes(range(256)) * 512
+        image = pattern * (0x800000 // (256 * 512))
+        image = bytearray(image)
+        image[0x20000:0x40000] = b"\xff" * 0x20000  # second block only erased data
+        image = bytes(image)
+        result = self.validate(image, "usercfg")
+        nand = self.nand()
+        nand.bad.add(0x4c20000)  # that same second block is bad on the device
+        rc, err = self.execute_restore(image, result, nand)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(nand.read(0x4c00000, 0x20000), image[0:0x20000])
+        self.assertEqual(nand.read(0x4c20000, 0x20000), b"\xff" * 0x20000)
+        self.assertEqual(nand.read(0x4c40000, 0x20000), image[0x40000:0x60000])
+
+    def test_raw_partition_with_bad_block_fails_even_for_padbad(self):
+        image = b"\x27\x05\x19\x56" + bytes(0x2000000 - 4)  # kernel0 is 32 MiB
+        result = self.validate(image, "kernel0", mode=1)
+        nand = self.nand()
+        nand.bad.add(0x200000 + 0x20000)
+        rc, err = self.execute_restore(image, result, nand)
+        self.assertNotEqual(rc, 0)
+        self.assertIn("raw-address partition has a bad block", err)
+        self.assertEqual(nand.events, [])
+
+    def test_protected_spans_are_refused_before_touching_nand(self):
+        # "others" overlaps the bootweb window; "boot" overlaps the locked
+        # U-Boot code region. Both must be refused with zero flash events.
+        for partition, size, layout in (("others", 0x600000, "sg350h-stock"),
+                                        ("boot", 0x200000, "sg350h-stock")):
+            image = b"\x00" * size
+            result = self.validate(image, partition, layout=layout, mode=1)
+            nand = self.nand()
+            rc, err = self.execute_restore(image, result, nand, layout)
+            self.assertNotEqual(rc, 0)
+            self.assertIn("protected/overflowing target rejected", err)
+            self.assertEqual(nand.events, [])
+
+    def test_env_restore_roundtrip(self):
+        image = (b"BOOTCMD\x00" + b"\x00" * 0x38) * (0x80000 // 0x40)
+        result = self.validate(image, "env", layout="sg350h", mode=1)
+        nand = self.nand()
+        rc, err = self.execute_restore(image, result, nand, "sg350h")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(nand.read(0x180000, len(image)), image)
+
+    def test_readback_corruption_fails_and_audits(self):
+        image = (bytes(range(256)) * 512) * (0x800000 // (256 * 512))
+        result = self.validate(image, "usercfg")
+        nand = self.nand()
+        nand.corrupt_readback = 0x4d00000
+        rc, err = self.execute_restore(image, result, nand)
+        self.assertNotEqual(rc, 0)
+        self.assertIn("readback SHA256 mismatch", err)

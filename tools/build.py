@@ -12,7 +12,7 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCES = [ROOT / "src" / (name + ".c") for name in
-           ("hash", "json", "fdt", "layout", "package", "ubi", "flash", "env", "task", "http", "entry_gate")]
+           ("hash", "json", "fdt", "layout", "package", "restore", "ubi", "flash", "env", "task", "http", "entry_gate")]
 # The rebuilt bootweb lives in its own partition @0x200000 and is only ever
 # booted by the V13 layer2 bootcmd, so the release RAM/write attach verifies
 # against the V13 stage2 fingerprint (0x20000..0x180000 of uboot-layer2.bin,

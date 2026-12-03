@@ -317,3 +317,133 @@ audit:
     if(error[0])return -1;
     progress(p,"complete",r.count,r.count);return 0;
 }
+/* --- raw single-partition restore (SG350H layouts) ------------------------- */
+static int all_ff(const uint8_t *p,size_t n) {while(n--)if(*p++!=0xff)return 0;return 1;}
+static int name_is(const char *a,const char *b) {
+    size_t i=0;while(a[i]&&b[i])i++;return a[i]==0&&b[i]==0&&bw_equal(a,b,i);
+}
+int bw_restore_execute(const void *data,size_t n,uint32_t layout,const struct bw_result *r,
+                       const struct bw_port *p,void *work,size_t work_bytes,
+                       char error[BW_ERROR_SIZE]) {
+    const uint8_t *d=data;uint8_t *scratch=work,bad[BW_FLASH_SIZE/BW_ERASE_SIZE];
+    const struct bw_layout_info *li;const struct bw_partition *parts,*part=0;
+    const struct bw_span *s;char before[4][65]={{0}},after[4][65]={{0}},actual[65];
+    struct bw_hash hexpect,hflash;unsigned count,i,pb,done;uint32_t off,good_bytes=0;
+    int absolute;size_t k=0,hash_bytes=0;
+    if(!error)return -1;error[0]=0;
+    if(!r||r->count!=1||r->kind!=BW_SYSTEM)return bw_fail(error,"invalid restore result");
+    if(!p||!scratch||work_bytes<BW_ERASE_SIZE||!p->is_bad||!p->read||!p->erase||!p->write_page)
+        return bw_fail(error,"incomplete verified NAND adapter/scratch");
+    if((p->capabilities&BW_REQUIRED)!=BW_REQUIRED)return bw_fail(error,"RAM/network/ECC/backup evidence gates are locked");
+    li=bw_layout_info(layout);
+    parts=bw_partitions(layout,&count);
+    if(!li||!parts)return bw_fail(error,"raw partition restore requires an SG350H layout");
+    if(r->restore_mode!=BW_RESTORE_PADBAD&&r->restore_mode!=BW_RESTORE_SKIPBAD)
+        return bw_fail(error,"restore mode was not resolved by validation");
+    s=&r->writes[0];
+    for(i=0;i<count;i++)if(name_is(parts[i].name,s->name)) {part=&parts[i];break;}
+    if(!part||s->offset!=part->offset||s->capacity!=part->size)
+        return bw_fail(error,"restore target changed after validation");
+    if(n!=s->length||n<BW_ERASE_SIZE||n>s->capacity)
+        return bw_fail(error,"restore image length does not match the validated plan");
+    absolute=r->restore_mode==BW_RESTORE_PADBAD;
+    if(absolute&&n!=s->capacity)return bw_fail(error,"padbad restore requires an image exactly partition-sized");
+    if(!allowed(s,s->offset,s->capacity,li))return bw_fail(error,"protected/overflowing target rejected");
+    pb=s->capacity/BW_ERASE_SIZE;
+    bw_zero(bad,sizeof(bad));
+    for(off=s->offset;off<s->offset+s->capacity;off+=BW_ERASE_SIZE) {
+        int b;kick(p);b=p->is_bad(p->context,off);
+        if(b<0||b>1)return bw_fail(error,"bad-block query failed");
+        bad[(off-s->offset)/BW_ERASE_SIZE]=(uint8_t)b;
+        if(!b)good_bytes+=BW_ERASE_SIZE;
+    }
+    if(absolute) {
+        for(i=0;i<pb;i++) {
+            if(!bad[i])continue;
+            if(part->flags&BW_PART_RAW_ADDR)
+                return bw_fail(error,"raw-address partition has a bad block; restore impossible on this unit");
+            /* Padbad keeps absolute offsets, so a bad block that only holds
+             * erased data is harmless, but real data there would silently be
+             * lost: fail instead of shifting anything (宁可失败不可错位). */
+            if(!all_ff(d+(size_t)i*BW_ERASE_SIZE,BW_ERASE_SIZE))
+                return bw_fail(error,"bad block appeared after the backup; padded data at this block would be lost");
+        }
+    } else if(n>good_bytes)
+        return bw_fail(error,"not enough good NAND blocks in the partition for a compacted restore");
+    progress(p,"preflight",0,pb);
+    if(protected_hash(p,layout,scratch,before))return bw_fail(error,"cannot snapshot protected regions with ECC");
+    /* Erase every GOOD block of the partition: leftover nodes from the old
+     * content (jffs2/UBI scan the whole partition) must not survive. */
+    progress(p,"erase",0,s->capacity);
+    for(off=s->offset;off<s->offset+s->capacity;off+=BW_ERASE_SIZE) {
+        if(bad[(off-s->offset)/BW_ERASE_SIZE])continue;
+        if(!allowed(s,off,BW_ERASE_SIZE,li)||p->erase(p->context,off)) {
+            bw_fail(error,"NAND erase failed; no automatic retry/success");goto audit;
+        }
+        progress(p,"erase",off-s->offset+BW_ERASE_SIZE,s->capacity);
+    }
+    /* Write. hexpect accumulates exactly the bytes the touched blocks must
+     * return (file slice + 0xFF pad to the erase-block boundary); hflash
+     * accumulates the readback of the same blocks in the same order. */
+    progress(p,"write",0,(uint32_t)n);
+    bw_hash_init(&hexpect);bw_hash_init(&hflash);done=0;
+    for(i=0;i<pb;i++) {
+        const uint8_t *slice;uint32_t base;unsigned page;size_t z;
+        if(bad[i])continue;
+        if(!absolute) {
+            /* skipbad: the file is compacted, file block k goes into the
+             * k-th good block. */
+            if(k*BW_ERASE_SIZE>=n)break;
+            z=n-k*BW_ERASE_SIZE;if(z>BW_ERASE_SIZE)z=BW_ERASE_SIZE;
+            slice=d+k*BW_ERASE_SIZE;k++;
+        } else {
+            /* padbad: file block i belongs at absolute partition offset i. */
+            z=n-(size_t)i*BW_ERASE_SIZE;if(z>BW_ERASE_SIZE)z=BW_ERASE_SIZE;
+            slice=d+(size_t)i*BW_ERASE_SIZE;
+        }
+        base=s->offset+(uint32_t)i*BW_ERASE_SIZE;
+        bw_copy(scratch,slice,z);
+        {unsigned j;for(j=z;j<BW_ERASE_SIZE;j++)scratch[j]=0xff;}
+        bw_hash_add(&hexpect,slice,z);
+        if(z<BW_ERASE_SIZE)bw_hash_add(&hexpect,scratch+z,BW_ERASE_SIZE-z);
+        hash_bytes+=BW_ERASE_SIZE;
+        /* An entirely erased source block only needs the erase: writing FF
+         * pages back would be a no-op with extra wear. */
+        if(!all_ff(scratch,BW_ERASE_SIZE)) {
+            for(page=0;page<BW_ERASE_SIZE;page+=BW_PAGE_SIZE) {
+                kick(p);
+                if(!allowed(s,base+page,BW_PAGE_SIZE,li)) {
+                    bw_fail(error,"protected/overflowing target rejected");goto audit;
+                }
+                if(p->write_page(p->context,base+page,scratch+page)) {
+                    bw_fail(error,"NAND page write failed; manual recovery required");goto audit;
+                }
+            }
+        }
+        done+=BW_ERASE_SIZE;
+        progress(p,"write",done>n?n:done,(uint32_t)n);
+    }
+    /* Readback: exactly the blocks the write loop touched must return the
+     * expected bytes (skipbad leaves erased good blocks beyond the file
+     * untouched, so they are neither expected nor verified). */
+    done=0;
+    {size_t remain=hash_bytes;
+     for(i=0,off=s->offset;off<s->offset+s->capacity&&remain;off+=BW_ERASE_SIZE,i++) {
+         if(bad[i])continue;
+         kick(p);
+         if(p->read(p->context,off,scratch,BW_ERASE_SIZE)) {bw_fail(error,"NAND readback/ECC failed");goto audit;}
+         bw_hash_add(&hflash,scratch,BW_ERASE_SIZE);
+         done+=BW_ERASE_SIZE;
+         progress(p,"verify",done>hash_bytes?hash_bytes:(size_t)done,hash_bytes);
+         remain-=BW_ERASE_SIZE;
+     }
+     if(remain)return bw_fail(error,"restore readback covered fewer blocks than written");}
+    bw_hash_end(&hexpect,actual);
+    {char expect[65];bw_hash_end(&hflash,expect);
+     if(!bw_equal(actual,expect,65)) {bw_fail(error,"NAND restore readback SHA256 mismatch");goto audit;}}
+audit:
+    if(protected_hash(p,layout,scratch,after)||!bw_equal(before,after,sizeof(before)))
+        return bw_fail(error,"protected region hash changed/read failed; NOT success");
+    if(error[0])return -1;
+    progress(p,"complete",1,1);return 0;
+}

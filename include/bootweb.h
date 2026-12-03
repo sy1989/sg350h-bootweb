@@ -12,7 +12,7 @@
 
 #define BW_BOARD "skyworth_sk-d840n"
 /* Displayed on the recovery page and /api/state; bump for every test build. */
-#define BW_VERSION "2026.12.01"
+#define BW_VERSION "2026.12.03"
 /* F7005MV3: no vendor stage2 window (secure boot owns 0x0..0x280000), UBI root
  * and a completely different partition table (layout 1). Kept as separate
  * constants so the D840N builds cannot drift. */
@@ -240,6 +240,22 @@ BW_API const char *bw_layout_base(uint32_t layout);
 enum bw_kind { BW_SYSTEM = 1, BW_UBOOT = 2 };
 enum bw_state { BW_IDLE, BW_RECEIVING, BW_VALIDATING, BW_READY, BW_QUEUED,
                 BW_WRITING, BW_SUCCESS, BW_FAILED, BW_CANCELLED };
+/* Restorable units for the SG350H layouts (layout 2/3 only). "env" is not a
+ * DT partition but the single writable sub-range of boot (bootcmd changes).
+ * BW_PART_RAW_ADDR marks content read at raw addresses (BTL/U-Boot, the FIT
+ * kernel slots, the boot-image tag block, the optical calibration data): a
+ * restore MUST be padbad (absolute offsets) and every block must be good --
+ * skipping even one block shifts the image and bricks the boot path. */
+#define BW_PART_RAW_ADDR 1u
+struct bw_partition {
+    const char *name;
+    uint32_t offset, size, flags;
+};
+BW_API const struct bw_partition *bw_partitions(uint32_t layout, unsigned *count);
+/* Restore mode for a raw partition backup. AUTO picks by size (below). */
+#define BW_RESTORE_AUTO 0u
+#define BW_RESTORE_PADBAD 1u /* bad blocks padded in-place: file is partition-sized */
+#define BW_RESTORE_SKIPBAD 2u /* bad blocks skipped: file is compacted */
 struct bw_span {
     uint32_t offset, capacity;
     uint64_t data_offset, length;
@@ -255,6 +271,8 @@ struct bw_result {
      * writing; no second full image is held in RAM. */
     uint32_t root_generated, reserved0;
     uint64_t root_source_offset, root_source_length;
+    /* Raw partition restore only: the resolved BW_RESTORE_* mode. */
+    uint32_t restore_mode;
 };
 
 /* All offsets below are physical NAND byte offsets. These are NOT raw/OOB
@@ -316,6 +334,26 @@ BW_API int bw_execute(const void *, size_t, const char *base_hash, uint32_t layo
                       const struct bw_port *, void *scratch, size_t scratch_bytes,
                       void *ubi_work, size_t ubi_work_bytes,
                       char error[BW_ERROR_SIZE]);
+/* Raw partition restore (SG350H layouts only). data is ONE partition backup;
+ * the size decides the mode when mode==BW_RESTORE_AUTO:
+ *   n == partition size            -> padbad (absolute offsets)
+ *   n <  size and block-aligned    -> skipbad (compacted)
+ *   n >  size                      -> rejected (OOB backups need _write_oob,
+ *                                      not supported until verified on HW)
+ * A manually chosen mode must match its own expected size. The partition must
+ * exist in bw_partitions() for the layout. No device is contacted. */
+BW_API int bw_restore_validate(const void *data, size_t length, uint32_t layout,
+                               const char *partition, uint32_t mode,
+                               struct bw_result *, char error[BW_ERROR_SIZE]);
+/* Executes a validated restore: preflight bad bitmap over the partition, then
+ * padbad writes file block i to partition offset + i (bad blocks skipped only
+ * where the file block is entirely erased; a raw-address partition requires
+ * every block good), or skipbad writes the file compacted into the good
+ * blocks. Readback is hashed per written block. */
+BW_API int bw_restore_execute(const void *data, size_t length, uint32_t layout,
+                              const struct bw_result *, const struct bw_port *,
+                              void *scratch, size_t scratch_bytes,
+                              char error[BW_ERROR_SIZE]);
 
 /* U-Boot env block at 0x180000 (128 KiB). Check is read-only; repair rewrites
  * the whole block from the built-in template, keeping a valid per-unit MAC or
@@ -345,6 +383,10 @@ BW_API int bw_env_repair(const struct bw_port *, const char *token, void *scratc
  * A retry of the SAME confirm is idempotent, not a second flash operation. */
 struct bw_task {
     uint32_t state, layout;
+    /* Raw partition restore (SG350H): restore=1, mode BW_RESTORE_*, partition
+     * name in partition[]. The ordinary package path keeps restore=0. */
+    uint32_t restore, restore_mode;
+    char partition[16];
     uint64_t id;
     size_t expected, received, capacity;
     uint8_t *buffer;
@@ -364,7 +406,7 @@ BW_API int bw_task_run(struct bw_task *, const struct bw_port *, void *, size_t)
 /* Header-only HTTP parser. Body bytes are fed separately, never interpreted as
  * headers. No chunked bodies, multipart, pipelining or keep-alive are accepted. */
 struct bw_request {
-    char method[8], path[32], token[65];
+    char method[8], path[48], token[65];
     char host[64], origin[96];
     uint64_t length;
 };

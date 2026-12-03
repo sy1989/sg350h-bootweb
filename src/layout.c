@@ -77,6 +77,48 @@ static const struct bw_layout_info table[BW_LAYOUT_COUNT] = {
 const struct bw_layout_info *bw_layout_info(uint32_t layout) {
     return layout < BW_LAYOUT_COUNT ? &table[layout] : 0;
 }
+/* Restorable units for the raw partition restore path (layout 2/3 only).
+ * RAW = content read at raw addresses: restore must be padbad with every
+ * block good. MTD-backed partitions (jffs2 tags/usercfg/..., UBI halves) are
+ * bad-block aware, so both padbad and skipbad restores are valid there.
+ * "env" is not a DT partition: it is the writable 512 KiB sub-range of boot
+ * and the main reason to restore anything in the boot partition at all
+ * (bootcmd changes). Restoring "others" or "boot" still cannot reach the
+ * bootweb window or the locked U-Boot code region: allowed() rejects those
+ * spans at execute time. */
+static const struct bw_partition sg350h_parts[] = {
+    {"boot", BW_SG350H_BOOT_OFFSET, BW_SG350H_BOOT_SIZE, BW_PART_RAW_ADDR},
+    {"env", BW_ENV_SG350H_OFFSET, BW_ENV_SG350H_SIZE, 0},
+    {"ubiconcat0", BW_SG350H_UBICONCAT0_OFFSET, BW_SG350H_UBICONCAT0_SIZE, 0},
+    {"kernel1", BW_SG350H_KERNEL1_OFFSET, BW_SG350H_KERNEL1_SIZE, BW_PART_RAW_ADDR},
+    {"others", BW_SG350H_OTHERS_OFFSET, BW_SG350H_OTHERS_SIZE, BW_PART_RAW_ADDR},
+    {"tags", BW_SG350H_TAGS_OFFSET, BW_SG350H_TAGS_SIZE, 0},
+    {"ubiconcat1", BW_SG350H_UBICONCAT1_OFFSET, BW_SG350H_UBICONCAT1_SIZE, 0},
+    {"vid", BW_SG350H_VID_OFFSET, BW_SG350H_VID_SIZE, BW_PART_RAW_ADDR},
+};
+static const struct bw_partition sg350h_stock_parts[] = {
+    {"boot", BW_SG350H_BOOT_OFFSET, BW_SG350H_BOOT_SIZE, BW_PART_RAW_ADDR},
+    {"env", BW_ENV_SG350H_OFFSET, BW_ENV_SG350H_SIZE, 0},
+    {"kernel0", BW_SG350H_STOCK_KERNEL0_OFFSET, BW_SG350H_STOCK_KERNEL0_SIZE, BW_PART_RAW_ADDR},
+    {"kernel1", BW_SG350H_STOCK_KERNEL1_OFFSET, BW_SG350H_STOCK_KERNEL1_SIZE, BW_PART_RAW_ADDR},
+    {"others", BW_SG350H_STOCK_OTHERS_OFFSET, BW_SG350H_STOCK_OTHERS_SIZE, BW_PART_RAW_ADDR},
+    {"tags", BW_SG350H_STOCK_TAGS_OFFSET, BW_SG350H_STOCK_TAGS_SIZE, 0},
+    {"usercfg", BW_SG350H_STOCK_USERCFG_OFFSET, BW_SG350H_STOCK_USERCFG_SIZE, 0},
+    {"middleware", BW_SG350H_STOCK_MIDDLEWARE_OFFSET, BW_SG350H_STOCK_MIDDLEWARE_SIZE, 0},
+    {"wlan", BW_SG350H_STOCK_WLAN_OFFSET, BW_SG350H_STOCK_WLAN_SIZE, 0},
+    {"phoneapp0", BW_SG350H_STOCK_PHONEAPP0_OFFSET, BW_SG350H_STOCK_PHONEAPP0_SIZE, 0},
+    {"phoneapp1", BW_SG350H_STOCK_PHONEAPP1_OFFSET, BW_SG350H_STOCK_PHONEAPP1_SIZE, 0},
+    {"osgi0", BW_SG350H_STOCK_OSGI0_OFFSET, BW_SG350H_STOCK_OSGI0_SIZE, 0},
+    {"osgi1", BW_SG350H_STOCK_OSGI1_OFFSET, BW_SG350H_STOCK_OSGI1_SIZE, 0},
+    {"plugin", BW_SG350H_STOCK_PLUGIN_OFFSET, BW_SG350H_STOCK_PLUGIN_SIZE, 0},
+    {"vid", BW_SG350H_STOCK_VID_OFFSET, BW_SG350H_STOCK_VID_SIZE, BW_PART_RAW_ADDR},
+};
+const struct bw_partition *bw_partitions(uint32_t layout, unsigned *count) {
+    *count=0;
+    if(layout==BW_LAYOUT_SG350H) {*count=8;return sg350h_parts;}
+    if(layout==BW_LAYOUT_SG350H_STOCK) {*count=15;return sg350h_stock_parts;}
+    return 0;
+}
 const char *bw_layout_base(uint32_t layout) {
     return layout < BW_LAYOUT_COUNT ? table[layout].base_sha256 : 0;
 }

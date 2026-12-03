@@ -28,7 +28,8 @@ class Result(C.Structure):
     _fields_ = [("kind", C.c_uint32), ("layout", C.c_uint32), ("count", C.c_uint32),
                 ("package_bytes", C.c_uint64), ("package_sha256", C.c_char * 65), ("writes", Span * 3),
                 ("root_generated", C.c_uint32), ("reserved0", C.c_uint32),
-                ("root_source_offset", C.c_uint64), ("root_source_length", C.c_uint64)]
+                ("root_source_offset", C.c_uint64), ("root_source_length", C.c_uint64),
+                ("restore_mode", C.c_uint32)]
 
     def report(self):
         return {"kind": "system" if self.kind == 1 else "uboot", "layout": list(LAYOUTS)[self.layout],
@@ -41,16 +42,24 @@ class Result(C.Structure):
 
 
 class Task(C.Structure):
-    _fields_ = [("state", C.c_uint32), ("layout", C.c_uint32), ("id", C.c_uint64),
+    _fields_ = [("state", C.c_uint32), ("layout", C.c_uint32),
+                ("restore", C.c_uint32), ("restore_mode", C.c_uint32),
+                ("partition", C.c_char * 16),
+                ("id", C.c_uint64),
                 ("expected", C.c_size_t), ("received", C.c_size_t), ("capacity", C.c_size_t),
                 ("buffer", C.c_void_p), ("token", C.c_char * 65), ("base", C.c_char * 65),
                 ("error", C.c_char * 192), ("result", Result)]
 
 
 class Request(C.Structure):
-    _fields_ = [("method", C.c_char * 8), ("path", C.c_char * 32),
+    _fields_ = [("method", C.c_char * 8), ("path", C.c_char * 48),
                 ("token", C.c_char * 65), ("host", C.c_char * 64),
                 ("origin", C.c_char * 96), ("length", C.c_uint64)]
+
+
+class Partition(C.Structure):
+    _fields_ = [("name", C.c_char_p), ("offset", C.c_uint32),
+                ("size", C.c_uint32), ("flags", C.c_uint32)]
 
 
 class EnvStatus(C.Structure):
@@ -94,6 +103,9 @@ class Core:
             "bw_crc32": ([C.c_void_p, C.c_size_t], C.c_uint32),
             "bw_validate": ([C.c_void_p, C.c_size_t, C.c_char_p, C.c_uint32, C.POINTER(Result), C.c_void_p], C.c_int),
             "bw_execute": ([C.c_void_p, C.c_size_t, C.c_char_p, C.c_uint32, C.POINTER(Port), C.c_void_p, C.c_size_t, C.c_void_p, C.c_size_t, C.c_void_p], C.c_int),
+            "bw_restore_validate": ([C.c_void_p, C.c_size_t, C.c_uint32, C.c_char_p, C.c_uint32, C.POINTER(Result), C.c_void_p], C.c_int),
+            "bw_restore_execute": ([C.c_void_p, C.c_size_t, C.c_uint32, C.POINTER(Result), C.POINTER(Port), C.c_void_p, C.c_size_t, C.c_void_p], C.c_int),
+            "bw_partitions": ([C.c_uint32, C.POINTER(C.c_uint)], C.POINTER(Partition)),
             "bw_env_check": ([C.POINTER(Port), C.c_void_p, C.c_size_t, C.POINTER(EnvStatus), C.c_void_p], C.c_int),
             "bw_env_check_at": ([C.POINTER(Port), C.c_uint32, C.c_void_p, C.c_size_t, C.POINTER(EnvStatus), C.c_int, C.c_void_p], C.c_int),
             "bw_env_repair": ([C.POINTER(Port), C.c_char_p, C.c_void_p, C.c_size_t, C.c_void_p], C.c_int),
@@ -133,6 +145,27 @@ class Core:
         if self.lib.bw_http_parse(header, len(header), C.byref(request), error):
             raise ValidationError(error.value.decode())
         return request
+
+    def partitions(self, layout="sg350h-stock"):
+        count = C.c_uint(0)
+        with self.lock:
+            ptr = self.lib.bw_partitions(LAYOUTS[layout], C.byref(count))
+        if not ptr:
+            return []
+        return [{"name": ptr[i].name.decode(), "offset": ptr[i].offset,
+                 "size": ptr[i].size, "raw": bool(ptr[i].flags & 1)}
+                for i in range(count.value)]
+
+    def restore_validate(self, data, *, partition, layout="sg350h-stock", mode=0):
+        """mode: 0=auto, 1=padbad, 2=skipbad (BW_RESTORE_* in bootweb.h)."""
+        result, error = Result(), C.create_string_buffer(192)
+        with self.lock:
+            rc = self.lib.bw_restore_validate(data, len(data), LAYOUTS[layout],
+                                              partition.encode(), mode,
+                                              C.byref(result), error)
+        if rc:
+            raise ValidationError(error.value.decode())
+        return result
 
 
 def read_package(path):

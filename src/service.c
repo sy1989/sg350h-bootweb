@@ -95,11 +95,32 @@ static void state(struct server *s,int fd,int code) {
         append(&o,"\",\"sha256\":\"");append(&o,s->task.result.package_sha256);append(&o,"\",\"writes\":[");
         for(i=0;i<s->task.result.count;i++) {
             const struct bw_span *w=&s->task.result.writes[i];if(i)append(&o,",");
-            append(&o,"{\"name\":\"");append(&o,w->name);append(&o,"\",\"length\":");number(&o,w->length);
+            append(&o,"{\"name\":\"");append(&o,w->name);append(&o,"\",\"offset\":");number(&o,w->offset);
+            append(&o,",\"length\":");number(&o,w->length);
             append(&o,",\"capacity\":");number(&o,w->capacity);append(&o,",\"sha256\":\"");append(&o,w->sha256);append(&o,"\"}");
         }
         append(&o,"]}");
+        if(s->task.restore) {
+            append(&o,",\"restore\":{\"partition\":\"");append(&o,s->task.partition);
+            append(&o,"\",\"mode\":\"");
+            append(&o,s->task.result.restore_mode==BW_RESTORE_PADBAD?"padbad":"skipbad");
+            append(&o,"\"}");
+        }
     }
+    /* Partition sizes for the page's client-side restore mode preview. */
+    {const struct bw_partition *parts;unsigned pc,j;
+     parts=bw_partitions(s->task.layout,&pc);
+     if(parts) {
+         append(&o,",\"partitions\":[");
+         for(j=0;j<pc;j++) {
+             if(j)append(&o,",");
+             append(&o,"{\"name\":\"");append(&o,parts[j].name);
+             append(&o,"\",\"size\":");number(&o,parts[j].size);
+             append(&o,",\"raw\":");append(&o,(parts[j].flags&BW_PART_RAW_ADDR)?"true":"false");
+             append(&o,"}");
+         }
+         append(&o,"]");
+     }}
     env_state(s,&o);
     append(&o,"}");
     if(o.overflow) {const char msg[]="{\"error\":\"status buffer limit\"}";reply(s,fd,409,"application/json",msg,sizeof(msg)-1);}
@@ -107,6 +128,26 @@ static void state(struct server *s,int fd,int code) {
 }
 static void reject(struct server *s,int fd,const char *msg) {
     struct output o;bw_zero(&o,sizeof(o));append(&o,"{\"error\":\"");append(&o,msg);append(&o,"\"}");reply(s,fd,409,"application/json",o.data,o.n);
+}
+/* Body receive loop shared by every upload route. The task MUST already be
+ * IDLE with expected length unset: bw_task_begin() arms it.
+ * Returns 0 on success, 1 when bw_task_begin rejected the task (the caller
+ * must reply with task.error), -1 on a dead connection/deadline (no reply). */
+static int receive_task(struct server *s,int fd,uint64_t length) {
+    uint64_t deadline=s->p->milliseconds(s->p->context)+300000u;
+    if(bw_task_begin(&s->task,(size_t)length,++s->next_id))return 1;
+    while(s->task.received<s->task.expected) {
+        size_t want=s->task.expected-s->task.received;int z;
+        if(s->p->milliseconds(s->p->context)>=deadline) {bw_task_finish(&s->task);return -1;}
+        if(want>65536)want=65536;
+        z=s->p->recv(s->p->context,fd,s->task.buffer+s->task.received,want,30000);
+        if(z<=0||(size_t)z>want) {bw_task_finish(&s->task);return -1;}
+        bw_task_feed(&s->task,s->task.buffer+s->task.received,(size_t)z);s->p->poll(s->p->context);
+    }
+    bw_task_finish(&s->task);return 0;
+}
+static int prefix(const char *path,const char *pre) {
+    size_t i;for(i=0;pre[i];i++)if(path[i]!=pre[i])return 0;return 1;
 }
 static void serve_one(struct server *s,int fast) {
     char header[4096],error[BW_ERROR_SIZE],body[96];struct bw_request r;size_t n=0;int fd=s->p->accept(s->p->context);
@@ -127,7 +168,45 @@ static void serve_one(struct server *s,int fast) {
     if(fast||s->task.state==BW_QUEUED||s->task.state==BW_WRITING) {reject(s,fd,"task busy");goto close;}
     if(!bw_equal(r.token,s->task.token,65)) {reject(s,fd,"invalid request token");goto close;}
     if(bw_string(r.path,"/api/upload")||bw_string(r.path,"/api/upload/stock")||
-       bw_string(r.path,"/api/upload/zwrt")) {
+       bw_string(r.path,"/api/upload/zwrt")||prefix(r.path,"/api/upload/restore/")) {
+        if(prefix(r.path,"/api/upload/restore/")) {
+            /* Raw single-partition restore (SG350H layouts): the path picks
+             * the partition and optionally the mode. The JS preview picks by
+             * file size, but the SIZE TABLE here is authoritative. */
+            const char *name=r.path+sizeof("/api/upload/restore/")-1;
+            char pname[16];unsigned j;unsigned count;uint32_t mode=BW_RESTORE_AUTO;
+            const struct bw_partition *parts;
+            for(j=0;name[j]&&name[j]!='/'&&j<sizeof(pname)-1;j++)pname[j]=name[j];
+            pname[j]=0;
+            if(name[j]=='/') {
+                const char *m=name+j+1;
+                /* bw_string() requires an exact match, so "padbad/extra"
+                 * already fails into the unknown-mode reject below. */
+                if(bw_string(m,"auto"))mode=BW_RESTORE_AUTO;
+                else if(bw_string(m,"padbad"))mode=BW_RESTORE_PADBAD;
+                else if(bw_string(m,"skipbad"))mode=BW_RESTORE_SKIPBAD;
+                else {reject(s,fd,"unknown restore mode");goto close;}
+            } else if(name[j]) {reject(s,fd,"partition name too long");goto close;}
+            for(j=0;pname[j];j++)
+                if(!((pname[j]>='a'&&pname[j]<='z')||(pname[j]>='0'&&pname[j]<='9')||pname[j]=='_'))
+                    {reject(s,fd,"invalid partition name");goto close;}
+            parts=bw_partitions(s->task.layout,&count);
+            if(!parts) {reject(s,fd,"raw partition restore requires an SG350H layout");goto close;}
+            for(j=0;j<count;j++)if(bw_string(pname,parts[j].name))break;
+            if(j==count) {reject(s,fd,"unknown partition name");goto close;}
+            if(s->task.state==BW_RECEIVING||s->task.state==BW_QUEUED||
+               s->task.state==BW_WRITING) {
+                reject(s,fd,"another task exists; explicit cancel required");goto close;}
+            /* The parsed name/mode survive task_begin: no re-init happens on
+             * this path (the task layout stays the running one). */
+            bw_copy(s->task.partition,pname,(unsigned)sizeof(pname));
+            s->task.restore=1;s->task.restore_mode=mode;
+            {int z=receive_task(s,fd,r.length);
+             if(z==1)reject(s,fd,s->task.error);
+             if(z)goto close;
+             state(s,fd,s->task.state==BW_READY?200:409);}
+            goto close;
+        }
         if(!bw_string(r.path,"/api/upload")) {
             /* Cross-target upload for the SG350H: the same image serves a unit
              * on the vendor firmware and one on ZWRT, so the page can pick
@@ -146,16 +225,13 @@ static void serve_one(struct server *s,int fast) {
              if(bw_task_init(&s->task,s->task.buffer,s->task.capacity,base,lay,tok)) {
                  reject(s,fd,"target switch failed");goto close;}}
         }
-        if(bw_task_begin(&s->task,(size_t)r.length,++s->next_id)) {reject(s,fd,s->task.error);goto close;}
-        deadline=s->p->milliseconds(s->p->context)+300000u;
-        while(s->task.received<s->task.expected) {
-            size_t want=s->task.expected-s->task.received;int z;if(want>65536)want=65536;
-            if(s->p->milliseconds(s->p->context)>=deadline) {bw_task_finish(&s->task);goto close;}
-            z=s->p->recv(s->p->context,fd,s->task.buffer+s->task.received,want,30000);
-            if(z<=0||(size_t)z>want) {bw_task_finish(&s->task);goto close;}
-            bw_task_feed(&s->task,s->task.buffer+s->task.received,(size_t)z);s->p->poll(s->p->context);
-        }
-        bw_task_finish(&s->task);state(s,fd,s->task.state==BW_READY?200:409);
+        /* Package uploads must never inherit restore dispatch from a
+         * previously parsed restore path. */
+        s->task.restore=0;s->task.restore_mode=0;s->task.partition[0]=0;
+        {int z=receive_task(s,fd,r.length);
+         if(z==1)reject(s,fd,s->task.error);
+         if(z)goto close;
+         state(s,fd,s->task.state==BW_READY?200:409);}
     } else if(bw_string(r.path,"/api/confirm")) {
         size_t at=0,split=0;uint64_t id=0;
         if(!enabled(s)||r.length>=sizeof(body)||r.length<67) {reject(s,fd,"write evidence gates locked / invalid confirmation");goto close;}

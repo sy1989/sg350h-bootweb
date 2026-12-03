@@ -7,11 +7,16 @@ ERASE_SIZE, PAGE_SIZE, FLASH_SIZE = 0x20000, 0x800, 0x10000000
 
 
 class SparseNand:
-    def __init__(self, boot, *, capabilities=0xff, progress=None, layout="d840n"):
+    def __init__(self, boot, *, capabilities=0xff, progress=None, layout="d840n",
+                 sg350h_restore=False):
         if len(boot) != 0x200000:
             raise ValueError("simulated boot seed must be exactly 2 MiB")
         self.f7005 = layout == "f7005"
         self.sg350h = layout == "sg350h"
+        # sg350h_restore widens the write window to every SG350H partition
+        # except the locked U-Boot code region and the bootweb window, so the
+        # raw partition restore path can be exercised end to end.
+        self.sg350h_restore = sg350h_restore
         self.blocks = {off: bytearray(boot[off:off + ERASE_SIZE])
                        for off in range(0, len(boot), ERASE_SIZE)}
         self.bad, self.fail_erase, self.fail_write, self.fail_read = set(), set(), set(), set()
@@ -68,6 +73,11 @@ class SparseNand:
 
     def writable(self, off, size):
         if self.sg350h:
+            if self.sg350h_restore:
+                # env (0x180000) onwards, minus the bootweb window
+                if off < 0x180000:
+                    return False
+                return not (off < 0x4700000 and off + size > 0x4300000)
             return 0x4300000 <= off and off + size <= 0x4700000  # bootweb window
         if self.f7005:
             return (0x700000 <= off and off + size <= 0x1700000 or

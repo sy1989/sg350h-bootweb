@@ -93,6 +93,25 @@ python3 tools/mk_f7005_img.py
 
 `sg350h` 与 `sg350h-stock` 目前都只做**识别与校验**：`sg350h-stock` 的 FDT 门禁按 `whole` reg 大小在 256 MiB 表上选择并逐项核对 15 个节点，`bw_validate()` 在门禁通过后明确拒绝（14 分区恢复写入器未实现）、`bw_execute()` 直接返回 `SG350H vendor layout is validation-only`。两套表物理上互为覆盖（原厂 kernel0 正是 ubiconcat0，原厂 usercfg..plugin_data 正是 ubiconcat1），写入策略（两套 SG350H 布局统一，2026-12-03 修订）：U-Boot 代码区 0x0..0x180000 默认**锁定**（env 0x180000..0x200000 保持可写，改 bootcmd 是写 boot 分区的主要用途），others 内 bootweb 自身所在的 0x4300000..0x4700000 恒为保护窗口；其余分区在写入器落地后可写。确需重写引导链的人可用 `--allow-uboot-write` 自行编译解锁。已用本机 kernel0 备份中全部 6 个原厂 DTB 实测：6 个均通过 `sg350h-stock` 门禁并被拒绝在写入器，ZWRT 的 `sg350h-inner.dtb` 在 `sg350h` 下通过、在 `sg350h-stock` 下报 `wrong FDT board`。注意原厂 kernel0 的 FIT 内嵌 6 个 flat_dt，而包级 DTB 提取只接受单个 flat_dt，原厂整机 FIT 尚不能直接作为包成员（后续恢复包格式会显式携带选定 DTB）。`sg350h` 的 7 分区 FDT 门禁（两套控制器视图与 `/ubi-concat` 都会逐项核对）、包结构与容量（kernel1 ≤ 32 MiB、root ≤ 211 MiB）均生效，root 要跨 ubiconcat0/ubiconcat1 两段物理区按 PEB 重放，写入器尚未实现，任何包都不可能走到擦除。该布局的 env 是 0x180000 起 512 KiB 单副本（CRC 覆盖整块、无 envver），既不是 D840N 的 128 KiB 块也不能用它的模板修复，service 只报"未知"。构建：`tools/build.py --sg350h --vendor-ram` 产出真实设备镜像（运行时发现路线 + BTL 指纹门禁 + 运行时 stock/ZWRT 布局识别，全部写入 fail-closed），`tools/mk_sg350h_img.py` 打包 uImage，首次刷入经原厂 U-Boot 控制台完成，步骤见 `docs/INSTALL-SG350H.md`。页面提供「写入目标」切换（`/api/upload/stock`、`/api/upload/zwrt`），同一份包可分别按两套分区表校验；加 `--vendor-write` 构建（`out/bootweb-sg350h-upgrade.img`）即开放 bootweb 自升级窗口：`/api/upgrade` 校验 uImage → 写 0x4500000 暂存槽回读校验 → 重写运行槽 0x4300000，暂存副本保留作 TTL 救砖回退；`--sg350h-base <SHA256>` 覆盖 0x0..0x20000 BTL 指纹（默认取本机实测值）。
 
+### 裸分区恢复（SG350H，2026-12-03）
+
+`/api/upload/restore/<分区名>[/<模式>]` 接受**单分区备份镜像**（如 `mtd7.bin`、`sg350h_backup_oob.sh` 产出的 padbad 备份）。模式判别以文件大小为主判据，服务端的大小表是权威：
+
+| 文件大小 vs 分区 | 判定 | 写入语义 |
+|---|---|---|
+| 等于分区大小 | padbad（坏块原位补齐） | 文件块 i → 分区偏移 + i×128K（绝对偏移） |
+| 更小且 128 KiB 对齐 | skipbad（紧凑写） | 文件块 k → 第 k 个**好块**（跳坏块） |
+| 更大 | 拒绝 | 疑似带 OOB 的备份；OOB 写入待真机确认 `_write_oob` 偏移后开放 |
+
+页面 JS 按大小预判模式（设备信息新增 `partitions` 列表含每分区大小与 raw 标记），下拉可手动改；手动模式服务端仍按其期望大小重新校验，不符即拒绝。关键护栏：
+
+- **raw 分区**（boot/kernel0/kernel1/others/vid，内容按绝对地址读取）只接受 padbad 且**全区无坏块**——跳任何一块都会平移镜像；
+- MTD 后备分区（UBI 两半、jffs2 各区）坏块感知，padbad/skipbad 均可；
+- padbad 遇到备份后新长的坏块：该块文件内容全 0xFF 则跳过，**有真实数据则明确失败**（宁可失败不可错位），且失败发生在任何擦除之前；
+- 写前擦除分区全部好块（旧 jffs2/UBI 节点不得残留），写后逐块回读 SHA256，保护区哈希审计照常；
+- `env`（0x180000，512 KiB）单独作为可恢复单元开放——这是改 bootcmd 的主要入口；`others`/`boot` 因含保护窗口/锁定区仍会被 `allowed()` 拒绝；
+- U-Boot 侧注意：`nand read`（`nand_read_skip_bad`）遇坏块是**紧凑语义**（数据前移、不填 FF），坏块进入 bootweb 镜像区间会使加载镜像错位，uImage CRC 拒绝执行——这正是自升级强制两槽全区好块、暂存槽作 TTL 回退的原因。
+
 ## 源码与交付说明
 
 - `src/`：校验、任务、HTTP、擦写及按键入口逻辑。

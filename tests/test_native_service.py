@@ -27,7 +27,7 @@ SG350H_SEED = b"D" * 0x20000 + b"\xff" * 0x1e0000
 
 
 class MemoryHTTP:
-    def __init__(self, lib, *, capabilities=0, layout="d840n-ubi"):
+    def __init__(self, lib, *, capabilities=0, layout="d840n-ubi", sg350h_restore=False):
         self.lib = lib
         self.layout = layout
         f7005 = layout == "f7005"
@@ -35,7 +35,7 @@ class MemoryHTTP:
         seed = nand_seed_f7005() if f7005 else SG350H_SEED if sg350h else nand_seed()
         sim_layout = "f7005" if f7005 else "sg350h" if sg350h else "d840n"
         self.nand = SparseNand(seed, capabilities=capabilities, progress=self.progress,
-                               layout=sim_layout)
+                               layout=sim_layout, sg350h_restore=sg350h_restore)
         # D840N is identified by the installed DTB at 0x1300000. F7005 and the
         # SG350H have no on-flash marker the prober can use: the build/test
         # presets their layout id (1 and 2).
@@ -472,3 +472,119 @@ class SG350HUpgradeServiceTests(unittest.TestCase):
         self.assertEqual(transport.run(), 0)
         self.assertEqual(transport.responses[0]["status"], 409)
         self.assertIn("requires the SG350H layout", transport.responses[0]["body"]["error"])
+
+
+class SG350HRestoreServiceTests(unittest.TestCase):
+    """/api/upload/restore/<name>[/<mode>]: the page's JS size preview picks a
+    mode, the server's size table decides authoritatively, a manually chosen
+    mode must still match its expected size. A validated restore follows the
+    ordinary confirm flow and writes through the restore executor."""
+
+    @classmethod
+    def setUpClass(cls):
+        suffix = ".dll" if sys.platform == "win32" else ".so"
+        path = ROOT / ".build" / ("bootweb-service-test-sg350h" + suffix)
+        if not path.is_file():
+            raise unittest.SkipTest("build with --test-service for the SG350H service DLL")
+        cls.lib = C.CDLL(str(path))
+        cls.lib.bw_test_build.restype = C.c_int
+        if cls.lib.bw_test_build() != 1:
+            raise RuntimeError("refusing a non-synthetic native service test library")
+        cls.lib.bw_serve.argtypes, cls.lib.bw_serve.restype = [C.POINTER(Platform)], C.c_int
+
+    def transport(self):
+        return MemoryHTTP(self.lib, capabilities=0x1ff, layout="sg350h",
+                          sg350h_restore=True)
+
+    def test_state_lists_partitions(self):
+        transport = self.transport()
+        transport.add("GET", "/api/state")
+        self.assertEqual(transport.run(), 0)
+        body = transport.responses[0]["body"]
+        names = [p["name"] for p in body["partitions"]]
+        self.assertIn("env", names)
+        self.assertIn("ubiconcat0", names)
+        self.assertTrue(next(p for p in body["partitions"] if p["name"] == "kernel1")["raw"])
+        self.assertFalse(next(p for p in body["partitions"] if p["name"] == "env")["raw"])
+
+    def test_env_restore_roundtrip_with_confirm_flow(self):
+        es = 0x20000
+        image = (b"BOOTCMD=" + b"x" * 0x38) * (0x80000 // 0x40)
+        digest = hashlib.sha256(image).hexdigest()
+        transport = self.transport()
+        appended = []
+        # "complete" is reported inside the executor while the task is still
+        # WRITING: queue two polls, the last one is served after bw_task_run
+        # returns and therefore observes SUCCESS.
+        transport.on_progress = lambda phase, done, total: (
+            appended.append(True) or (transport.add("GET", "/api/state"),
+                                      transport.add("GET", "/api/state"))
+            if phase == "complete" and not appended else None)
+        transport.add("POST", "/api/upload/restore/env", image)
+        transport.add("GET", "/api/state")
+        transport.add("POST", "/api/confirm", "1\n" + digest + "\n")
+        self.assertEqual(transport.run(), 0)
+        r = transport.responses
+        self.assertEqual(r[0]["status"], 200)
+        self.assertEqual(r[0]["body"]["result"]["writes"][0]["name"], "env")
+        self.assertEqual(r[0]["body"]["result"]["writes"][0]["offset"], 0x180000)
+        self.assertEqual(r[1]["body"]["restore"], {"partition": "env", "mode": "padbad"})
+        self.assertTrue(r[1]["body"]["can_confirm"])
+        self.assertEqual(r[2]["status"], 202)
+        final = transport.responses[-1]
+        self.assertEqual(final["body"]["state"], "success")
+        self.assertEqual(transport.nand.read(0x180000, len(image)), image)
+
+    def test_skipbad_compacted_restore_over_an_injected_bad_block(self):
+        es = 0x20000
+        image = bytes(range(256)) * (0x60000 // 256)
+        digest = hashlib.sha256(image).hexdigest()
+        transport = self.transport()
+        transport.nand.bad.add(0x1a0000)  # second env block died after the backup
+        transport.add("POST", "/api/upload/restore/env", image)  # auto -> skipbad
+        transport.add("GET", "/api/state")
+        transport.add("POST", "/api/confirm", "1\n" + digest + "\n")
+        self.assertEqual(transport.run(), 0)
+        r = transport.responses
+        self.assertEqual(r[0]["status"], 200)
+        self.assertEqual(r[1]["body"]["restore"]["mode"], "skipbad")
+        self.assertEqual(r[2]["status"], 202)
+        self.assertEqual(transport.nand.read(0x180000, es), image[0:es])
+        self.assertEqual(transport.nand.read(0x1a0000, es), b"\xff" * es)
+        self.assertEqual(transport.nand.read(0x1c0000, es), image[es:2 * es])
+        self.assertEqual(transport.nand.read(0x1e0000, es), image[2 * es:3 * es])
+
+    def test_manual_mode_and_bad_names_are_rejected(self):
+        es = 0x20000
+        transport = self.transport()
+        # Path-level rejects first: they never touch the task state.
+        transport.add("POST", "/api/upload/restore/env/bogus", b"\xff" * 0x80000)
+        transport.add("POST", "/api/upload/restore/nope", b"\xff" * 0x80000)
+        transport.add("POST", "/api/upload/restore/ENV", b"\xff" * 0x80000)  # bad charset
+        transport.add("POST", "/api/upload/restore/kernel1/skipbad", b"\xff" * 0x20000)
+        transport.add("POST", "/api/cancel")
+        # A manually chosen mode must match its own expected size.
+        transport.add("POST", "/api/upload/restore/env/padbad", b"\xff" * (es * 2))
+        self.assertEqual(transport.run(), 0)
+        r = transport.responses
+        self.assertEqual(r[0]["status"], 409)
+        self.assertIn("unknown restore mode", r[0]["body"]["error"])
+        self.assertEqual(r[1]["status"], 409)
+        self.assertIn("unknown partition name", r[1]["body"]["error"])
+        self.assertEqual(r[2]["status"], 409)
+        self.assertIn("invalid partition name", r[2]["body"]["error"])
+        self.assertEqual(r[3]["status"], 409)
+        self.assertIn("raw addresses", r[3]["body"]["error"])
+        self.assertEqual(r[5]["status"], 409)
+        self.assertIn("exactly partition-sized", r[5]["body"]["error"])
+        self.assertEqual(transport.nand.events, [])
+
+    def test_oob_sized_backup_is_rejected(self):
+        transport = self.transport()
+        transport.add("POST", "/api/upload/restore/env", b"\x00" * 0x100000)
+        self.assertEqual(transport.run(), 0)
+        r = transport.responses[0]
+        self.assertEqual(r["status"], 409)
+        self.assertIn("larger than the partition", r["body"]["error"])
+        self.assertIn("OOB", r["body"]["error"])
+        self.assertEqual(transport.nand.events, [])
