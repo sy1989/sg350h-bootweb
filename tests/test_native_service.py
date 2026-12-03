@@ -1000,6 +1000,20 @@ class SG350HEnvUbiServiceTests(unittest.TestCase):
         self.assertEqual(transport.nand.read(0x180000, 0x80000)[4:4 + len(chain) + 9],
                          b"bootcmd=" + chain.encode() + b"\0")
 
+    def test_bootcmd_chain_accepts_a_custom_window_address(self):
+        """The device only answers 'is there a chain'; the page parses the
+        offset and decides whether it points at the copy being written. A
+        second copy at 0x4500000 must not look like a missing chain."""
+        transport = self.transport()
+        transport.nand.place(0x180000, self.env_block([
+            (b"bootcmd", b"nand read 0x93000000 0x4500000 0x40000; bootm 0x93000000"),
+        ]))
+        transport.add("GET", "/api/state")
+        self.assertEqual(transport.run(), 0)
+        bootcmd = transport.responses[0]["body"]["bootcmd"]
+        self.assertTrue(bootcmd["checked"])
+        self.assertTrue(bootcmd["has_bootweb"])
+
     def test_env_repair_is_refused_on_the_512k_block(self):
         """The template is 128 KiB with envver; laying it over the head of the
         512 KiB block would erase the vendor variables and leave the block CRC

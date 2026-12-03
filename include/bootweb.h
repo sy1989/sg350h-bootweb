@@ -399,8 +399,9 @@ BW_API int bw_validate(const void *package, size_t length, const char *base_hash
  * readback walks the same good-block order -- exactly what nand_read_skip_bad
  * does for the bootcmd `nand read`. `target` is snapped down to its erase
  * block and the image must fit inside the 4 MiB bootweb window; the default is
- * BW_SG350H_BOOTWEB_OFFSET, which is what bootcmd loads. Writing to any other
- * address does not change what boots. There is no staging copy: a failed or
+ * BW_SG350H_BOOTWEB_OFFSET. The write itself never touches bootcmd: the page
+ * may rewrite the chain separately (its offset is a parameter now), but only
+ * after an explicit confirmation. There is no staging copy: a failed or
  * interrupted write leaves the target unusable and requires TTL + tftp
  * recovery (docs/INSTALL-SG350H.md). Requires a port with real erase/write_page
  * (the SG350H build needs --vendor-write). Never touches anything outside the

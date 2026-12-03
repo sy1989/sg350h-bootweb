@@ -220,9 +220,23 @@ const tableNow=()=>tableId||runningTable();
 /* Whole-flash page is fixed to the VENDOR table regardless of the left-hand
  * table picker: a factory dump's byte offsets are stock offsets. */
 const wholeVisible=()=>!!state&&isSG();
-/* The one thing that makes bootweb come back after a power cut. */
-const BOOTWEB_CHAIN='nand read 0x93000000 0x4300000 0x40000; bootm 0x93000000';
-const hasChain=t=>/4300000/.test(t||'')&&/93000000/.test(t||'');
+/* The one thing that makes bootweb come back after a power cut. The offset is
+ * a parameter: an image may live anywhere in the 4 MiB window, so bootcmd has
+ * to name the copy that should boot. */
+const chainAt=a=>'nand read 0x93000000 '+hex(a)+' 0x40000; bootm 0x93000000';
+const CHAIN_RE=/(nand\s+read\s+0x93000000\s+)0x[0-9a-fA-F]+(\s+0x40000)/i;
+/* Offset the existing chain loads, or null when there is no chain at all. */
+const chainAddr=t=>{const m=/(?:^|[;\s])nand\s+read\s+0x93000000\s+0x([0-9a-fA-F]+)\s+0x40000/i.exec(t||'');
+ return m?Number.parseInt(m[1],16):null;};
+/* A chain counts only when its offset is inside the window, block aligned and
+ * followed by bootm 0x93000000; `want` (optional) pins the exact offset. */
+const hasChain=(t,want)=>{const a=chainAddr(t);
+ return a!==null&&a>=0x4300000&&a<=0x46e0000&&!(a%0x20000)&&
+  /bootm\s+0x93000000/i.test(t||'')&&(want===undefined||a===want);};
+/* Same offset -> leave bootcmd untouched; a different one -> rewrite only the
+ * offset; no chain -> prepend the whole thing. */
+const chainText=(cur,a)=>{const t=(cur||'').trim();
+ return CHAIN_RE.test(t)?t.replace(CHAIN_RE,'$1'+hex(a)+'$2'):chainAt(a)+(t?'; '+t:'');};
 const bootcmdMissing=()=>!!(state&&state.bootcmd&&state.bootcmd.checked&&!state.bootcmd.has_bootweb);
 /* --- "others" and the bootweb window -------------------------------------
  * Both SG350H tables put "others" at 0x04200000 and bootweb at 0x04300000, so
@@ -319,7 +333,7 @@ if(isSG()&&!envTried){envTried=true;loadBootcmd();}
  * page entirely. Offer the one-click fix, and say it once in the log. */
 {const miss=bootcmdMissing();
  $('bootcmdWarn').hidden=!miss;
- if(miss&&!missLogged){missLogged=true;log('bootcmd 缺少启动本页的命令：点「补上启动命令」自动把 '+BOOTWEB_CHAIN+' 接到原命令前面');}}
+ if(miss&&!missLogged){missLogged=true;log('bootcmd 缺少启动本页的命令：点「补上启动命令」自动把 '+chainAt(upgAddrNow())+' 接到原命令前面');}}
 const ip=v.device_ip||'',pc=ip?ip.replace(/\.(\d+)$/,(m,o)=>'.'+(+o===2?3:2)):'192.168.1.3';
 $('addr').textContent=ip?ip+(v.device_port&&v.device_port!==80?':'+v.device_port:''):'未知';
 $('here').textContent=location.host;$('pcip').textContent=pc;
@@ -356,6 +370,13 @@ async function refresh(){if(polling)return;polling=true;try{const r=await fetch(
  * file is chosen there is no meaningful bound, and the field is greyed out
  * unless the page-level advanced switch is on. */
 const UPG_START=0x4300000,UPG_END=0x4700000,UPG_BLOCK=0x20000,UPG_HDR=64;
+/* Offset shown in the upgrade field, clamped and snapped, WITHOUT needing a
+ * chosen image: the bootcmd chain can be edited before the file is picked. */
+function upgAddrNow(){if(!$('upgAdv').checked)return UPG_START;
+ const s=($('upgAddr').value||'').trim();
+ if(!/^0x[0-9a-fA-F]+$/.test(s))return UPG_START;
+ let a=Number.parseInt(s,16);a-=a%UPG_BLOCK;
+ return a<UPG_START?UPG_START:a>UPG_END-UPG_BLOCK?UPG_END-UPG_BLOCK:a;}
 function upgMaxAddr(){const f=$('upgfile').files[0];if(!f)return null;
  const payload=f.size-UPG_HDR;if(payload<1)return null;
  const blocks=Math.ceil(payload/UPG_BLOCK);
@@ -571,8 +592,8 @@ try{const r=await fetch('/api/bootcmd',{cache:'no-store'});const v=await r.json(
  if(!r.ok)throw Error(v.error||('HTTP '+r.status));
  cur=(v.bootcmd||'').trim();$('bootcmd').value=cur;}
 catch(e){return log('读取当前 bootcmd 失败，未写入：'+e.message);}
-if(hasChain(cur))return log('当前 bootcmd 已经包含启动本页的命令');
-const text=BOOTWEB_CHAIN+(cur?'; '+cur:'');
+if(hasChain(cur,upgAddrNow()))return log('当前 bootcmd 已经指向 '+hex(upgAddrNow())+'，无需修改');
+const text=chainText(cur,upgAddrNow());
 $('bootcmd').value=text;showView('tools');writeBootcmd(text);};
 /* Opt-in auto-fix right after an upgrade: the fresh image can only be reached
  * on the NEXT boot if bootcmd loads it. Same read -> prepend chain -> write as
@@ -595,8 +616,8 @@ try{const r=await fetch('/api/bootcmd',{cache:'no-store'});const v=await r.json(
  if(!v.crc_ok)throw Error('env 块 CRC 异常：先整块恢复 env，不会自动写');
  cur=(v.bootcmd||'').trim();}
 catch(e){return log('自动补启动命令失败，未写入：'+e.message);}
-if(hasChain(cur))return log('bootcmd 已包含启动本页的命令，无需自动补');
-const text=BOOTWEB_CHAIN+(cur?'; '+cur:'');
+if(hasChain(cur,upgAddrNow()))return log('bootcmd 已指向 '+hex(upgAddrNow())+'，无需自动补');
+const text=chainText(cur,upgAddrNow());
 $('bootcmd').value=text;
 if(!autofixAsk(text))return log('已跳过自动补启动命令：bootcmd 未改，重启前请手动补上或重刷 bootweb');
 log('自动补启动命令：'+text);
@@ -618,7 +639,7 @@ sending=false;buttons();refresh();};
 $('confirm').onclick=async()=>{if(!state||state.state!=='ready')return;const id=state.id,digest=state.result.sha256;const ok=confirm('确认写入 '+state.result.kind+'？\nSHA256 '+digest+'\n请勿断电。');if(!ok)return;$('confirm').disabled=true;try{render(await post('/api/confirm',id+'\n'+digest+'\n'));}catch(e){log(e.message);refresh();}};
 $('upgrade').onclick=async()=>{const f=$('upgfile').files[0];if(!f)return log('请先选择 bootweb 镜像（.img）');if(f.size>1024*1024+64)return log('镜像超过 1 MiB 上限');
 const tgt=upgradeTarget();if(tgt.error)return log('写入地址无效：'+tgt.error);
-if(tgt.addr!==UPG_START&&!confirm('高级模式：镜像将写到 '+hex(tgt.addr)+'，不是 bootcmd 加载的 0x4300000。\n窗口内坏块会自动跳过（紧凑写，与 nand_read_skip_bad 一致）。\n本次启动不受影响，下次启动仍加载 0x4300000 的旧镜像。\n确认继续？'))return;
+if(tgt.addr!==UPG_START&&!confirm('高级模式：镜像将写到 '+hex(tgt.addr)+'，不是 bootcmd 当前加载的 0x4300000。\n窗口内坏块会自动跳过（紧凑写，与 nand_read_skip_bad 一致）。\n若勾选「升级后自动检查并补上」，升级完会把 bootcmd 指向 '+hex(tgt.addr)+'；不勾选则下次仍启动 0x4300000 的旧镜像。\n确认继续？'))return;
 sending=true;buttons();try{const v=await post(tgt.path,await f.arrayBuffer());log('镜像校验通过（sha256='+v.sha256+'，目标 '+(v.target||hex(tgt.addr))+'），正在写入并回读校验；写坏需 TTL + tftp 恢复，请留意 phase 进度');}catch(e){log('升级失败：'+e.message);}sending=false;buttons();refresh();};
 $('cancel').onclick=async()=>{try{$('board').value='';$('agree').checked=false;render(await post('/api/cancel'));}catch(e){log(e.message);}};
 $('boot').onclick=async()=>{if(!confirm('确认退出恢复模式，继续启动设备上已安装的系统？'))return;try{await post('/api/boot');log('已请求启动系统：本页将失去连接');}catch(e){log(e.message);}};

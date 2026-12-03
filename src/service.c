@@ -284,7 +284,11 @@ static void bootcmd_probe(struct server *s) {
                   s->p->scratch_capacity,e))
         return;                          /* unreadable: report "unknown", not a warning */
     s->bootcmd_checked=1;
-    s->bootcmd_has_bootweb=text_has(value,"4300000")&&text_has(value,"93000000");
+    /* Any offset in the bootweb window counts here: the page parses the offset
+     * and decides whether the chain points at the copy it is about to write.
+     * The device only answers "is there a chain at all", so a custom target
+     * does not look like a missing chain. */
+    s->bootcmd_has_bootweb=text_has(value,"nand read 0x93000000")&&text_has(value,"bootm 0x93000000");
 }
 /* Read the current bootcmd for the editor. check_block streams the CRC over
  * the whole 512 KiB block, get reads only the variable area, so neither needs
