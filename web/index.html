@@ -19,7 +19,7 @@
 <section><h2>设备信息</h2><pre id="device">正在连接…</pre>
 <small>本页地址 <code id="here">…</code> · 设备恢复地址 <code id="addr">…</code> · 电脑请设为同网段静态地址（如 <code id="pcip">…</code>/24），链路自动协商（100M/1G/2.5G）</small></section>
 <section id="restoreSel" class="hidden"><h2>分区刷写 <label class="adv" id="advBox" title="ZWRT 表下显示全部分区卡片"><input id="advMode" type="checkbox">高级模式</label></h2>
-<p id="cardHint" class="hint">每分区一张卡片：选镜像 → 选模式 → 刷写；带锁分区先点卡片解锁。U-Boot 代码区（0x0–0x180000）始终拒绝。</p>
+<p id="cardHint" class="hint">每分区一张卡片：选镜像 → 选模式 → 刷写；带锁分区先点卡片解锁。BTL（0x0–0x20000）与 U-Boot 代码（0x20000–0x180000）始终拒绝。</p>
 <p id="bootcmdWarn" class="warning" hidden>bootcmd 里没有加载本页的命令（<code>nand read … 0x4300000</code> → <code>bootm 0x93000000</code>）：下次开机会直接启动系统（原厂 <code>zxboot</code> 就是这样）。<button id="bootcmdFix" type="button">补上启动命令</button>把它接到原命令前面、原命令兜底，写入前确认完整内容。</p>
 <div id="cards"></div>
 <div id="ubiCard" class="pc hidden"><div class="ph"><b>重建 UBI（ubiconcat0 + ubiconcat1）</b><span id="ubiSz" class="sz"></span></div><div class="pd">擦除后写入空 UBI（等价 ubiformat + 首启重建 rootfs_data）：overlay、配置、插件全部清空且不可恢复；kernel1 的系统不受影响。</div><div class="row"><button id="ubiReset" type="button">重建 UBI</button><span id="ubiNote" class="hint"></span></div></div>
@@ -37,7 +37,7 @@ env 不在分区刷写里：改 bootcmd、整块备份/刷写 env 在「bootweb 
 <div id="wlist"></div>
 <p id="wsum" class="warning"></p>
 <label class="chk" id="wbwLine" hidden><input id="wbw" type="checkbox">同时把 bootcmd 改成系统启动命令（不打算重刷 bootweb 时勾选）</label>
-<label class="chk" id="ubootLine"><input id="includeUboot" type="checkbox" disabled>同时写入 boot 分区（0x0–0x200000：U-Boot 代码 + env，写坏只能串口救砖）</label>
+<label class="chk" id="ubootLine"><input id="includeUboot" type="checkbox" disabled>同时写入 boot 分区（0x0–0x200000：BTL + U-Boot + env，写坏只能串口救砖）</label>
 <div class="row"><button id="restoreWholeBtn" type="button" disabled>一键刷写整片</button><span id="wholeNote" class="hint"></span></div>
 <small>按原厂 mtd1–mtd14 写回；env 不随整片写；每片 ≤16 MiB，失败即停。整片会覆盖 0x4300000 的 bootweb，写后到该页重刷。</small></section>
 <section id="viewTools" class="hidden"><h2>bootweb 与 env <label class="adv" id="upgAdvBox" title="指定 bootweb 写入地址，并打开 env 块备份与刷写"><input id="upgAdv" type="checkbox">高级模式</label></h2>

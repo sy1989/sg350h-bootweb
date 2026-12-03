@@ -76,7 +76,7 @@ PAYLOAD_BYTES=1441792
    固件末尾不是整块时不隐式补齐：长度非 128 KiB 整数倍的镜像默认拒绝，只有请求在模式后带 `_pad`（用户已确认）才接受，
    最后一块擦除后只写文件覆盖的页，其余保持擦除态 0xFF（`restore.pad` 报告字节数），且补齐后不得超出分区末尾。
    备份/dump 不是整块的一律当截断处理，不要加 `_pad`：那会把最后一块的原有内容抹成 0xFF。
-   页面上的「解锁」只是界面门闩，不改变设备策略：boot 的 U-Boot 代码区（0x0..0x180000）在任务校验
+   页面上的「解锁」只是界面门闩，不改变设备策略：boot 的 BTL 与 U-Boot 代码（0x0..0x180000，BTL 占 `0x0..0x20000`）在任务校验
    与执行两层都由 `allowed()` 拒绝，解锁后能写的只是同一分区里保护块之外的部分（env）。跨分区表恢复由 URL 的 `<table>/` 前缀声明，
    服务端只接受 SG350H 的两张表，并按该表做尺寸校验、偏移换算与保护区检查。
 
@@ -87,7 +87,7 @@ PAYLOAD_BYTES=1441792
 - **env 只改一个变量**。SG350H 的 env 是 `0x180000` 起 512 KiB 单副本，CRC 覆盖整块、无 envver。`POST /api/bootcmd`（纯文本 ≤1024 B）由 `bw_env_set()` 执行：解出变量表、只替换 `bootcmd=`、其余变量逐字节保留、尾部写 0、整块 CRC 重算后回读校验。拒绝条件：块 CRC 原本就不符（不在坏块上叠写）、值超长或含换行/非可打印字符、写闸未开。
 - **`/api/env-repair` 对两套 SG350H 布局直接拒绝**。它是 D840N 的 128 KiB 模板修复，会覆盖这一块的头 128 KiB 并用外来变量表替换厂商变量（`ethaddr`/`mtdparts` 一起丢），剩余 384 KiB 又让整块 CRC 失效。写版固件为 bootcmd 编辑器打开了 `BW_CAP_ENV_REPAIR`，所以这条拒绝在路由层显式写死，不能只靠能力位。
 - **重建 UBI 只在 ZWRT 表且写版固件下存在**。`POST /api/ubi-reset` 先回 `202 {"ubi":"accepted"}`，真正的擦写发生在回复之后的服务循环里：因此浏览器断开不影响它，同时也**没有取消**入口。跨度是 `ubiconcat0` 32 MiB + `ubiconcat1` 179 MiB（1688 个好块），跳过坏 PEB 并计数（`state.ubi_skipped`），`kernel1`、`others`、`tags`、`vid` 都不在跨度内。每个好 PEB 写 `UBI#` EC 头，卷表只落在拼接区头两个好块，回读两段头部 `UBI#` 后才算成功。重建后系统是空的，必须重启由首启 `ubimkvol` 建立 `rootfs_data`；中途掉电等于该系统暂时不可启动（可再次重建或整片恢复）。
-- **一个窗口管三条写路径**。写版固件的 adapter 窗口是 `0x180000` 以上整片（`BW_WRITE_START=BW_ENV_SG350H_OFFSET`、`BW_WRITE_END=BW_FLASH_SIZE`），自升级、裸分区恢复、bootcmd 编辑、重建 UBI 共用它；`0x0..0x180000` 的 BTL 与 `u-boot.bin` 在任何窗口之外，任何请求都擦写不到。分区级的保护区（现在只剩 `0x0..0x180000` 的 U-Boot 代码区）仍由 `allowed()`/`protected_regions()` 在每次擦除前逐块检查；`0x4300000` 处的 bootweb 窗口是可写分区，服务从 RAM 运行所以擦它不会中断本次操作，代价是重启后回不到页面。
+- **一个窗口管三条写路径**。写版固件的 adapter 窗口是 `0x180000` 以上整片（`BW_WRITE_START=BW_ENV_SG350H_OFFSET`、`BW_WRITE_END=BW_FLASH_SIZE`），自升级、裸分区恢复、bootcmd 编辑、重建 UBI 共用它；`0x0..0x180000` 的 BTL 与 `u-boot.bin` 在任何窗口之外，任何请求都擦写不到。分区级的保护区（现在只剩 `0x0..0x180000` 的 BTL + U-Boot 代码）仍由 `allowed()`/`protected_regions()` 在每次擦除前逐块检查；`0x4300000` 处的 bootweb 窗口是可写分区，服务从 RAM 运行所以擦它不会中断本次操作，代价是重启后回不到页面。
 - **除 U-Boot 代码区外全部可写（2026-12-03）**。`0x0..0x180000`（BTL + u-boot.bin）是唯一保护区，任务校验和执行两层都拒绝。`others` 里的 bootweb、`tags`（parameter tags）、`vid`（GN25L95 校准）、所有系统分区都是普通可写分区：整片恢复会把它们一起改成备份里的值。代价是三项——0x4300000 被覆盖后重启跑的是备份字节，要重新刷 bootweb 才能再进页面；`tags`/`vid` 是每机数据，用别人的备份恢复就是别人的 MAC/校准；`vid` 写错光模块校准就没了（重新校准需要仪器）。页面的整片恢复确认框把这些逐条写明。
 - **写 `others` 会写掉 bootweb（2026-12-03）**。bootweb 在 `others` 内 +1 MiB 起 4 MiB（`0x4300000..0x4700000`），所以拿别人机器的 `others` 备份（那 4 MiB 通常全 `0xFF`）恢复，bootweb 就没了。页面在上传前就用 `blankBytes()` 检查将要落盘的 4 MiB：全 `0xFF`/全 `0x00` 时卡片上出警告，写明「到「bootweb 与 env」页重刷 bootweb」，并可选同时把 bootcmd 恢复成系统启动命令（剪掉 `nand read … 0x4300000` 与它的 `bootm 0x93000000`，剪空则用该表默认值）。这一步只看文件、不读设备 flash，因此不构成任何额外写操作；真正的写仍是原来那一次带确认的 `others` 恢复。不勾 bootcmd 恢复时，`bootcmd` 会继续指向空的 `0x4300000`——重启前必须先重刷 bootweb。
 - **整片恢复会先看 bootweb，再看分区（2026-12-03）**。整片 dump 的偏移就是 Flash 偏移，所以页面在识别文件、按钮可用之前，

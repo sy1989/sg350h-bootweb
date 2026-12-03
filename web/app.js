@@ -112,19 +112,20 @@ const stock=tables&&tables.find(t=>t.id==='stock'),parts=stock?stock.partitions:
 AStock.forEach((name,i)=>{const p=name==='whole'?{size:0x10000000,offset:0}:parts.find(x=>x.name===name);if(!p)return;
 const row=document.createElement('label'),t=document.createElement('span');
 row.textContent=(L10[name]||name)+'（mtd'+i+'）  ';
-t.textContent=(p.size/1048576).toFixed(1)+' MiB @ '+hex(p.offset)+(i===0?' · 整片视图':i===1?' · 默认跳过（U-Boot+env）':'');
+t.textContent=(p.size/1048576).toFixed(1)+' MiB @ '+hex(p.offset)+(i===0?' · 整片视图':i===1?' · 默认跳过（BTL+U-Boot+env）':'');
 t.className='hint';row.appendChild(t);box.appendChild(row);});}
 /* Partitions the operator must unlock first. Only "boot" is left: it holds the
- * U-Boot code (0x0..0x180000) that the device refuses in every configuration,
- * so the rest of that span (the env block) still needs an explicit unlock.
+ * BTL + U-Boot code (0x0..0x180000, stage1 0x0..0x20000, stage2 after that)
+ * that the device refuses in every configuration, so the rest of that span
+ * (the env block) still needs an explicit unlock.
  * Everything else -- others incl. the running bootweb window, tags, vid, all
  * system partitions -- is writable without a gate (operator decision
  * 2026-12-03); the per-device data in tags/vid is called out in the
  * whole-restore confirmation instead. */
-const LOCK={boot:'含 U-Boot 代码区（0x0–0x180000），写坏只能串口救砖'};
+const LOCK={boot:'含 BTL（0x0–0x20000）与 U-Boot 代码（0x20000–0x180000），写坏只能串口救砖'};
 const lockWhy=p=>LOCK[p.name]||(!p.writable?'含受保护块':'');
 const locked=p=>!opened[p.name]&&!!lockWhy(p);
-function unlock(p){if(!confirm('危险操作：'+p.name+' 属于受保护分区。\n'+lockWhy(p)+'。\n\n解锁后设备仍会拒绝写 U-Boot 代码区（0x0–0x180000），但这段其余内容写错可能导致无法开机，只能靠串口救砖。\n\n确认解锁本次会话？'))return;
+function unlock(p){if(!confirm('危险操作：'+p.name+' 属于受保护分区。\n'+lockWhy(p)+'。\n\n解锁后设备仍会拒绝写 BTL 与 U-Boot 代码（0x0–0x180000），但这段其余内容写错可能导致无法开机，只能靠串口救砖。\n\n确认解锁本次会话？'))return;
 opened[p.name]=1;log('已解锁 '+p.name+'：仅本次页面会话有效');drawParts(true);}
 /* Unlocking is a view gate, not a selection: the card is clicked by hand and
  * only that one partition opens for this page session. */
@@ -527,7 +528,7 @@ const prefix='stock/';
 const blank=(await bootwebScan(file,BOOTWEB_AT,whole.oob?whole.stride:geom().page))==='blank';
 $('wbwLine').hidden=!blank;
 const want=blank&&$('wbw').checked;
-if(!confirm('一键刷写整片：按原厂表写回 '+list.length+' 个分区，boot 分区（0x0–0x200000：U-Boot 代码 + env）'+(withUboot?'一并写入（已勾选解锁）':'除外，env 不写')+'。会覆盖 kernel0/kernel1/usercfg…plugin、parameter tags 与 VID 校准块（每机不同）。'+
+if(!confirm('一键刷写整片：按原厂表写回 '+list.length+' 个分区，boot 分区（0x0–0x200000：BTL + U-Boot + env）'+(withUboot?'一并写入（已勾选解锁）':'除外，env 不写')+'。会覆盖 kernel0/kernel1/usercfg…plugin、parameter tags 与 VID 校准块（每机不同）。'+
  (blank?'\n\n备份里 bootweb 窗口是空的：写完 bootweb 就没了，重启回不到本页——结束后到「bootweb 与 env」页重刷。'+(want?'\n已勾选同时恢复 bootcmd。':'\n未勾选：若 bootcmd 指向 0x4300000，重启前必须先重刷 bootweb。'):'')+
  '\n\n任一分区失败即停止，不回滚。确认继续？'))return;
 sending=true;buttons();
