@@ -325,6 +325,47 @@ static void diag_run(struct server *s,int fd) {
     append(&o,"],\"ms\":");number(&o,(uint32_t)(t1-t0));append(&o,"}");
     reply(s,fd,200,"application/json; charset=utf-8",o.data,o.n);
 }
+/* ---- Reset key, read-only ------------------------------------------------
+ * ZWRT source agrees with this image on all four numbers:
+ *   zx279133-star-sg350h.dts  button-reset gpios = <&gpio0 0 ACTIVE_LOW>
+ *   zx279133.dtsi             gpio0 gpio-ranges = <&pinctrl 0 14 1>
+ *   pinctrl driver            bank0 range "count 3 width 2" puts pin12/13/14
+ *                             at shift 25/27/29, so pin14 = 0x10e20000[30:29];
+ *                             gpio_mux_ranges entry {14,1,1} => GPIO is 1
+ *   gpio driver               DIR at +0x00 (1=output), DATA at +0x14, bit =
+ *                             line, readw
+ * NOTHING here writes: an unexpected mux or an output direction is reported,
+ * never repaired - an unverified GPIO mux must not be touched. Reading an
+ * aperture this U-Boot may not have mapped would fault and kill the service,
+ * so this is a route the operator asks for; the auto-run self test never
+ * calls it. */
+static void key_read(struct server *s,int fd) {
+#if defined(__aarch64__)
+    struct output o;uint32_t mux;unsigned field,dir,raw;const char *detail;
+    bw_zero(&o,sizeof(o));
+    mux=*(volatile uint32_t *)0x10e20000u;
+    field=(mux>>29)&3u;
+    dir=(unsigned)(*(volatile uint16_t *)0x10d10000u&1u);
+    raw=(unsigned)(*(volatile uint16_t *)0x10d10014u&1u);
+    if(field!=1u)detail="pin14 不在 GPIO 功能（mux 不是 01），读数无效";
+    else if(dir)detail="pin14 是输出方向，读数无效";
+    else if(!raw)detail="Reset 键按下（line0 低）";
+    else detail="Reset 键松开（line0 高）";
+    append(&o,"{\"mux\":");number(&o,field);
+    append(&o,",\"dir\":\"");append(&o,dir?"out":"in");append(&o,"\"");
+    append(&o,",\"raw\":");number(&o,raw);
+    append(&o,",\"valid\":");number(&o,(field==1u&&!dir)?1u:0u);
+    append(&o,",\"pressed\":");number(&o,(field==1u&&!dir&&!raw)?1u:0u);
+    append(&o,",\"detail\":\"");append(&o,detail);append(&o,"\"}");
+    reply(s,fd,200,"application/json; charset=utf-8",o.data,o.n);
+#else
+    static const char msg[]=
+        "{\"mux\":0,\"dir\":\"in\",\"raw\":0,\"valid\":0,\"pressed\":0,"
+        "\"detail\":\"仅真机检查：宿主编译不读物理寄存器\"}";
+    (void)s;
+    reply(s,fd,200,"application/json; charset=utf-8",msg,sizeof(msg)-1);
+#endif
+}
 static void reject(struct server *s,int fd,const char *msg) {
     struct output o;bw_zero(&o,sizeof(o));append(&o,"{\"error\":\"");append(&o,msg);append(&o,"\"}");reply(s,fd,409,"application/json",o.data,o.n);
 }
@@ -470,6 +511,7 @@ static void serve_one(struct server *s,int fast) {
         else if(bw_string(r.path,"/api/layouts"))layouts(s,fd);
         else if(bw_string(r.path,"/api/bootcmd"))bootcmd_get(s,fd);
         else if(bw_string(r.path,"/api/diag"))diag_run(s,fd);
+        else if(bw_string(r.path,"/api/key"))key_read(s,fd);
         else reject(s,fd,"GET route not allowed");
         goto close;
     }

@@ -24,6 +24,7 @@ int bw_http_parse(const void *v,size_t n,struct bw_request *r,char error[BW_ERRO
          bw_string(r->path,"/api/upload/stock")||bw_string(r->path,"/api/upload/zwrt")||
          bw_string(r->path,"/api/layouts")||bw_string(r->path,"/api/bootcmd")||
          bw_string(r->path,"/api/diag")||
+         bw_string(r->path,"/api/key")||
          bw_string(r->path,"/api/ubi-reset")||
          bw_string(r->path,"/api/upgrade")||
          bw_string(r->path,"/api/confirm")||bw_string(r->path,"/api/cancel")||bw_string(r->path,"/api/boot")||bw_string(r->path,"/api/reboot")||

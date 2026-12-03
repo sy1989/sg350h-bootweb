@@ -119,9 +119,17 @@ nand read 0x93000000 0x4300000 0x80000
 bootm 0x93000000 serve
 ```
 
-`serve` 参数强制常驻服务模式（SG350H 构建不采样 Reset 键：该板 gpio0 line0 的
-pinctrl 映射未实测，铁律禁止碰未验证的 GPIO mux）。服务起来后串口会打印
-`attach-readonly-net-ready`、MAC 与 token。
+`serve` 参数强制常驻服务模式（SG350H 构建仍不采样 Reset 键，服务入口只有这一条）。
+键本身的映射已经和 ZWRT 源码核过、是对的：`zx279133-star-sg350h.dts` 的 `button-reset`
+是 `gpio0` line0、`GPIO_ACTIVE_LOW`；`zx279133.dtsi` 的 `gpio-ranges` 把 line0 映到
+pinctrl **pin14**；注入的 pinctrl 驱动里 bank0 第三段（count 3 width 2）让 pin14 落在
+`0x10e20000` 的 bits[30:29]，且 `gpio_mux_ranges` 的 `{14,1,1}` 表示 pin14 的 GPIO 值是
+**01**；GPIO 驱动的 DATA 在 `+0x14`、位号等于 line 号，所以是 `0x10d10014` bit0。
+没打开的只是**上机实测**这一环，而它现在可以在页面上补：自检页的「读取 Reset 键」
+（`GET /api/key`）只读 mux/DIR/DATA 三个位置、不写任何寄存器，松开读一次、按住读一次，
+两次结论不同就说明引脚与极性都对；mux 不是 01 或 DIR 是输出时直接报「读数无效」而不去修。
+它**不进**自动自检——读的是 U-Boot 未必映射的寄存器，踩空会当场异常，第一次请接着串口点。
+服务起来后串口会打印 `attach-readonly-net-ready`、MAC 与 token。
 
 **恢复地址 192.168.1.2**（与厂商 U-Boot 自己的 `ipaddr` 分属不同地址，互不冲突），
 电脑设静态 `192.168.1.3/24`，无需网关。地址/端口/窗口均可编译期改：

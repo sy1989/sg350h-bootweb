@@ -373,6 +373,24 @@ class SG350HServiceTests(unittest.TestCase):
         # The whole point: no erase and no write may be queued by a self test.
         self.assertEqual(transport.nand.events, [])
 
+    def test_key_probe_is_a_separate_read_only_route(self):
+        # The Reset-key read touches two MMIO apertures the vendor U-Boot may
+        # not map, so it must never be part of the auto-run self test: /api/diag
+        # has no key item, and the route is only reached when asked for.
+        transport = MemoryHTTP(self.lib, layout="sg350h")
+        transport.add("GET", "/api/diag")
+        transport.add("GET", "/api/key")
+        self.assertEqual(transport.run(), 0)
+        diag, key = transport.responses
+        self.assertNotIn("key", {i["id"] for i in diag["body"]["items"]})
+        self.assertEqual(key["status"], 200)
+        body = key["body"]
+        # Host builds must not pretend to have read a physical register.
+        self.assertEqual(body["valid"], 0)
+        self.assertEqual(body["pressed"], 0)
+        self.assertIn("仅真机", body["detail"])
+        self.assertEqual(transport.nand.events, [])
+
     def test_cross_target_switches_validation_table_both_ways(self):
         transport = MemoryHTTP(self.lib, layout="sg350h")
         transport.add("POST", "/api/upload/stock", self.stock())   # gates pass -> refuse

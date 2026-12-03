@@ -65,6 +65,25 @@ ms.textContent=(v.ms||0)+' ms';diagRan=true;
 }catch(e){box.textContent='自检失败：'+e.message;ms.textContent='';}
 }
 $('diagRun').onclick=()=>{diagRan=false;runDiag();};
+/* Same row renderer, but the device decides valid/pressed and the text; this
+ * only paints. Kept out of runDiag() on purpose: the read touches two MMIO
+ * apertures the vendor U-Boot may not map, and a fault there would kill the
+ * service, so the operator asks for it explicitly. */
+function dgRow(box,level,name,detail){
+const row=document.createElement('div');row.className='dg l'+level;
+const dot=document.createElement('i');
+const b=document.createElement('b');b.textContent=name;
+const s=document.createElement('span');s.textContent=detail;
+row.append(dot,b,s);box.textContent='';box.append(row);}
+$('keyRun').onclick=async()=>{
+const box=$('keyList');box.textContent='';$('keyNote').textContent='读取中…';
+try{
+const r=await fetch('/api/key',{cache:'no-store'});const v=await r.json();
+if(!r.ok)throw Error(v.error||('HTTP '+r.status));
+dgRow(box,v.valid?(v.pressed?1:2):1,'mux='+v.mux+' '+v.dir,v.detail);
+$('keyNote').textContent=v.pressed?'按住状态：松开后再读一次应变「松开」':'松开状态：按住不放再读一次应变「按下」';
+}catch(e){box.textContent='读取失败：'+e.message;$('keyNote').textContent='';}
+};
 const layoutNote=v=>v.layout==='f7005'?'（u-boot/others/parameter tags/kernel/ubi）':v.layout==='d840n-ubi'?'（boot/bootweb/kernel/dtb/ubi）':v.layout==='sg350h'||v.layout==='sg350h-stock'?'（左侧可切原厂/ZWRT 两张表）':'';
 const mb=n=>Math.round(n/1048576);
 const isSG=()=>state&&(state.layout==='sg350h'||state.layout==='sg350h-stock');
