@@ -1,4 +1,5 @@
 .build/
+.workbuddy/
 # Build outputs (tools/build.py + tools/mk_*.py). Attach flashable images to a
 # release instead of committing ~160 KiB of new blobs on every commit.
 out/
