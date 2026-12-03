@@ -21,6 +21,7 @@ python tools/mk_sg350h_img.py            # -> out/bootweb-sg350h.img
   `2ddcc300c1116a019e66a3cff88c836002dd6c26ed37f11cd2b26607c3656b39`，不匹配则拒绝启动服务。
 - 运行时自动识别当前布局：读 0x200000 首页，`UBI#` → ZWRT（layout 2），否则原厂（layout 3）。
   页面左栏可手动切换原厂 14 分区表与 ZWRT 7 分区表（`GET /api/layouts` 返回两张表，
+  左栏列表按 `mtd1（boot）` 排（mtd 编号成列、名称在括号里，点击跳到该卡片），
   卡片按所选表列出每个分区的信息、镜像、模式与刷写按钮）；受保护的 boot/others/tags/vid
   默认灰显，点卡片确认危险提示后才解锁。跨表恢复的 URL 带表名：
   `/api/upload/restore/<stock|zwrt>/<分区>/<模式>[/<偏移>]`。

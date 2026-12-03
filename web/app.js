@@ -183,8 +183,12 @@ if(p.name==='others'&&!lock){
  c.bw=w;c.bwLine=line;c.bwBox=bx;
 }
 box.appendChild(el);cards.push(c);
-const a=document.createElement('a');a.href='#pc-'+p.name;a.textContent=partLabel(id,p);
-if(lock)a.className='off';const n=document.createElement('i');n.textContent=(lock?'锁 · ':'')+(p.size/1048576)+' MiB';a.appendChild(n);nav.appendChild(a);}
+/* The left list reads mtd first (mtd1（boot）), so the indices line up in a
+ * column and the partition names start at the same x. */
+const a=document.createElement('a');a.href='#pc-'+p.name;
+const [mi,mn]=mtdOf(id,p.name),k=document.createElement('b');
+k.textContent=mi<0?'':'mtd'+mi;a.append(k,mi<0?mn:'（'+mn+'）');
+if(lock)a.className='off';const t=document.createElement('i');t.textContent=(lock?'锁 · ':'')+(p.size/1048576)+' MiB';a.appendChild(t);nav.appendChild(a);}
 if(ubiAvail()){$('ubiCard').classList.remove('hidden');$('ubiSz').textContent=tableParts().filter(p=>p.name.startsWith('ubiconcat')).map(p=>(p.size/1048576).toFixed(1)+' MiB @ '+hex(p.offset)).join(' + ');}else $('ubiCard').classList.add('hidden');
 buttons();}
 /* Whole-flash restore now lives on its own page and is fixed to the VENDOR

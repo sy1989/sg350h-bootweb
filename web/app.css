@@ -10,9 +10,10 @@ aside{position:sticky;top:18px;background:var(--panel);border:1px solid var(--bo
 aside h2{margin-top:0}
 aside select{width:100%;padding:8px 10px;background:var(--panel-2);color:inherit;border:1px solid var(--border);border-radius:10px}
 #pnav{display:grid;gap:3px;margin-top:2.2em;max-height:56vh;overflow:auto}
-#pnav a{display:flex;justify-content:space-between;gap:8px;padding:6px 9px;border-radius:8px;border:1px solid transparent;color:var(--fg);text-decoration:none;font-size:.86rem}
+#pnav a{display:flex;gap:8px;padding:6px 9px;border-radius:8px;border:1px solid transparent;color:var(--fg);text-decoration:none;font-size:.86rem}
 #pnav a:hover{background:var(--panel-2);border-color:var(--border)}#pnav a.off{color:var(--muted)}
-#pnav i{font-style:normal;color:var(--muted);font-size:.72rem;white-space:nowrap}
+#pnav b{font-weight:400;min-width:3.4em;color:var(--muted)}
+#pnav i{margin-left:auto;font-style:normal;color:var(--muted);font-size:.72rem;white-space:nowrap}
 #cards{display:grid;gap:10px;margin:12px 0}
 .pc{border:1px solid var(--border);border-radius:12px;padding:12px 14px;background:var(--panel-2)}
 .pc.locked{opacity:.6;border-style:dashed;cursor:pointer}.pc.locked:hover{opacity:.8}
