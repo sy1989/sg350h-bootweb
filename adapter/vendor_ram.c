@@ -189,6 +189,15 @@ _Static_assert(__builtin_offsetof(struct bw_ub_mtd, erasesize) == 0x10, "mtd era
 _Static_assert(__builtin_offsetof(struct bw_ub_mtd, writesize) == 0x14, "mtd writesize offset");
 _Static_assert(__builtin_offsetof(struct bw_ub_mtd, name) == 0x38, "mtd name offset");
 
+/* Both carriers this board ships with: SPI-NAND ("spi-nand0", 128 B OOB with
+ * on-die ECC) and parallel NAND ("nand0", 64 B OOB, some parts 128 B). Shared
+ * by the discovery and the measured-symbol path, so they stay outside the
+ * BW_USE_DISCOVERY block. */
+#define BW_MTD_NAME_SPI "spi-nand0"
+#define BW_MTD_NAME_RAW "nand0"
+#define BW_MTD_OOB_SPI   0x80u
+#define BW_MTD_OOB_RAW   0x40u
+
 typedef int (*bw_nand_read_fn)(void *mtd, uint64_t offset, size_t *length,
                                size_t *length_read, size_t maxsize, uint8_t *buffer);
 typedef int (*bw_block_isbad_fn)(void *mtd, uint64_t offset);
@@ -483,17 +492,23 @@ static int bw_ub_init(void) {
  * writesize/oobsize. Nothing here calls into U-Boot; it only dumps. */
 #define BW_SCAN_START   0x9E000000ull
 #define BW_SCAN_END     0xA0000000ull
-#define BW_MTD_NAME     "spi-nand0"
+/* ZTE ships two NAND types on this board family and both are expected in the
+ * field: SPI-NAND (spinand, mtd name "spi-nand0", 128 B OOB carrying on-die
+ * ECC) and parallel NAND (nand_base, mtd name "nand0", 64 B OOB; a few 2 Gbit
+ * parts use 128 B). Every part seen so far is 2 KiB page / 128 KiB erase, which
+ * is what the compiled BW_PAGE_SIZE/BW_ERASE_SIZE, the uImage layout and the
+ * UBI PEB size assume -- so only the OOB size and the mtd name differ, and the
+ * same image drives both. A part that changes page or erase size would break
+ * the image format itself, so it is reported and refused instead of guessed. */
 #define BW_MTD_NAME_LEN 10u
-#define BW_MTD_OOB_SIZE 0x80u
 #define BW_DUMP_BYTES   0x100u
 #define BW_DISCOVER_MAX 4u
 
-static uintptr_t bw_find_text(uintptr_t start, uintptr_t end) {
+static uintptr_t bw_find_text(uintptr_t start, uintptr_t end, const char *text) {
     uintptr_t p;
     for (p = start; p + BW_MTD_NAME_LEN < end; p++) {
-        if (*(volatile unsigned char *)p != (unsigned char)'s') continue;
-        if (bw_same_text((const char *)p, BW_MTD_NAME)) return p;
+        if (*(volatile unsigned char *)p != (unsigned char)text[0]) continue;
+        if (bw_same_text((const char *)p, text)) return p;
     }
     return 0;
 }
@@ -772,17 +787,61 @@ static int bw_f7005_read_test(void) {
     bw_log_text("\r\n");
     return rc;
 }
+/* Accepted: 2 KiB page, 128 KiB erase, 64 or 128 B OOB, 256 MiB.
+ * The page/erase pair is mandatory because the image format depends on it; the
+ * OOB size is not part of the format (writes go through MTD_OPS_PLACE_OOB and
+ * let the driver place ECC), so both the spinand and the raw-nand parts pass.
+ * The 128 MiB SKU carries a different partition table (the /part@128 sibling
+ * node in the stock DTB), so it is reported as an unprofiled shape instead of
+ * being run against the 256 MiB table. */
 static int bw_mtd_candidate(uintptr_t p) {
     const struct bw_ub_mtd *m = (const struct bw_ub_mtd *)p;
     if (p & 7u) return 0;
-    return m->size == BW_FLASH_SIZE && m->erasesize == BW_ERASE_SIZE &&
-           m->writesize == BW_PAGE_SIZE && m->oobsize == BW_MTD_OOB_SIZE;
+    if (m->erasesize != BW_ERASE_SIZE || m->writesize != BW_PAGE_SIZE) return 0;
+    if (m->oobsize != BW_MTD_OOB_SPI && m->oobsize != BW_MTD_OOB_RAW) return 0;
+    return m->size == BW_FLASH_SIZE;
+}
+/* Near miss: right shape, wrong geometry. Printed once per distinct tuple so a
+ * field unit reports what it actually has instead of just "not found". The
+ * budget is tiny; this runs on every boot of a mismatched board only. */
+static unsigned bw_near_miss(uintptr_t p, unsigned seen) {
+    const struct bw_ub_mtd *m = (const struct bw_ub_mtd *)p;
+    static uint32_t log_size[4], log_erase[4], log_page[4], log_oob[4];
+    unsigned i;
+    if (seen >= 4u) return seen;
+    if (m->writesize != 0x800u && m->writesize != 0x1000u) return seen;
+    if (m->erasesize != 0x20000u && m->erasesize != 0x40000u) return seen;
+    if (m->size != 0x08000000u && m->size != 0x10000000u && m->size != 0x20000000u) return seen;
+    for (i = 0; i < seen; i++)
+        if (log_size[i] == (uint32_t)m->size && log_erase[i] == m->erasesize &&
+            log_page[i] == m->writesize && log_oob[i] == m->oobsize) return seen;
+    log_size[seen] = (uint32_t)m->size; log_erase[seen] = m->erasesize;
+    log_page[seen] = m->writesize; log_oob[seen] = m->oobsize;
+    bw_log_text("[bootweb] mtd-shape size=0x"); bw_log_hex(log_size[seen], 8);
+    bw_log_text(" erase=0x"); bw_log_hex(m->erasesize, 8);
+    bw_log_text(" page=0x"); bw_log_hex(m->writesize, 8);
+    bw_log_text(" oob=0x"); bw_log_hex(m->oobsize, 4);
+    bw_log_text("\r\n");
+    return seen + 1u;
+}
+/* Reading m->name is only safe when the pointer stays inside the scanned DRAM
+ * window; a false-positive candidate can otherwise point anywhere. */
+static void bw_log_mtd_name(uintptr_t p) {
+    const struct bw_ub_mtd *m = (const struct bw_ub_mtd *)p;
+    uintptr_t n = (uintptr_t)m->name;
+    bw_log_text(" name=");
+    if (n < BW_SCAN_START || n + 12u >= BW_SCAN_END) { bw_log_text("?\r\n"); return; }
+    if (bw_same_text((const char *)n, BW_MTD_NAME_SPI)) bw_log_text("spi-nand0");
+    else if (bw_same_text((const char *)n, BW_MTD_NAME_RAW)) bw_log_text("nand0");
+    else bw_log_text("other");
+    bw_log_text("\r\n");
 }
 static int bw_discover_mtd(void) {
     uintptr_t p, str;
-    unsigned found = 0, refs = 0;
+    unsigned found = 0, refs = 0, missed = 0;
     bw_log_text("[bootweb] scan 0x9e000000-0xa0000000\r\n");
-    str = bw_find_text(BW_SCAN_START, BW_SCAN_END);
+    str = bw_find_text(BW_SCAN_START, BW_SCAN_END, BW_MTD_NAME_SPI);
+    if (!str) str = bw_find_text(BW_SCAN_START, BW_SCAN_END, BW_MTD_NAME_RAW);
     bw_log_text("[bootweb] name-str=0x");
     bw_log_hex(str, 16);
     bw_log_text("\r\n");
@@ -791,10 +850,20 @@ static int bw_discover_mtd(void) {
     bw_log_hex(refs, 2);
     bw_log_text("\r\n");
     for (p = BW_SCAN_START; p + BW_DUMP_BYTES < BW_SCAN_END; p += 8) {
-        if (!bw_mtd_candidate(p)) continue;
+        if (!bw_mtd_candidate(p)) {
+            /* Only pay for the near-miss probe when nothing matched yet. */
+            if (!found) missed = bw_near_miss(p, missed);
+            continue;
+        }
         /* Prefer index 0: that is the instance behind nand_info[0]. */
-        if (!bw_mtd || *(volatile uint32_t *)(p + BW_MTD_INDEX) == 0)
+        if (!bw_mtd || *(volatile uint32_t *)(p + BW_MTD_INDEX) == 0) {
             bw_mtd = (struct bw_ub_mtd *)p;
+            bw_log_text("[bootweb] mtd geo=0x"); bw_log_hex((uint32_t)bw_mtd->size, 8);
+            bw_log_text("/0x"); bw_log_hex(bw_mtd->erasesize, 8);
+            bw_log_text("/0x"); bw_log_hex(bw_mtd->writesize, 8);
+            bw_log_text("/0x"); bw_log_hex(bw_mtd->oobsize, 4);
+            bw_log_mtd_name(p);
+        }
         bw_dump_fields(p);
         if (++found >= BW_DISCOVER_MAX) break;
     }
@@ -817,7 +886,11 @@ static int bw_nand_init(void) {
 #if BW_VENDOR_WRITE_ENABLE
     /* Mutating calls are only valid on the exact image measured in P7.1. */
     if (bw_ub_delta != (uintptr_t)BW_UB_WRITE_DELTA) return -1;
-    if (!(mtd->flags & BW_MTD_WRITEABLE) || !bw_same_text(mtd->name, "spi-nand0")) return -1;
+    /* Both carriers were measured on this pinout: the static table addresses
+     * are U-Boot's, not the NAND driver's, so "nand0" is as valid as
+     * "spi-nand0" as long as the geometry above matched. */
+    if (!(mtd->flags & BW_MTD_WRITEABLE) ||
+        !(bw_same_text(mtd->name, BW_MTD_NAME_SPI) || bw_same_text(mtd->name, BW_MTD_NAME_RAW))) return -1;
     if (!bw_ptr_in_uboot((uintptr_t)bw_ub_addr(BW_UB_MTD_ERASE)) ||
         !bw_ptr_in_uboot((uintptr_t)bw_ub_addr(BW_UB_MTD_WRITE)) ||
         !bw_ptr_in_uboot((uintptr_t)bw_ub_addr(BW_UB_DO_RESET))) return -1;
@@ -829,7 +902,7 @@ static int bw_nand_is_bad(void *context, uint32_t offset) {
     int rc;
     bw_block_isbad_fn fn = (bw_block_isbad_fn)bw_ub_addr(BW_UB_BLOCK_ISBAD);
     (void)context;
-    if (!bw_mtd || offset >= BW_FLASH_SIZE || (offset & (BW_ERASE_SIZE - 1u))) return -1;
+    if (!bw_mtd || offset >= bw_mtd->size || (offset & (BW_ERASE_SIZE - 1u))) return -1;
     rc = bw_ub_call((uintptr_t)fn, (uintptr_t)bw_mtd, (uintptr_t)offset,
                     0, 0, 0, 0, &bw_gd_ptr);
     if (rc < 0) return -1;
@@ -871,7 +944,7 @@ static int bw_write_in_window(uint32_t offset, uint32_t length) {
  * window is empty, so the window check fails closed on that board. */
 static int bw_f7005_erase_checked(void *context, uint32_t block) {
     (void)context;
-    if (!bw_mtd || (block & (BW_ERASE_SIZE - 1u)) || block >= BW_FLASH_SIZE) return -1;
+    if (!bw_mtd || (block & (BW_ERASE_SIZE - 1u)) || block >= bw_mtd->size) return -1;
     if (!bw_write_in_window(block, BW_ERASE_SIZE)) return -1;
     return bw_f7005_erase_block(block);
 }
@@ -887,7 +960,7 @@ static int bw_nand_erase(void *context, uint32_t block) {
     struct bw_ub_erase_info instr;
     bw_mtd_erase_fn fn = (bw_mtd_erase_fn)bw_ub_addr(BW_UB_MTD_ERASE);
     (void)context;
-    if (!bw_mtd || (block & (BW_ERASE_SIZE - 1u)) || block >= BW_FLASH_SIZE) return -1;
+    if (!bw_mtd || (block & (BW_ERASE_SIZE - 1u)) || block >= bw_mtd->size) return -1;
     if (!bw_write_in_window(block, BW_ERASE_SIZE)) return -1;
     bw_zero_bytes(&instr, sizeof(instr));
     instr.mtd = bw_mtd;

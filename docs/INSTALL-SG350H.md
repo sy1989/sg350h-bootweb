@@ -21,6 +21,40 @@ python tools/mk_sg350h_img.py            # -> ../out/bootweb-sg350h.img
 - **所有写入 fail-closed**：本版没有 SG350H 写入器，erase/write 恒 -1；
   保护区策略见下。
 
+## 两种 NAND 载体（SPI-NAND / 并行 NAND）
+
+同一套固件在这个板族上出现过两种存储载体，bootweb 的同一份镜像要能都认：
+
+| 载体 | mtd 名 | 驱动 | 典型几何 | OOB |
+|---|---|---|---|---|
+| SPI-NAND | `spi-nand0` | `spinand` | 2 KiB 页 / 128 KiB 块 / 256 MiB | 128 B（含片内 ECC） |
+| 并行 NAND | `nand0` | `nand_base` | 2 KiB 页 / 128 KiB 块 / 256 MiB | 64 B（部分 2 Gbit 料号 128 B） |
+
+运行时发现据此放行两种组合：
+
+- **页/块大小 2 KiB/128 KiB 是硬条件**。镜像格式（uImage 数据长度、UBI PEB=128 KiB、
+  分区表偏移）都建立在这个粒度上，换了就不是"同一份镜像"了。
+- **OOB 大小不是硬条件**。写路径走 `mtd->_write_oob` 的 `MTD_OPS_PLACE_OOB`，只给
+  数据页、由驱动自己放 ECC，所以 64 B 和 128 B 的料号都能用同一份代码。
+- `struct mtd_info` 的字段偏移是 U-Boot 编译出来的**结构布局**，与驱动无关（`spinand`
+  和 `nand_base` 填的是同一张表），所以实测的 0x70 `_erase` / 0x98 `_read_oob` /
+  0xa0 `_write_oob` 对两种载体同样有效。
+- 串口会打印实际命中值，先看这一行再判断有没有必要重编：
+
+```
+[bootweb] mtd geo=0x10000000/0x20000/0x800/0x80 name=spi-nand0
+```
+
+发现不了但形状接近时（例如 4 KiB 页 / 256 KiB 块、128 MiB SKU），会打印
+`[bootweb] mtd-shape size=0x… erase=0x… page=0x… oob=0x…` 而不是静默失败，
+照这行就能判断要不要新增 profile。**未接受**的两类：4 KiB 页/256 KiB 块（页粒度
+与镜像格式不符）、128 MiB SKU（分区表是 DTB 里的 `/part@128` 兄弟节点，与 256 MiB
+表不同，不能拿 256 MiB 表去写）。
+
+并行 NAND 上**写路径仍需真机复验**：读路径（`_read_oob` + `MTD_OPS_PLACE_OOB`）两家
+语义一致，但 `nand_base` 的 ECC 放置与 `spinand` 的片内 ECC 不同，第一次写必须先用
+`--f7005-write-test` 之外的单块试验确认回读 CRC。
+
 ## 写入策略（默认构建）
 
 | 区域 | 范围 | 默认 | 说明 |
@@ -50,11 +84,11 @@ tftpboot 0x93000000 bootweb-sg350h.img
 # 2. 擦除 others 空闲尾部（不要动 0x4200000..0x4300000 的 tag 与 0x4780000 的 VID 块）
 nand erase 0x4300000 0x400000
 
-# 3. 写入（长度用镜像实际值，mk_sg350h_img.py 会打印，页对齐；当前 0x28000）
-nand write 0x93000000 0x4300000 0x28000
+# 3. 写入（长度用镜像实际值，mk_sg350h_img.py 会打印，页对齐；当前 0x2a000）
+nand write 0x93000000 0x4300000 0x2a000
 
 # 4. 试运行（不改动 bootcmd）
-nand read 0x93000000 0x4300000 0x28000
+nand read 0x93000000 0x4300000 0x2a000
 bootm 0x93000000 serve
 ```
 
@@ -94,7 +128,7 @@ setenv bootcmd 'nand read 0x93000000 0x4300000 0x40000; bootm 0x93000000; zxboot
 saveenv
 ```
 
-- 读取长度故意给到 0x40000（镜像当前 0x28000）：留出后续版本增长的余量，bootcmd 不用跟着改；
+- 读取长度故意给到 0x40000（镜像当前 0x2a000）：留出后续版本增长的余量，bootcmd 不用跟着改；
   `nand_read_skip_bad` 是“凑够长度为止”，多读的部分 bootm 不解析。
 - `; zxboot` 兜底：5 秒窗口内无人访问 `/recover` 即返回，原厂系统照常启动。
 - 只想手动进入时不要改 bootcmd，保留 `bootweb` 变量即可：
@@ -146,10 +180,10 @@ saveenv
 若运行槽写坏（bootm 启动失败停提示符），暂存槽 0x4500000 仍有一份完整镜像：
 
 ```
-nand read 0x93000000 0x4500000 0x28000
+nand read 0x93000000 0x4500000 0x2a000
 nand erase 0x4300000 0x400000
-nand write 0x93000000 0x4300000 0x28000
-nand read 0x93000000 0x4300000 0x28000; bootm 0x93000000 serve
+nand write 0x93000000 0x4300000 0x2a000
+nand read 0x93000000 0x4300000 0x2a000; bootm 0x93000000 serve
 ```
 
 长度以 `/api/state` 或升级响应中的镜像长度为准（页对齐向上取整）。
