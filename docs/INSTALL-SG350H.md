@@ -77,7 +77,8 @@ python tools/mk_sg350h_img.py            # -> out/bootweb-sg350h.img
 
 页面恢复时这些范围是**按分区**发布给浏览器的（`/api/state` 的 `partitions[].writable` 与
 `protected`）：整片 dump 被切成 ≤16 MiB 的片，`boot` 只会排它尾部 512 KiB（即 `env`），
-`others` 整段 6 MiB 都可写，包括 0x4300000 处的 bootweb。只有含 U-Boot 代码区的请求在擦除前被拒绝，
+`others` 整段 6 MiB 都可写，包括 0x4300000 处的 bootweb（页面在选文件时会检查这 4 MiB：没有内容就提示会刷掉 bootweb、
+提示到「3. bootweb 自升级」重刷，并可选同时恢复 bootcmd）。只有含 U-Boot 代码区的请求在擦除前被拒绝，
 不会写一半再失败。
 
 每张分区卡片带勾选框：选中整片 dump 时未锁定分区自动全勾；灰显分区的「解锁」和「一键解锁（不勾选）」

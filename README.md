@@ -274,6 +274,18 @@ boot / others / tags / vid 一个坏块都没有，「固定偏移读的分区�
 
 原厂 15 条按顺序是 `baudrate`、`bootargs`、`bootcmd=zxboot`、`bootdelay`、`ethact`、`ethaddr`、`ext_args`、`fdtcontroladdr`、`ipaddr`、`mtdids`、`mtdparts`、`serverip`、`stderr`、`stdin`、`stdout`。所以用编辑器打开 `0x180000` 会先看到 4 个不可打印字节（原机是 `cb 32 12 8f`，即 CRC `0x8f1232cb`，改完任何一个变量都会变），紧接着是 `baudrate=115200`；`bootcmd` 前面还隔着一条 `bootargs`，它的值尾部粘着厂商固件串（`U-Boot SGUV2.0.0B07 20241014120551 0x200000 0x0 0x83 0x83  UpModeInfo=0x00000040`）——这些都是原厂写进去的，不是损坏，也不该"顺手清理"：`bw_env_set()` 会把它原样保留。
 
+#### 刷写 `others` 前先看 bootweb 窗口（2026-12-03）
+
+`others`（6 MiB @0x4200000）里含着 bootweb：`0x4300000..0x4700000`，也就是分区内 +1 MiB 起的 4 MiB。**写 `others` 就等于写 bootweb**——很多人拿到的 `others` 备份来自没装 bootweb 的机器，那 4 MiB 要么全 `0xFF`、要么全 `0x00`，写进去 bootweb 就没了。
+
+所以选文件时页面自己看一眼：`others` 只能按 padbad（整分区大小）或 oob 上传，字节落在固定偏移，可以从文件里精确取出将要写到 `0x4300000` 的那 4 MiB（`web/core.js` 的 `blankBytes()`，跳过 OOB 的 spare 字节——spare 里是坏块标记，不是内容）。全部是 `0xFF` 或全部是 `0x00` 就判为「无内容」，卡片上直接出现警告条：
+
+- **会刷掉 bootweb**，但本页不受影响（服务从 RAM 0x93000000 运行，擦自己的 flash 副本是安全的）；重启后回不到这一页，**到「3. bootweb 自升级」重刷一次即可**；
+- 可选「**同时恢复 bootcmd**」：勾上后，写完 `others` 再把 bootcmd 改回系统启动命令——从当前值里剪掉 `nand read … 0x4300000` 与它后面那句 `bootm 0x93000000`（两句必须一起剪，留一句会跳到 RAM 里的随机内容），剪空了就用该表的默认命令（原厂 `zxboot`；ZWRT `mtd read kernel1 0x88000000 0 0x2000000; bootm 0x88000000`）。**不勾**则 bootcmd 原样保留，重启会去加载空的 `0x4300000`，必须先重刷 bootweb。
+- 文件比窗口短（`others` 按固定偏移读，只能是整分区 padbad/oob，这种情况一般到不了）或窗口里有内容时，不显示警告、不做任何额外确认。
+
+判定只对将要落盘的字节做，不看设备上现有的 bootweb：页面不为了这个提示去读 4 MiB flash。
+
 #### bootcmd 自检与「补上启动命令」（2026-12-03）
 
 装好 bootweb 不等于下次还能进这一页：本页是 U-Boot 用 `nand read … 0x4300000; bootm 0x93000000` 拉起来的，而原厂 `bootcmd=zxboot` 会直接启动系统——于是"升级成功、重启后再也见不到页面"，只能靠串口。所以设备自己检查：

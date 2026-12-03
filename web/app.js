@@ -73,9 +73,12 @@ if(!list.length)return log('没有需要解锁的分区');
 if(!confirm('危险操作：将解锁 '+list.length+' 个受保护分区：'+list.map(p=>p.name).join('、')+'。\n\n解锁不会勾选它们；只有勾选后「一键恢复」才会写入。设备仍会拒绝 U-Boot 代码区（0x0–0x180000）。\n\n确认解锁本次会话？'))return;
 for(const p of list){opened[p.name]=1;checked[p.name]=false;}
 log('已解锁 '+list.length+' 个分区（未勾选）');drawParts(true);}
-function cardPick(c){const f=c.file.files[0];if(!f){c.note.textContent='';c.note.className='pd';buttons();return;}
+async function cardPick(c){const f=c.file.files[0];
+if(!f){c.note.textContent='';c.note.className='pd';
+ if(c.bw){c.bw.hidden=true;c.bwBlank=false;}buttons();return;}
 const k=BWCore.fileKind(f.size,c.p,geom(),Math.min((state&&state.upload_capacity)||16*1024*1024,maxUpload));c.kind=k;
-c.note.textContent=f.name+' · '+(f.size/1048576).toFixed(2)+' MiB — '+k.note;c.note.className='pd '+(k.ok?'good':'bad');buttons();}
+c.note.textContent=f.name+' · '+(f.size/1048576).toFixed(2)+' MiB — '+k.note;c.note.className='pd '+(k.ok?'good':'bad');buttons();
+await scanOthers(c,f);buttons();}
 function drawParts(force){const parts=visibleParts();const id=tableId||runningTable();
 const sig=id+'|'+(advanced?'adv':'basic')+'|'+parts.map(p=>p.name+(opened[p.name]?'+':'')).join(',');
 if(!force&&sig===drawnSig)return;drawnSig=sig;
@@ -112,6 +115,17 @@ if(p.name==='env'){
 } else if(lock){file.disabled=mode.disabled=true;btn.textContent='解锁';btn.onclick=()=>unlock(p);
  el.onclick=e=>{if(e.target!==btn&&e.target!==pick)unlock(p);};}
 else{btn.textContent='刷写';file.onchange=()=>cardPick(c);mode.onchange=()=>cardPick(c);btn.onclick=()=>writeCard(c);}
+if(p.name==='others'&&!lock){
+ /* The image decides whether bootweb survives, so the warning belongs on the
+  * card, next to the file picker -- not in a dialog after the fact. */
+ const w=document.createElement('p');w.className='warning pcwarn';w.hidden=true;
+ const line=document.createElement('span');
+ const lab=document.createElement('label'),bx=document.createElement('input');
+ bx.type='checkbox';
+ lab.append(bx,document.createTextNode(' 同时恢复 bootcmd（不打算重刷 bootweb 时勾选，否则重启会卡在空 bootweb 上）'));
+ w.append(line,lab);el.insertBefore(w,row);
+ c.bw=w;c.bwLine=line;c.bwBox=bx;
+}
 box.appendChild(el);cards.push(c);
 const a=document.createElement('a');a.href='#pc-'+p.name;a.textContent=p.name;
 if(lock)a.className='off';const n=document.createElement('i');n.textContent=(lock?'锁 · ':'')+(p.size/1048576)+' MiB';a.appendChild(n);nav.appendChild(a);}
@@ -142,6 +156,67 @@ const wholeVisible=()=>!!state&&isSG()&&tableNow()==='stock';
 const BOOTWEB_CHAIN='nand read 0x93000000 0x4300000 0x40000; bootm 0x93000000';
 const hasChain=t=>/4300000/.test(t||'')&&/93000000/.test(t||'');
 const bootcmdMissing=()=>!!(state&&state.bootcmd&&state.bootcmd.checked&&!state.bootcmd.has_bootweb);
+/* --- "others" and the bootweb window -------------------------------------
+ * Both SG350H tables put "others" at 0x04200000 and bootweb at 0x04300000, so
+ * the window sits 1 MiB into the partition and is 4 MiB long. The partition is
+ * raw-addressed, so the only shapes a file may take are padbad (exactly the
+ * partition size) or oob -- both place bytes at fixed offsets, which is what
+ * lets the page look at the exact bytes that will land on 0x4300000 BEFORE
+ * anything is written.
+ * Why it matters: writing a dump whose window is empty erases bootweb and puts
+ * nothing back. This page keeps working (it runs from RAM at 0x93000000), but
+ * the next power-on has nothing to load, and a bootcmd still pointing at
+ * 0x4300000 stops the unit dead. So: say it, point at the bootweb upgrade
+ * section, and offer the bootcmd restore in the same operation. */
+const BOOTWEB_WIN=0x400000, BOOTWEB_AT=0x4300000;
+/* rel is the window's byte offset inside the image: 0x100000 for a
+ * partition-sized dump, 0x4300000 for a whole-flash dump (absolute offsets). */
+async function bootwebScan(file,rel,stride){if(rel<0||rel>=geom().flash)return 'touch';
+const g=geom(),start=Math.floor(rel/g.page)*stride;
+if(start>=file.size)return 'touch';        /* the write stops before the window */
+const pages=Math.min(BOOTWEB_WIN/g.page,Math.floor((file.size-start)/stride));
+if(pages<1)return 'touch';
+const buf=new Uint8Array(await file.slice(start,start+pages*stride).arrayBuffer());
+return BWCore.blankBytes(buf,stride,g.page)?'blank':'content';}
+async function scanOthers(c,file){if(!c.bw)return 'touch';
+const g=geom(),k=c.kind||{},mode=c.mode.value||k.mode;
+const stride=(mode==='oob'&&k.stride)?k.stride:g.page;
+let r='touch';try{r=await bootwebScan(file,BOOTWEB_AT-c.p.offset,stride);}catch(e){return 'touch';}
+const was=c.bwBlank;c.bwBlank=r==='blank';c.bw.hidden=!c.bwBlank;
+if(c.bwBlank){c.bwLine.textContent='镜像在 bootweb 窗口（0x4300000–0x4700000）里没有内容：刷写会把 bootweb 刷掉。本页不受影响（服务跑在 RAM 里），重启后回不到这里，到第 3 节「bootweb 自升级」重刷一次即可。';
+ if(!was)log('检查 '+c.p.name+'：bootweb 窗口（0x4300000–0x4700000）无内容——写入会清掉 bootweb，可在第 3 节重刷，或勾选「同时恢复 bootcmd」');}
+return r;}
+/* The value "恢复 bootcmd" writes: the current command with the bootweb chain
+ * cut out, or the table's own system command when nothing is left. The read and
+ * its bootm go together -- keeping "bootm 0x93000000" alone would jump into
+ * whatever happens to be in RAM. */
+async function systemBootcmd(){let cur='';
+try{const r=await fetch('/api/bootcmd',{cache:'no-store'});const v=await r.json();
+ if(r.ok)cur=(v.bootcmd||'').trim();}catch(e){}
+const segs=cur.split(';').map(s=>s.trim()).filter(Boolean),out=[];
+for(let i=0;i<segs.length;i++){
+ if(/4300000/.test(segs[i])&&/93000000/.test(segs[i])){
+  if(segs[i+1]&&/^bootm\b/i.test(segs[i+1])&&/93000000/.test(segs[i+1]))i++;
+  continue;}
+ out.push(segs[i]);}
+const text=out.join('; ');
+return {text:text||(tableNow()==='stock'?'zxboot':'mtd read kernel1 0x88000000 0 0x2000000; bootm 0x88000000'),cur:cur};}
+async function restoreBootcmd(){const v=await systemBootcmd();
+if(v.text===v.cur)return log('bootcmd 已经是系统启动命令，未改动：'+v.cur);
+try{await post('/api/bootcmd',v.text);log('bootcmd 已恢复为系统启动命令：'+v.text);await loadBootcmd();}
+catch(e){log('恢复 bootcmd 失败（bootweb 已经清掉，重启前请手动处理）：'+e.message);}}
+/* Runs right before the write: re-checks the file (cardPick may never have run,
+ * e.g. a forced mode) and puts the choice in front of the operator once. */
+async function othersGuard(c,file,rel,stride){const r=await bootwebScan(file,rel,stride);
+c.bwBlank=r==='blank';if(c.bw)c.bw.hidden=!c.bwBlank;
+if(r!=='blank')return false;
+const want=!!(c.bwBox&&c.bwBox.checked);
+const text=want?(await systemBootcmd()).text:'';
+if(!confirm('检查：'+c.p.name+' 镜像在 bootweb 窗口（0x4300000–0x4700000）里没有内容。\n\n写入会擦掉 bootweb。本页仍能继续操作（服务在 RAM 里运行），但重启后回不到这里：到第 3 节「bootweb 自升级」重刷一次即可。\n\n'+
+ (want?('已勾选「恢复 bootcmd」：写入后把 bootcmd 改成\n'+text+'\n重启直接启动系统，不再回到本页。')
+     :'未勾选「恢复 bootcmd」：bootcmd 保持原样，重启会去加载空的 0x4300000——必须先重刷 bootweb。')+
+ '\n\n确认写入？'))throw Error('已取消：未写入任何块');
+return true;}
 function buttons(){const ready=state&&state.state==='ready';const canUpg=state&&state.can_upgrade&&isSG();
 const rIdle=state&&['idle','success','failed'].includes(state.state);
 const picked=cards.filter(c=>c.pick&&c.pick.checked&&!c.pick.disabled);
@@ -234,9 +309,11 @@ async function restoreWhole(c){const file=$('rfile').files[0];
 if(!wholeVisible())throw Error('整片备份只按原厂 14 分区表切片：请先切表，或在该分区卡片里单独选文件');
 if(!file||!whole)throw Error(c.p.name+' 没有镜像：请选择该分区文件或先选整片备份');
 const p=c.p,prefix=(tableId&&tableId!==runningTable())?tableId+'/':'';
+const blank=p.name==='others'?await othersGuard(c,file,BOOTWEB_AT,whole.oob?whole.stride:geom().page):false;
 const plan=buildPlan([p],whole,true,file.size);
 if(!plan.length)throw Error(p.name+'：全部落在受保护区间，未写入');
-await runPlan(plan,file,prefix);}
+await runPlan(plan,file,prefix);
+if(blank&&c.bwBox&&c.bwBox.checked)await restoreBootcmd();}
 async function restoreOne(c){const file=c.file&&c.file.files[0];
 if(file)return restoreFile(c,file);
 if(wholeVisible()&&whole)return restoreWhole(c);
@@ -277,9 +354,11 @@ if(mode==='skipbad'){
  log('恢复完成：'+p.name+'（skipbad）');return;}
 const kind=mode==='oob'?{oob:k.oob,stride:k.stride}:{oob:0,stride:g.page};
 if(mode!=='oob'&&!okPad())throw Error('已取消：未写入任何块');
+const blank=p.name==='others'?await othersGuard(c,file,BOOTWEB_AT-p.offset,kind.stride):false;
 const plan=buildPlan([p],kind,false,file.size);
 if(!plan.length)throw Error('该分区全部落在受保护区间，未写入');
-await runPlan(plan,file,prefix);}
+await runPlan(plan,file,prefix);
+if(blank&&c.bwBox&&c.bwBox.checked)await restoreBootcmd();}
 async function writeCard(c){if(sending)return;
 if(!(c.file&&c.file.files[0])&&!whole)return log('请先选择 '+c.p.name+' 的镜像');
 sending=true;buttons();

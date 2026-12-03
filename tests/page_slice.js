@@ -57,8 +57,21 @@ const files = {
   firmware: api.fileKind(0x6ea800, kernel1, g, cap),
 };
 
+// "others" carries bootweb at +1 MiB. Before writing it the page looks at the
+// bytes that will land on 0x4300000..0x4700000: an erased (0xFF) or zero-filled
+// window means bootweb disappears. Spare bytes are skipped, so a bad-block
+// marker next to 0xFF data still counts as empty.
+const one = n => Buffer.alloc(n, 0xff);
+const blanks = {
+  ff: api.blankBytes(one(g.page * 4), g.page, g.page),
+  zero: api.blankBytes(Buffer.alloc(g.page * 4), g.page, g.page),
+  live: api.blankBytes(Buffer.concat([Buffer.alloc(g.page, 0x27), one(g.page * 3)]), g.page, g.page),
+  tailMarker: api.blankBytes(Buffer.concat([one(g.page), Buffer.from([0x00, 0xff]), one(62)]),
+                             g.page + 64, g.page),
+};
+
 console.log(JSON.stringify({
-  geometry: g, kinds, files,
+  geometry: g, kinds, files, blanks,
   runs: Object.fromEntries(parts.map(p => [p.name, api.writableRuns(p, g)])),
   pad: summary(pad), oob: summary(oob), single: summary(single),
   firmware: Object.assign(summary(firmware), {last: firmware[firmware.length - 1]}),

@@ -2026,6 +2026,15 @@ class WholeFlashSliceTests(unittest.TestCase):
                                    str(source)], capture_output=True, text=True, check=True)
         return state, json.loads(done.stdout)
 
+    def test_bootweb_window_is_empty_only_when_erased_or_zero(self):
+        """The "others" warning and the bootcmd offer hang off this answer: a
+        wrong one either scares the operator off a good image or lets a blank
+        one wipe bootweb in silence. Spare bytes must not count either way --
+        an OOB spare holds bad-block markers, not content."""
+        _, out = self.plan()
+        self.assertEqual(out["blanks"], {"ff": True, "zero": True,
+                                         "live": False, "tailMarker": True})
+
     def test_pad_plan_covers_every_writable_block_once(self):
         state, out = self.plan()
         self.assertEqual(out["kinds"]["pad"], {"oob": 0, "stride": 0x800})

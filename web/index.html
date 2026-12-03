@@ -36,7 +36,8 @@
 <small>单分区文件：大小=分区 → padbad；更小 → skipbad（紧凑写）；等于「页数×(页大小+芯片 OOB)」→ oob。手动模式仍按大小复检。末尾不是整块的固件（如 0x6ea800 的 FIT）上传前确认一次，带 <code>_pad</code> 后缀才接受：擦除按整块，只写文件覆盖的页，其余自然是 0xFF。dump 仍请整块对齐。<br>
 OOB 大小属于 NAND 芯片（并口常见 64 B，SPI-NAND 128 B），本页取设备上报的几何，只接受与当前芯片一致的 stride。OOB 备份里的 spare 只在前两字节非 0xFF 时作坏块标记；原厂备份工具不支持 <code>--bb=dumpall</code>，这类备份的 spare 恒为 0xFF，坏块一律由设备开机扫描的坏块表与擦写失败决定。<br>
 坏块只损失自己那 128 KiB：padbad 遇到镜像为 0xFF 的坏块就原位跳过并计数，有真实数据才在擦除前失败。skipbad 数据顺延到后面的好块，好块用尽就停在分区末尾、绝不写进下一个分区。紧凑备份不能切片。<br>
-env 卡片的按钮是 bootcmd 编辑器，不是分区刷写；整片备份仍会按原样恢复 env。</small>
+env 卡片的按钮是 bootcmd 编辑器，不是分区刷写；整片备份仍会按原样恢复 env。<br>
+写 <code>others</code> 就是写 bootweb（分区内 +1 MiB 起 4 MiB）：选文件时页面会检查这 4 MiB，没有内容就提示会刷掉 bootweb，可在第 3 节重刷，并可选同时恢复 bootcmd。</small>
 </section>
 <section><h2>1. 上传并校验更新包</h2><p>选择系统 sysupgrade.bin 或 uboot-update.tar。完整上传并通过全部检查之前，不擦除 Flash。</p><p>单包上限：<span id="limit">120 MiB</span>。</p>
 <input id="file" type="file" accept=".bin,.tar,.img,.ubi,.itb" aria-label="更新包"><br>

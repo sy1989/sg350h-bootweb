@@ -96,6 +96,22 @@
     return out;
   }
 
+  /* A window that is erased (0xFF) or zero-filled (0x00) carries no content.
+   * Used for the bootweb window inside "others": writing a dump whose 4 MiB
+   * there is empty erases bootweb and puts nothing back.
+   * Spare bytes are skipped -- in an OOB dump the spare area holds bad-block
+   * markers, and a page of 0xFF data next to a 0xFF marker is still empty. */
+  function blankBytes(buf, stride, page) {
+    let ff = true, zero = true;
+    for (let i = 0; i < buf.length; i++) {
+      if (i % stride >= page) continue;
+      const b = buf[i];
+      if (b !== 0xff) { ff = false; if (b !== 0) zero = false; }
+      if (!ff && !zero) return false;
+    }
+    return true;
+  }
+
   /* One partition's backup -> how it must be written. Same size table the
    * firmware applies in bw_restore_validate(), so the page can explain the
    * decision before a byte is uploaded; the device still re-checks it.
@@ -137,7 +153,8 @@
   }
 
   const api = {geom: geom, spares: spares, wholeKind: wholeKind,
-               writableRuns: writableRuns, plan: plan, fileKind: fileKind};
+               writableRuns: writableRuns, plan: plan, fileKind: fileKind,
+               blankBytes: blankBytes};
   root.BWCore = api;
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
 })(typeof globalThis !== 'undefined' ? globalThis : this);

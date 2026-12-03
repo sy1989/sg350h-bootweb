@@ -42,3 +42,7 @@ aside select{width:100%;padding:8px 10px;background:var(--panel-2);color:inherit
 #cards.hidden,#bulkRow.hidden,#pnav[hidden]{display:none}
 #wholeBox .row{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-top:8px}
 #wholeBox .row button{margin:0}
+/* "others" card: the image itself decides whether bootweb survives. */
+.pc .pcwarn{margin:8px 0 0;padding:8px 11px;border:1px solid var(--warn-border);border-radius:9px;font-size:.78rem;line-height:1.55}
+.pc .pcwarn label{margin:7px 0 0;display:flex;gap:7px;align-items:flex-start;font-size:.78rem}
+.pc .pcwarn input{margin:3px 0 0;flex:0 0 auto;accent-color:var(--accent)}
