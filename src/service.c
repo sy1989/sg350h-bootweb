@@ -18,7 +18,7 @@ struct server {
     /* Validated upgrade, executed in the bw_serve() loop after the reply:
      * bw_self_upgrade() reports progress through serve_one(), which must not
      * recurse into an open connection. */
-    uint32_t upgrade_pending, upgrade_len;
+    uint32_t upgrade_pending, upgrade_len, upgrade_target;
     /* Unattended probe window (`bootm 0x93000000` without `serve`): seen is
      * set by the first request that is not a status poll, so a stale browser
      * tab polling /api/state cannot silently lock the window open.
@@ -191,6 +191,12 @@ static void state(struct server *s,int fd,int code) {
     append(&o,((s->task.layout==BW_LAYOUT_SG350H||s->task.layout==BW_LAYOUT_SG350H_STOCK)&&
                (s->writer.capabilities&(BW_REQUIRED|BW_CAP_ENV_REPAIR))==
                    (BW_REQUIRED|BW_CAP_ENV_REPAIR))?"true":"false");
+    /* The whole-flash page only offers the U-Boot checkbox when THIS build
+     * lifted the 0x0..0x180000 lock. Default builds stay greyed out; a tick
+     * that the device would silently refuse is never offered. */
+    append(&o,",\"can_uboot_write\":");
+    append(&o,((s->task.layout==BW_LAYOUT_SG350H||s->task.layout==BW_LAYOUT_SG350H_STOCK)&&
+               BW_ALLOW_UBOOT_WRITE)?"true":"false");
     /* Rebuilding ubi0 is only legal on a unit ALREADY running ZWRT: on the
      * vendor table 0x200000 is kernel0 and 0x4c00000.. is the live system. */
     append(&o,",\"can_ubi\":");
@@ -562,10 +568,19 @@ static void serve_one(struct server *s,int fast) {
         }
         s->env_known=!bw_env_check(&s->writer,s->p->scratch,s->p->scratch_capacity,&s->env,error);
         state(s,fd,200);
-    } else if(bw_string(r.path,"/api/upgrade")) {
-        size_t at=0;char sha[65];
+    } else if(bw_string(r.path,"/api/upgrade")||prefix(r.path,"/api/upgrade/")) {
+        size_t at=0;char sha[65];uint32_t target=BW_SG350H_BOOTWEB_OFFSET;
         if(s->task.layout!=BW_LAYOUT_SG350H&&s->task.layout!=BW_LAYOUT_SG350H_STOCK) {
             reject(s,fd,"self-upgrade requires the SG350H layout");goto close;}
+        /* Advanced target: /api/upgrade/<decimal byte offset>. Same decimal
+         * path style as restore; the real range/alignment gate is in
+         * bw_self_upgrade(), which never writes outside the bootweb window. */
+        if(prefix(r.path,"/api/upgrade/")) {
+            const char *num=r.path+sizeof("/api/upgrade/")-1;uint64_t v=0;unsigned q=0;
+            while(num[q]>='0'&&num[q]<='9'&&q<10) {v=v*10+(uint64_t)(num[q]-'0');q++;}
+            if(!q||num[q]||v>0xffffffffu) {reject(s,fd,"invalid upgrade target");goto close;}
+            target=(uint32_t)v;
+        }
         if(s->task.state==BW_RECEIVING||s->task.state==BW_VALIDATING||
            s->task.state==BW_READY||s->task.state==BW_QUEUED||s->task.state==BW_WRITING) {
             reject(s,fd,"another task exists; explicit cancel required");goto close;}
@@ -582,11 +597,19 @@ static void serve_one(struct server *s,int fast) {
         if(bw_upgrade_validate(s->task.buffer,(size_t)r.length,error)) {
             reject(s,fd,error);goto close;}
         bw_sha256(s->task.buffer,(size_t)r.length,sha);
-        s->upgrade_pending=1;s->upgrade_len=(uint32_t)r.length;
+        s->upgrade_pending=1;s->upgrade_len=(uint32_t)r.length;s->upgrade_target=target;
         s->phase="upgrade";s->done=0;s->total=(uint32_t)r.length;
         {struct output o;bw_zero(&o,sizeof(o));
          append(&o,"{\"upgrade\":\"accepted\",\"sha256\":\"");append(&o,sha);
-         append(&o,"\",\"note\":\"镜像校验通过，正在写 0x4500000 暂存槽；通过后自动重写 0x4300000。进度见 /api/state 的 phase。\"}");
+         append(&o,"\",\"target\":\"0x");
+         {char hex[9];unsigned k=0,started=0,i;
+          for(i=0;i<8;i++) {
+            unsigned shift=28-4*i,nib=(target>>shift)&15;
+            if(!started&&!nib&&i<7)continue;
+            started=1;hex[k++]=(char)(nib<10?'0'+nib:'a'+nib-10);
+          }
+          hex[k]=0;append(&o,hex);}
+         append(&o,"\",\"note\":\"镜像校验通过，正在写入目标地址并回读校验；失败请用 TTL + tftp 恢复。进度见 /api/state 的 phase。\"}");
          reply(s,fd,202,"application/json; charset=utf-8",o.data,o.n);}
     } else if(bw_string(r.path,"/api/cancel")&&r.length==0) {
         if(bw_task_cancel(&s->task,r.token))reject(s,fd,s->task.error);else state(s,fd,200);
@@ -725,7 +748,7 @@ int bw_serve(struct bw_platform *p) {
             /* Runs outside serve_one: progress callbacks may accept new
              * connections and report the upgrade phases. */
             if(bw_self_upgrade(s.task.buffer,(size_t)s.upgrade_len,s.task.layout,
-                               &s.writer,p->scratch,p->scratch_capacity,uerr)) {
+                               s.upgrade_target,&s.writer,p->scratch,p->scratch_capacity,uerr)) {
                 s.phase="upgrade-failed";
                 {unsigned j;for(j=0;j<sizeof(s.task.error)-1&&uerr[j];j++)s.task.error[j]=uerr[j];
                  s.task.error[j]=0;}

@@ -1351,15 +1351,16 @@ if __name__ == "__main__":
 
 
 class SG350HUpgradeTests(unittest.TestCase):
-    """bw_self_upgrade(): uImage validation, staging-before-install ordering
-    and the strict good-block requirement inside the 4 MiB window."""
+    """bw_self_upgrade(): uImage validation, single-slot write + readback,
+    strict good-block checks and target alignment/range gates inside the 4 MiB
+    bootweb window. There is no staging copy anymore."""
 
     @classmethod
     def setUpClass(cls):
         cls.core = Core(testing=True)
         cls.lib = cls.core.lib
         cls.lib.bw_self_upgrade.argtypes = [
-            C.c_char_p, C.c_size_t, C.c_uint32, C.POINTER(Port),
+            C.c_char_p, C.c_size_t, C.c_uint32, C.c_uint32, C.POINTER(Port),
             C.c_char_p, C.c_size_t, C.c_char_p]
         cls.lib.bw_self_upgrade.restype = C.c_int
 
@@ -1368,10 +1369,10 @@ class SG350HUpgradeTests(unittest.TestCase):
                           progress=lambda phase, done, total: None,
                           layout="sg350h", **kw)
 
-    def upgrade(self, nand, image, layout=LAYOUTS["sg350h"]):
+    def upgrade(self, nand, image, layout=LAYOUTS["sg350h"], target=0x4300000):
         error = C.create_string_buffer(192)
         scratch = C.create_string_buffer(0x20000)
-        rc = self.lib.bw_self_upgrade(image, len(image), layout,
+        rc = self.lib.bw_self_upgrade(image, len(image), layout, target,
                                       C.byref(nand.port), scratch,
                                       len(scratch), error)
         return rc, error.value.decode()
@@ -1379,7 +1380,7 @@ class SG350HUpgradeTests(unittest.TestCase):
     def slot(self, nand, base, blocks=1):
         return nand.read(base, blocks * 0x20000)
 
-    def test_valid_image_stages_verifies_then_installs(self):
+    def test_valid_image_writes_once_and_readback_verifies(self):
         nand = self.nand()
         payload = b"\x13" * 0x23000  # crosses one erase block boundary
         image = bootweb_uimage(payload=payload)
@@ -1387,11 +1388,48 @@ class SG350HUpgradeTests(unittest.TestCase):
         self.assertEqual(rc, 0, err)
         blocks = (len(payload) + 0x1FFFF) // 0x20000
         footprint = payload.ljust(blocks * 0x20000, b"\xff")
-        # Running slot updated, staging copy kept as the TTL fallback.
+        # Only the target is written; there is no staging copy anywhere else.
         self.assertEqual(self.slot(nand, 0x4300000, blocks), footprint)
-        self.assertEqual(self.slot(nand, 0x4500000, blocks), footprint)
+        self.assertEqual(self.slot(nand, 0x4500000, 1), b"\xff" * 0x20000)
         erases = [off for kind, off in nand.events if kind == "erase"]
-        self.assertEqual(erases, [0x4500000, 0x4520000, 0x4300000, 0x4320000])
+        self.assertEqual(erases, [0x4300000, 0x4320000])
+
+    def test_custom_target_inside_window(self):
+        nand = self.nand()
+        payload = b"\x22" * 0x30000
+        image = bootweb_uimage(payload=payload)
+        rc, err = self.upgrade(nand, image, target=0x4500000)
+        self.assertEqual(rc, 0, err)
+        blocks = (len(payload) + 0x1FFFF) // 0x20000
+        footprint = payload.ljust(blocks * 0x20000, b"\xff")
+        self.assertEqual(self.slot(nand, 0x4500000, blocks), footprint)
+        # The boot slot is untouched when a custom target is used.
+        self.assertEqual(self.slot(nand, 0x4300000, 1), b"\xff" * 0x20000)
+        erases = [off for kind, off in nand.events if kind == "erase"]
+        self.assertEqual(erases, [0x4500000, 0x4520000])
+
+    def test_target_must_be_aligned_and_inside_4m_window(self):
+        nand = self.nand()
+        image = bootweb_uimage()
+        for label, target in [
+            ("unaligned", 0x4300001),
+            ("below window", 0x4200000),
+            ("above window", 0x4700000),
+        ]:
+            rc, err = self.upgrade(nand, image, target=target)
+            self.assertEqual(rc, -1, label)
+            self.assertIn("target", err, label)
+        # Last legal 128 KiB block: one block of image still fits.
+        rc, err = self.upgrade(nand, bootweb_uimage(payload=b"\x31" * 0x1000),
+                               target=0x46e0000)
+        self.assertEqual(rc, 0, err)
+        # Image crossing the 0x4700000 end is refused before any erase.
+        nand2 = self.nand()
+        rc, err = self.upgrade(nand2, bootweb_uimage(payload=b"\x31" * 0x21000),
+                               target=0x46e0000)
+        self.assertEqual(rc, -1)
+        self.assertIn("exceeds", err)
+        self.assertEqual(nand2.events, [])
 
     def test_header_and_data_integrity_checks(self):
         nand = self.nand()
@@ -1407,7 +1445,7 @@ class SG350HUpgradeTests(unittest.TestCase):
         ]:
             rc, err = self.upgrade(nand, image)
             self.assertEqual(rc, -1, label)
-            self.assertNotIn("staging", err, label)
+            self.assertEqual(nand.events, [], label)
         self.assertEqual(nand.events, [])
         # A payload beyond the 1 MiB limit is refused before any erase.
         rc, _ = self.upgrade(nand, bootweb_uimage(payload=b"\x00" * (0x100001)))
@@ -1416,33 +1454,29 @@ class SG350HUpgradeTests(unittest.TestCase):
 
     def test_bad_block_in_window_refuses_without_touching_flash(self):
         nand = self.nand()
-        nand.bad.add(0x4500000)  # staging slot block 0
+        nand.bad.add(0x4300000)  # target block 0
         rc, err = self.upgrade(nand, bootweb_uimage())
         self.assertEqual(rc, -1)
         self.assertIn("bad block", err)
         self.assertEqual(nand.events, [])
 
-    def test_staging_erase_failure_leaves_running_slot_untouched(self):
+    def test_erase_failure_reports_tftp_recovery(self):
         nand = self.nand()
-        nand.fail_erase.add(0x4500000)
+        nand.fail_erase.add(0x4300000)
         rc, err = self.upgrade(nand, bootweb_uimage())
         self.assertEqual(rc, -1)
-        self.assertIn("staging", err)
-        self.assertNotIn("0x4300000", err)
+        self.assertIn("TTL + tftp", err)
         self.assertNotIn(("erase", 0x4300000), nand.events)
         self.assertNotIn(("erase", 0x4302000), nand.events)
 
-    def test_install_readback_mismatch_reports_recovery_copy(self):
+    def test_readback_mismatch_reports_tftp_recovery(self):
         nand = self.nand()
-        # Corrupt one byte of the FRONT readback only.
         nand.corrupt_readback = 0x4300000
         rc, err = self.upgrade(nand, bootweb_uimage())
         self.assertEqual(rc, -1)
-        self.assertIn("0x4500000", err)
+        self.assertIn("readback SHA256 mismatch", err)
+        self.assertIn("TTL + tftp", err)
         nand.corrupt_readback = None
-        # The staging copy must still verify.
-        image = bootweb_uimage()
-        self.assertEqual(nand.read(0x4500000, len(image) - 64), image[64:])
 
     def test_requires_sg350h_layout_and_write_path(self):
         nand = self.nand()

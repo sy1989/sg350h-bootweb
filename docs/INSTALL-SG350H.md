@@ -81,14 +81,16 @@ python tools/mk_sg350h_img.py            # -> out/bootweb-sg350h.img
 提示到「bootweb 与 bootcmd」页重刷，并可选同时恢复 bootcmd）。只有含 U-Boot 代码区的请求在擦除前被拒绝，
 不会写一半再失败。
 
-每张分区卡片带勾选框：选中整片 dump 时未锁定分区自动全勾；灰显分区的「解锁」和「一键解锁（不勾选）」
+每张分区卡片带 mtd 编号与勾选框：灰显分区的「解锁」和「一键解锁（不勾选）」
 只解除界面门闩、**不会**把分区勾上；「一键恢复（勾选的分区）」按偏移从小到大依次恢复勾选的分区，
 逐个走相同的 token/切片/确认流程，任一分区失败即停止，已完成的分区保持、后面的不动。
 
-「整片备份」这一段只在左栏选中**原厂 14 分区表**时出现：整片 dump 的偏移只有按这张表解释才对得上；
-ZWRT 表下同样的字节会落到 `ubiconcat0`/`kernel1`/`ubiconcat1`，那里请逐个分区恢复，overlay 用「重建 UBI」。
+「整片写」是左栏独立的一页，固定按**原厂分区表**切片，与当前选中的表无关：分区按原厂 DTB 顺序列出并标
+`mtd0`（整片视图）~`mtd14`（GN25L95_datas），编号取自 `src/fdt.c:366` 的校验表，不是内部表行号；
+env 是 boot 尾部子区、不单独占 mtd，随 boot 写入。默认跳过 U-Boot 代码区（0x0..0x180000）；
+「同时写入 U-Boot 代码区」勾选框仅在固件报 `can_uboot_write=true` 时可用，否则灰色禁用——勾选才把这段一起写。
 
-需要真正解锁 U-Boot 代码区的人自行编译：
+需要真正解锁 U-Boot 代码区的人自行编译（放开后才会在 `/api/state` 报告 `can_uboot_write`）：
 
 ```
 python tools/build.py --zig <zig> --sg350h --vendor-ram --allow-uboot-write
@@ -200,29 +202,28 @@ bootm 0x93000000; <原命令>`，确认后写入——否则下次开机跑的�
 | `out/bootweb-sg350h.img` | `tools/build.py --zig ... --sg350h --vendor-ram` | 无（全只读） | 评估/只读探针 |
 | `out/bootweb-sg350h-upgrade.img` | 同上 + `--vendor-write` | bootweb 窗口 + 裸分区恢复（受保护表限制） | 日常使用，支持网页自升级与分区恢复 |
 
-`--vendor-write` 打开擦/写回调后，SG350H 有两条独立的写路径：**自升级**只碰 0x4300000..0x4700000；**裸分区恢复**（`/api/upload/restore/...`）按分区写，只被 `allowed()` 挡在 U-Boot 代码区（0x0..0x180000）之外。整包 `bw_execute()` 对两种 SG350H 布局仍然一律拒绝。擦/写入口来自运行时发现的 `mtd->_erase`(0x70)/`_write_oob`(0xa0)，指针只做了映像范围校验——**首次自升级请接好串口**，万一写 ABI 偏移不符，暂存槽会先失败、运行槽不受影响。
+`--vendor-write` 打开擦/写回调后，SG350H 有两条独立的写路径：**自升级**只碰 0x4300000..0x4700000；**裸分区恢复**（`/api/upload/restore/...`）按分区写，只被 `allowed()` 挡在 U-Boot 代码区（0x0..0x180000）之外。整包 `bw_execute()` 对两种 SG350H 布局仍然一律拒绝。擦/写入口来自运行时发现的 `mtd->_erase`(0x70)/`_write_oob`(0xa0)，指针只做了映像范围校验——**首次自升级请接好串口并备好 tftp**，写 ABI 偏移不符会让目标写坏，恢复只能靠 TTL + tftp。
 
 自升级流程（POST /api/upgrade，网页「bootweb 自升级」控件）：
 
 1. 校验 uImage 头（magic/头 CRC/长度/load=ep=0x93000000/数据 CRC/type）；
-2. 检查 0x4300000..0x4700000 内覆盖镜像的每个块必须为好块（bootcmd 是裸地址读取，不做 skip-bad）；
-3. 新镜像先写入暂存槽 **0x4500000** 并整块回读 SHA256 校验——写 ABI 坏了会停在这里，运行槽无损；
-4. 通过后重写运行槽 **0x4300000** 并回读校验；暂存副本**保留**作为已知好版本。
+2. 目标地址须 128 KiB 对齐、≥0x4300000，且镜像末尾 ≤0x4700000；覆盖镜像的每个块必须为好块（bootcmd 是裸地址读取，不做 skip-bad）；
+3. 写入目标地址一次并整块回读 SHA256 校验。默认目标 **0x4300000**；高级模式 `POST /api/upgrade/<十进制地址>` 可选窗口内其它地址（如 0x4500000 存第二份），但 bootcmd 仍只从 0x4300000 加载，写到别处不改变下次启动的镜像。
 
-状态页 phase：`upgrade-staging` → `upgrade-install` → `complete` → `upgrade-done`；失败为 `upgrade-failed`（错误显示在 error 字段）。
+没有暂存副本：写失败或回读不符时目标即不可用，须用下面的 TTL + tftp 流程恢复。状态页 phase：`upgrade` → `complete` → `upgrade-done`；失败为 `upgrade-failed`（错误显示在 error 字段）。页面勾选「升级后自动检查并补上 bootcmd」后，升级完成若自检发现缺启动链，会自动读取当前值、把 `nand read … 0x4300000; bootm 0x93000000` 接到原命令前面写入（勾选即授权，env CRC 异常时拒绝）。
 
-### 从暂存槽救回（TTL，U-Boot 提示符）
+### 写坏后用 TTL + tftp 恢复（U-Boot 提示符）
 
-若运行槽写坏（bootm 启动失败停提示符），暂存槽 0x4500000 仍有一份完整镜像：
+若 0x4300000 写坏（bootm 启动失败停在提示符），电脑起 TFTP 服务、放好 `bootweb-sg350h.img`，重新刷入：
 
 ```
-nand read 0x93000000 0x4500000 0x40000
+tftpboot 0x93000000 bootweb-sg350h.img
 nand erase 0x4300000 0x400000
 nand write 0x93000000 0x4300000 0x40000
 nand read 0x93000000 0x4300000 0x40000; bootm 0x93000000 serve
 ```
 
-长度以 `/api/state` 或升级响应中的镜像长度为准（页对齐向上取整）。
+长度以 `mk_sg350h_img.py` 打印的 `nand write` 长度为准（当前 0x40000）。这一步与「首次刷入」相同，不需要设备上已有的副本。
 
 ## 环境变量（bootcmd）写入
 

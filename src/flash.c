@@ -1,10 +1,5 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
-/* -DBW_ALLOW_UBOOT_WRITE=1 lifts the default lock on the SG350H vendor
- * U-Boot code region (0x0..0x180000). Default is locked; only opt-in builds
- * may rewrite the boot loader itself. */
-#ifndef BW_ALLOW_UBOOT_WRITE
-#define BW_ALLOW_UBOOT_WRITE 0
-#endif
+/* BW_ALLOW_UBOOT_WRITE is defaulted in internal.h. */
 #include "internal.h"
 static void kick(const struct bw_port *p) {if(p->watchdog)p->watchdog(p->context);}
 static void progress(const struct bw_port *p,const char *s,uint32_t n,uint32_t total) {
@@ -96,14 +91,13 @@ int bw_span_writable(uint32_t layout,uint32_t offset,uint32_t size) {
 /* The running instance executes from RAM at 0x93000000, so its flash copy at
  * 0x4300000 is plain data and can be rewritten in place. Safety ordering:
  *   1. fully validate the uImage (header CRC, data CRC, load/ep, type);
- *   2. require every block covering the image to be GOOD in BOTH slots (the
- *      bootcmd reads raw addresses, so compaction would corrupt the image);
- *   3. stage + readback-verify at 0x4500000 -- if the discovered write path
- *      is broken this fails here and the running slot is untouched;
- *   4. only then rewrite 0x4300000 and readback-verify it.
- * The staging copy is deliberately kept on flash afterwards: it is the
- * known-good fallback for the TTL recovery procedure in
- * docs/INSTALL-SG350H.md (nand read 0x93000000 0x4500000 <len> ...). */
+ *   2. require `target` to be 128 KiB aligned and the whole image to fit
+ *      inside the 4 MiB bootweb window;
+ *   3. require every block covering the image to be GOOD (the bootcmd reads
+ *      raw addresses, so compaction would corrupt the image);
+ *   4. write `target` once and readback-verify it.
+ * There is no staging copy: a failed/interrupted write leaves the target
+ * unusable and requires TTL + tftp recovery (docs/INSTALL-SG350H.md). */
 #define BW_UPGRADE_MAGIC 0x27051956u
 #define BW_UPGRADE_LOAD  0x93000000u
 static uint32_t upgrade_be32(const uint8_t *p) {
@@ -178,14 +172,13 @@ int bw_upgrade_validate(const void *image,size_t n,char error[BW_ERROR_SIZE]) {
         return bw_fail(error,"uImage data CRC mismatch");
     return 0;
 }
-int bw_self_upgrade(const void *image,size_t n,uint32_t layout,const struct bw_port *p,
-                    void *scratch,size_t scratch_bytes,char error[BW_ERROR_SIZE]) {
-    static const struct {uint32_t base;const char *what;} slots[2]={
-        {BW_SG350H_BOOTWEB_OFFSET,"bootweb window (front)"},
-        {BW_SG350H_BOOTWEB_BACK_OFFSET,"bootweb staging slot (back)"}};
+int bw_self_upgrade(const void *image,size_t n,uint32_t layout,uint32_t target,
+                    const struct bw_port *p,void *scratch,size_t scratch_bytes,
+                    char error[BW_ERROR_SIZE]) {
     const uint8_t *d=image;
-    unsigned blocks,bad;int i;
-    uint8_t *s8=scratch;char expect[65],staged[65],installed[65];
+    unsigned blocks,bad;
+    uint8_t *s8=scratch;char expect[65],installed[65];
+    uint32_t window_end=BW_SG350H_BOOTWEB_OFFSET+BW_SG350H_BOOTWEB_SIZE;
     if(!error)return -1;error[0]=0;
     if(layout!=BW_LAYOUT_SG350H&&layout!=BW_LAYOUT_SG350H_STOCK)
         return bw_fail(error,"self-upgrade requires the SG350H layout");
@@ -195,37 +188,34 @@ int bw_self_upgrade(const void *image,size_t n,uint32_t layout,const struct bw_p
     if((p->capabilities&BW_REQUIRED)!=BW_REQUIRED)
         return bw_fail(error,"RAM/network/ECC/backup evidence gates are locked");
     if(bw_upgrade_validate(image,n,error))return -1;
+    /* Advanced-mode target: 128 KiB aligned, inside the 4 MiB bootweb window.
+     * Check the whole image footprint (target + blocks*BW_ERASE_SIZE), not
+     * just the first block, so a write can never spill into the next partition
+     * (0x4700000 is `tags`). Arithmetic is done in 64-bit then range-checked. */
+    if(target%BW_ERASE_SIZE)
+        return bw_fail(error,"upgrade target must be 128 KiB aligned");
+    if(target<BW_SG350H_BOOTWEB_OFFSET||(uint64_t)target+BW_ERASE_SIZE>window_end)
+        return bw_fail(error,"upgrade target outside the 4 MiB bootweb window");
     blocks=(unsigned)((n-BW_UPGRADE_HDR+BW_ERASE_SIZE-1)/BW_ERASE_SIZE);
-    /* Every block that will be erased/rewritten must be GOOD in both slots:
-     * the bootcmd `nand read` uses raw addresses, so skipping a bad block
-     * would silently shift the image. */
-    for(i=0;i<2;i++) {
-        for(bad=0;bad<blocks;bad++) {
-            uint32_t off=slots[i].base+bad*BW_ERASE_SIZE;int b;
-            if(off<BW_SG350H_BOOTWEB_OFFSET||
-               off+BW_ERASE_SIZE>BW_SG350H_BOOTWEB_OFFSET+BW_SG350H_BOOTWEB_SIZE)
-                return bw_fail(error,"bootweb image exceeds the flash window");
-            kick(p);b=p->is_bad(p->context,off);
-            if(b<0)return bw_fail(error,"bad-block query failed");
-            if(b)return bw_fail(error,"bad block inside the bootweb window; use the TTL recovery procedure");
-        }
+    if((uint64_t)target+(uint64_t)blocks*BW_ERASE_SIZE>window_end)
+        return bw_fail(error,"bootweb image exceeds the 4 MiB window from this target");
+    /* Every block that will be erased/rewritten must be GOOD: the bootcmd
+     * `nand read` uses raw addresses, so skipping a bad block would silently
+     * shift the image. */
+    for(bad=0;bad<blocks;bad++) {
+        uint32_t off=target+bad*BW_ERASE_SIZE;int b;
+        kick(p);b=p->is_bad(p->context,off);
+        if(b<0)return bw_fail(error,"bad-block query failed");
+        if(b)return bw_fail(error,"bad block inside the bootweb window; use TTL + tftp recovery");
     }
     upgrade_expect_sha(d+BW_UPGRADE_HDR,n-BW_UPGRADE_HDR,blocks,s8,expect);
-    /* Stage at the back slot and verify BEFORE touching the running slot. */
-    if(upgrade_slot_write(p,slots[1].base,"upgrade-staging",d+BW_UPGRADE_HDR,
+    if(upgrade_slot_write(p,target,"upgrade-install",d+BW_UPGRADE_HDR,
                           n-BW_UPGRADE_HDR,blocks,s8)||
-       upgrade_slot_sha(p,slots[1].base,blocks,s8,staged))
-        return bw_fail(error,"staging write/readback failed; the running slot is untouched");
-    if(!bw_equal(staged,expect,65))
-        return bw_fail(error,"staging readback SHA256 mismatch; the running slot is untouched");
-    /* Install. A failure here still leaves the verified copy at 0x4500000. */
-    if(upgrade_slot_write(p,slots[0].base,"upgrade-install",d+BW_UPGRADE_HDR,
-                          n-BW_UPGRADE_HDR,blocks,s8)||
-       upgrade_slot_sha(p,slots[0].base,blocks,s8,installed))
-        return bw_fail(error,"install failed; the verified copy stays at 0x4500000 (TTL recovery)");
+       upgrade_slot_sha(p,target,blocks,s8,installed))
+        return bw_fail(error,"write/readback failed; use TTL + tftp recovery");
     if(!bw_equal(installed,expect,65))
-        return bw_fail(error,"install readback SHA256 mismatch; the verified copy stays at 0x4500000 (TTL recovery)");
-    progress(p,"complete",2,2);
+        return bw_fail(error,"readback SHA256 mismatch; use TTL + tftp recovery");
+    progress(p,"complete",1,1);
     return 0;
 }
 int bw_execute(const void *v,size_t n,const char *base,uint32_t layout,const struct bw_port *p,

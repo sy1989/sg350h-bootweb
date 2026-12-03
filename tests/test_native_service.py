@@ -398,8 +398,10 @@ class SG350HServiceTests(unittest.TestCase):
 
 
 class SG350HUpgradeServiceTests(unittest.TestCase):
-    """/api/upgrade: one synchronous round-trip that validates the uImage,
-    stages at 0x4500000 and only then rewrites the running slot 0x4300000."""
+    """/api/upgrade: one synchronous round-trip that validates the uImage and
+    writes it once to the target (default 0x4300000), then readback-verifies.
+    Optional /api/upgrade/<decimal> selects a 128 KiB aligned target in the
+    4 MiB bootweb window; there is no staging copy."""
 
     @classmethod
     def setUpClass(cls):
@@ -433,16 +435,45 @@ class SG350HUpgradeServiceTests(unittest.TestCase):
         self.assertTrue(first["body"]["can_upgrade"])
         self.assertEqual(upgrade["status"], 202)
         self.assertEqual(upgrade["body"]["upgrade"], "accepted")
-        self.assertEqual(mid["body"]["phase"], "upgrade-staging")
+        self.assertEqual(mid["body"]["phase"], "upgrade-install")
         # "complete" is the final flash phase reported inside bw_self_upgrade;
         # "upgrade-done" is set by the serve loop right after it returns.
         self.assertIn(state["body"]["phase"], ("upgrade-done", "complete"))
         image = bootweb_uimage(payload=b"NEW-STAGE2" * 3000)
         self.assertEqual(upgrade["body"]["sha256"], hashlib.sha256(image).hexdigest())
+        self.assertEqual(upgrade["body"]["target"], "0x4300000")
         payload = image[64:]
         self.assertEqual(transport.nand.read(0x4300000, len(payload)), payload)
-        self.assertEqual(transport.nand.read(0x4500000, len(payload)), payload)
+        self.assertEqual(transport.nand.read(0x4500000, len(payload)), b"\xff" * len(payload))
         self.assertTrue(state["body"]["can_upgrade"])
+
+    def test_upgrade_custom_target_and_range_gate(self):
+        transport = self.transport()
+        payload = b"BACK-COPY" * 200
+        image = bootweb_uimage(payload=payload)
+        transport.add("POST", "/api/upgrade/72351744", image)  # 0x4500000 decimal
+        transport.add("GET", "/api/state")
+        self.assertEqual(transport.run(), 0)
+        accepted = transport.responses[0]["body"]
+        self.assertEqual(accepted["target"], "0x4500000")
+        self.assertEqual(transport.nand.read(0x4500000, len(payload)), payload)
+        self.assertEqual(transport.nand.read(0x4300000, len(payload)), b"\xff" * len(payload))
+        # Unaligned target is accepted by the API (header only) then refused
+        # by bw_self_upgrade in the serve loop, before any erase.
+        bad = self.transport()
+        bad.add("POST", "/api/upgrade/70254593", image)  # 0x4300001 decimal
+        bad.add("GET", "/api/state")
+        self.assertEqual(bad.run(), 0)
+        self.assertEqual(bad.responses[0]["status"], 202)
+        self.assertEqual(bad.responses[1]["body"]["phase"], "upgrade-failed")
+        self.assertIn("aligned", bad.responses[1]["body"]["error"])
+        self.assertEqual(bad.nand.events, [])
+        # Non-decimal path is rejected by the API itself.
+        malformed = self.transport()
+        malformed.add("POST", "/api/upgrade/0x4300000", image)
+        self.assertEqual(malformed.run(), 0)
+        self.assertEqual(malformed.responses[0]["status"], 409)
+        self.assertIn("invalid upgrade target", malformed.responses[0]["body"]["error"])
 
     def test_upgrade_rejects_non_uimage_and_locked_gates(self):
         transport = self.transport()
@@ -513,6 +544,9 @@ class SG350HRestoreServiceTests(unittest.TestCase):
         self.assertIn("env", names)
         self.assertTrue(body["can_env"], "a write build may edit bootcmd")
         self.assertTrue(body["can_ubi"], "a ZWRT unit may rebuild its UBI")
+        # The test library is built without --allow-uboot-write, so the page
+        # must grey out the whole-flash U-Boot checkbox.
+        self.assertFalse(body["can_uboot_write"])
         self.assertIn("ubiconcat0", names)
         self.assertTrue(next(p for p in body["partitions"] if p["name"] == "boot")["raw"])
         self.assertFalse(next(p for p in body["partitions"] if p["name"] == "kernel1")["raw"])

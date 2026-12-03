@@ -2,6 +2,13 @@
 #ifndef BW_INTERNAL_H
 #define BW_INTERNAL_H
 #include "bootweb.h"
+/* -DBW_ALLOW_UBOOT_WRITE=1 lifts the default lock on the SG350H vendor
+ * U-Boot code region (0x0..0x180000). Default is locked; only opt-in builds
+ * may rewrite the boot loader itself. Defined here so flash.c (the policy)
+ * and service.c (the state report) always agree. */
+#ifndef BW_ALLOW_UBOOT_WRITE
+#define BW_ALLOW_UBOOT_WRITE 0
+#endif
 struct bw_hash { uint32_t h[8]; uint64_t bytes; uint8_t block[64]; size_t used; };
 void bw_hash_init(struct bw_hash *);
 void bw_hash_add(struct bw_hash *, const void *, size_t);

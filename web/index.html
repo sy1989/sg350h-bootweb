@@ -11,7 +11,7 @@
 <label for="ptable">手动切换（左侧决定下方分区与校验目标）
 <select id="ptable"><option value="">跟随设备当前布局</option></select></label>
 <p id="pnote" class="hint"></p>
-<nav id="vnav" aria-label="页面切换"><button id="vParts" type="button" class="on">分区刷写</button><button id="vTools" type="button">bootweb 与 bootcmd</button></nav>
+<nav id="vnav" aria-label="页面切换"><button id="vParts" type="button" class="on">分区刷写</button><button id="vWhole" type="button">整片写</button><button id="vTools" type="button">bootweb 与 bootcmd</button></nav>
 <nav id="pnav" aria-label="分区列表"></nav>
 </aside>
 <main>
@@ -22,12 +22,6 @@
 <div class="bulk" id="bulkRow"><button id="unlockAll" type="button">一键解锁（不勾选）</button><button id="restoreAll" type="button" disabled>一键恢复（勾选的分区）</button><span id="bulkNote" class="hint"></span></div>
 <p id="bootcmdWarn" class="warning" hidden>bootcmd 里没有加载本页的命令（<code>nand read … 0x4300000</code> → <code>bootm 0x93000000</code>）：下次开机不会进入恢复页，而是直接启动系统（原厂 <code>zxboot</code> 就是这样）。<button id="bootcmdFix" type="button">补上启动命令</button>把这条命令接到原命令前面，原命令留作兜底；写入前会让你确认完整内容。</p>
 <div id="cards"></div>
-<details id="wholeBox" class="hidden" open><summary>整片恢复（原厂 14 分区表，256 MiB，U-Boot 除外）</summary>
-<div class="row"><button id="rpick" type="button">选择整片备份文件…</button><input id="rfile" type="file" hidden aria-label="整片备份镜像"><span id="rname" class="hint">未选择文件</span></div>
-<p id="wsum" class="warning"></p>
-<label class="chk" id="wbwLine" hidden><input id="wbw" type="checkbox">同时把 bootcmd 改成系统启动命令（不打算重刷 bootweb 时勾选）</label>
-<div class="row"><button id="restoreWholeBtn" type="button" disabled>恢复整片（U-Boot 除外）</button><span id="wholeNote" class="hint"></span></div>
-<small>只按原厂 14 分区表切片：文件偏移就是 Flash 偏移。点按钮后按分区偏移顺序逐个写回，每个分区单独显示进度，0x0–0x180000 的 U-Boot 代码区永不写入；每片 ≤16 MiB 分片上传，任一分区失败即停止。整片备份会把 0x4300000 处的 bootweb 一并覆盖，恢复后要重新刷 bootweb；只想挑几个分区写，就勾选后「一键恢复」。</small></details>
 <details id="ubiBox" class="hidden"><summary>重建 UBI 分区（ZWRT 重置 overlay）</summary>
 <p class="hint">擦除 ubiconcat0（32 MiB）与 ubiconcat1（179 MiB）并在开头写入空 UBI：等价于原厂 <code>ubiformat</code> + 首启重建 <code>rootfs_data</code>。ZWRT 的系统在 kernel1 里，不受影响；但 overlay、配置和插件全部清空，不可恢复。</p>
 <button id="ubiReset" type="button">重建 UBI</button><span id="ubiNote" class="hint"></span></details>
@@ -37,11 +31,23 @@ OOB 大小属于 NAND 芯片（并口常见 64 B，SPI-NAND 128 B），本页取
 env 卡片不再放编辑器：改 bootcmd 在左侧「bootweb 与 bootcmd」页；整片备份仍会按原样恢复 env。<br>
 写 <code>others</code> 就是写 bootweb（分区内 +1 MiB 起 4 MiB）：选文件时会检查这 4 MiB，没有内容就在卡片上提示会刷掉 bootweb，可在「bootweb 与 bootcmd」页重刷，并可选同时恢复 bootcmd。</small>
 </section>
-<section id="viewTools" class="hidden"><h2>bootweb 与 bootcmd</h2>
-<details open><summary>bootweb 自升级（写 0x4300000，暂存槽可回退）</summary>
+<section id="viewWhole" class="hidden"><h2>整片写</h2>
+<p class="hint">文件偏移即 Flash 偏移，按原厂 DTB 表切片（mtd0 整片视图、mtd1–mtd14 分区）。默认不写 U-Boot 区，放开写的构建可勾选。</p>
+<div class="row"><button id="rpick" type="button">选择整片备份文件…</button><input id="rfile" type="file" hidden aria-label="整片备份镜像"><span id="rname" class="hint">未选择文件</span></div>
+<div id="wlist"></div>
+<p id="wsum" class="warning"></p>
+<label class="chk" id="wbwLine" hidden><input id="wbw" type="checkbox">同时把 bootcmd 改成系统启动命令（不打算重刷 bootweb 时勾选）</label>
+<label class="chk" id="ubootLine"><input id="includeUboot" type="checkbox" disabled>同时写入 U-Boot 代码区（0x0–0x180000，写坏只能串口救砖）</label>
+<div class="row"><button id="restoreWholeBtn" type="button" disabled>一键刷写整片</button><span id="wholeNote" class="hint"></span></div>
+<small>按原厂 mtd1–mtd14 写回（env 属 boot 子区）；每片 ≤16 MiB，失败即停。整片覆盖 0x4300000 的 bootweb，写后到「bootweb 与 bootcmd」页重刷。</small></section>
+<section id="viewTools" class="hidden"><h2>bootweb 与 bootcmd <label class="adv" id="upgAdvBox" title="指定 bootweb 升级写入地址"><input id="upgAdv" type="checkbox">高级模式</label></h2>
+<details open><summary>bootweb 自升级（写 0x4300000，写完回读校验）</summary>
 <label for="upgfile">bootweb 镜像（.img）</label><input id="upgfile" type="file" accept=".img,.bin">
+<label id="upgAddrLine" for="upgAddr" hidden>目标地址（十六进制，128 KiB 对齐，下限 <code>0x4300000</code>，上限见下；选好镜像后按 4 MiB 窗口末尾减去镜像占用空间算出）
+<input id="upgAddr" type="text" value="0x4300000" spellcheck="false" size="12"><span id="upgAddrHint" class="hint"></span></label>
 <div class="row"><button id="upgrade" type="button" disabled>升级 bootweb</button><span id="upgNote" class="hint"></span></div>
-<small>校验 uImage 头/数据 CRC → 写 0x4500000 暂存槽并回读 → 通过后才重写 0x4300000，暂存副本留作 TTL 回退。进度见下方日志。</small></details>
+<label class="chk"><input id="autoFix" type="checkbox">升级后自动检查并补上 bootcmd 启动命令（勾选即授权写入 env，不再二次确认）</label>
+<small>校验 uImage 头/数据 CRC → 写入目标地址一次 → 整块回读 SHA256 校验。没有暂存副本：写坏或中途断电要靠 TTL + tftp 恢复。高级模式可把镜像写到 4 MiB 窗口内任意 128 KiB 对齐地址（例如 <code>0x4500000</code> 存第二份），但 <strong>bootcmd 只从 0x4300000 加载，写到别处不会改变下次启动的镜像</strong>；越界或未对齐会被设备拒绝。勾选自动补启动命令后，升级完成会读当前 bootcmd，缺 <code>0x4300000 → 0x93000000</code> 就把启动链接到原命令前面、原命令兜底；env CRC 异常时拒绝自动写。</small></details>
 <details open><summary>bootcmd（env 块里只改这一个变量）</summary>
 <label for="bootcmd">bootcmd</label>
 <textarea id="bootcmd" rows="3" spellcheck="false" placeholder="例如：mtd read kernel1 0x88000000 0 0x2000000; bootm 0x88000000"></textarea>

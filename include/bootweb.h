@@ -222,12 +222,10 @@ enum bw_layout { BW_LAYOUT_D840N = 0, BW_LAYOUT_F7005 = 1,
  * this range intact or the running recovery image erases itself. */
 #define BW_SG350H_BOOTWEB_OFFSET 0x4300000u
 #define BW_SG350H_BOOTWEB_SIZE 0x400000u
-/* Self-upgrade staging slot: the first half of the window is the slot bootcmd
- * loads (0x4300000); the second half holds the verified copy of the image
- * currently being installed. It doubles as the known-good fallback for the
- * TTL recovery procedure and is overwritten by the NEXT upgrade, never by
- * anything else. */
-#define BW_SG350H_BOOTWEB_BACK_OFFSET 0x4500000u
+/* The bootweb window is 4 MiB but the image is only ~256 KiB. Advanced mode
+ * may write anywhere inside it (128 KiB aligned), e.g. to burn a second copy
+ * at 0x4500000. bootcmd still loads 0x4300000, so a write elsewhere does NOT
+ * change what boots; the page says so before accepting a custom address. */
 /* bw_self_upgrade() accepts a legacy uImage of at most 1 MiB payload; the
  * real image is ~140 KiB. */
 #define BW_UPGRADE_MAX 0x100000u
@@ -395,16 +393,20 @@ BW_API int bw_validate(const void *package, size_t length, const char *base_hash
  * The generated stream is written through the same bad-block-skipping path. */
 /* Bootweb self-upgrade (SG350H only). image is the legacy uImage produced by
  * tools/mk_sg350h_img.py (load/ep 0x93000000). The image is fully validated
- * (header/data CRC, load address, type), staged and readback-verified at
- * BW_SG350H_BOOTWEB_BACK_OFFSET, and only then written into the running slot
- * at BW_SG350H_BOOTWEB_OFFSET. Requires a port with real erase/write_page
- * (the SG350H build needs --vendor-write; the window it opens is exactly
- * this one). Never touches anything outside the 4 MiB window. */
+ * (header/data CRC, load address, type), then written once to `target` and
+ * readback-verified there. `target` must be 128 KiB aligned and the whole
+ * image must fit inside the 4 MiB bootweb window; the default is
+ * BW_SG350H_BOOTWEB_OFFSET, which is what bootcmd loads. Writing to any other
+ * address does not change what boots. There is no staging copy: a failed or
+ * interrupted write leaves the target unusable and requires TTL + tftp
+ * recovery (docs/INSTALL-SG350H.md). Requires a port with real erase/write_page
+ * (the SG350H build needs --vendor-write). Never touches anything outside the
+ * 4 MiB window. */
 /* Header-only validation of a self-upgrade uImage (no flash, no port). */
 BW_API int bw_upgrade_validate(const void *image, size_t length, char error[BW_ERROR_SIZE]);
 BW_API int bw_self_upgrade(const void *image, size_t length, uint32_t layout,
-                           const struct bw_port *, void *scratch, size_t scratch_bytes,
-                           char error[BW_ERROR_SIZE]);
+                           uint32_t target, const struct bw_port *, void *scratch,
+                           size_t scratch_bytes, char error[BW_ERROR_SIZE]);
 BW_API int bw_execute(const void *, size_t, const char *base_hash, uint32_t layout,
                       const struct bw_port *, void *scratch, size_t scratch_bytes,
                       void *ubi_work, size_t ubi_work_bytes,

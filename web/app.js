@@ -14,7 +14,12 @@ $('theme').onclick=()=>{const next=document.documentElement.dataset.theme==='lig
  * brings the per-partition cards back for a single kernel/usercfg/plugin
  * image; the choice is remembered per browser. */
 const advKey='bootweb-advanced';let advanced=false;try{advanced=localStorage.getItem(advKey)==='1';}catch(e){}
+/* Auto-fix bootcmd after a self-upgrade, opt-in and remembered per browser.
+ * Checking the box is the authorization to write env -- no second prompt. */
+const fixKey='bootweb-bootcmd-autofix';let autoFix=false;try{autoFix=localStorage.getItem(fixKey)==='1';}catch(e){}
 $('advMode').checked=advanced;
+$('autoFix').checked=autoFix;
+$('autoFix').onchange=()=>{autoFix=$('autoFix').checked;try{localStorage.setItem(fixKey,autoFix?'1':'0');}catch(e){}};
 $('advMode').onchange=()=>{advanced=$('advMode').checked;try{localStorage.setItem(advKey,advanced?'1':'0');}catch(e){}
 drawnSig='';drawParts(true);detectWhole();buttons();};
 /* The left column switches between two pages: the partition work and the
@@ -23,10 +28,11 @@ drawnSig='';drawParts(true);detectWhole();buttons();};
 let view='parts';
 function showView(v){view=v;
 $('restoreSel').classList.toggle('hidden',!isSG()||v!=='parts');
+$('viewWhole').classList.toggle('hidden',!isSG()||v!=='whole');
 $('viewTools').classList.toggle('hidden',!isSG()||v!=='tools');
-$('vParts').classList.toggle('on',v==='parts');$('vTools').classList.toggle('on',v==='tools');
+$('vParts').classList.toggle('on',v==='parts');$('vWhole').classList.toggle('on',v==='whole');$('vTools').classList.toggle('on',v==='tools');
 if(v==='tools')loadBootcmd();}
-$('vParts').onclick=()=>showView('parts');$('vTools').onclick=()=>showView('tools');
+$('vParts').onclick=()=>showView('parts');$('vWhole').onclick=()=>showView('whole');$('vTools').onclick=()=>showView('tools');
 const layoutNote=v=>v.layout==='f7005'?'（u-boot/others/parameter tags/kernel/ubi）':v.layout==='d840n-ubi'?'（boot/bootweb/kernel/dtb/ubi）':v.layout==='sg350h'||v.layout==='sg350h-stock'?'（左侧可切原厂/ZWRT 两张表）':'';
 const mb=n=>Math.round(n/1048576);
 const isSG=()=>state&&(state.layout==='sg350h'||state.layout==='sg350h-stock');
@@ -51,6 +57,17 @@ const buildPlan=(parts,kind,whole,fileBytes)=>BWCore.plan(parts,kind,whole,geom(
  * vendor 14-partition table and the ZWRT concat table without a page reload. */
 let tables=null,tableTried=false,tableId='',drawnSig='',cards=[],opened={},checked={},whole=null;
 let envTried=false,autoKey='',lastPhase='',missLogged=false;
+/* mtd numbers come from the vendor DTB partition order (src/fdt.c): mtd0 is
+ * the whole-flash view, env is a sub-range of boot (no own mtd), and the
+ * vendor labels are "parameter tags" / "plugin_data" / "GN25L95_datas".
+ * Internal API names below stay unchanged -- only the display uses these. */
+/* mtd numbers = vendor DTB order (src/fdt.c); index into these arrays is mtd.
+ * env is boot's sub-range (no mtd). API names differ from DTB labels in 3
+ * spots; L10 maps API name -> DTB label there. */
+const AStock=['whole','boot','tags','kernel0','middleware','usercfg','kernel1','others','wlan','phoneapp0','osgi0','plugin','osgi1','phoneapp1','vid'];
+const AZwrt=['boot','ubiconcat0','kernel1','others','tags','ubiconcat1','vid'];
+const L10={tags:'parameter tags',plugin:'plugin_data',vid:'GN25L95_datas'};
+const mtdOf=(id,name)=>{const i=(id==='stock'?AStock:id==='zwrt'?AZwrt:[]).indexOf(name);return [i,i<0?'':L10[name]||name];};
 const tableParts=()=>{const id=tableId||runningTable();const t=tables&&tables.find(x=>x.id===id);
 return t?t.partitions:((state&&state.partitions)||[]);};
 /* What the current table puts on screen. The vendor table has no advanced
@@ -65,7 +82,16 @@ const o=document.createElement('option');o.value='';o.textContent='跟随设备�
 for(const t of tables||[]){const x=document.createElement('option');x.value=t.id;
 x.textContent=t.id==='stock'?'原厂 14 分区表':'ZWRT 7 分区表（concat UBI）';s.appendChild(x);}
 if(cur&&[...s.options].some(o=>o.value===cur))s.value=cur;}
-async function loadTables(){tableTried=true;try{const r=await fetch('/api/layouts',{cache:'no-store'});if(!r.ok)throw Error('HTTP '+r.status);tables=(await r.json()).tables||[];fillTableSel();}catch(e){log('分区表列表不可用：'+e.message);}}
+async function loadTables(){tableTried=true;try{const r=await fetch('/api/layouts',{cache:'no-store'});if(!r.ok)throw Error('HTTP '+r.status);tables=(await r.json()).tables||[];fillTableSel();drawWholeList();}catch(e){log('分区表列表不可用：'+e.message);}}
+/* Whole-flash page lists the VENDOR DTB table verbatim: mtd0 whole-flash view,
+ * mtd1 boot, ... mtd14 GN25L95_datas; env is boot's sub-range, not an mtd. */
+function drawWholeList(){const box=$('wlist');if(!box)return;box.textContent='';
+const stock=tables&&tables.find(t=>t.id==='stock'),parts=stock?stock.partitions:[];
+AStock.forEach((name,i)=>{const p=name==='whole'?{size:0x10000000,offset:0}:parts.find(x=>x.name===name);if(!p)return;
+const row=document.createElement('label'),t=document.createElement('span');
+row.textContent='mtd'+i+' · '+(L10[name]||name)+'  ';
+t.textContent=(p.size/1048576).toFixed(1)+' MiB @ '+hex(p.offset)+(i===0?' · 整片视图':i===1?' · U-Boot 默认跳过':'');
+t.className='hint';row.appendChild(t);box.appendChild(row);});}
 /* Partitions the operator must unlock first. Only "boot" is left: it holds the
  * U-Boot code (0x0..0x180000) that the device refuses in every configuration,
  * so the rest of that span (the env block) still needs an explicit unlock.
@@ -89,7 +115,9 @@ async function cardPick(c){const f=c.file.files[0];
 if(!f){c.note.textContent='';c.note.className='pd';
  if(c.bw){c.bw.hidden=true;c.bwBlank=false;}buttons();return;}
 const k=BWCore.fileKind(f.size,c.p,geom(),Math.min((state&&state.upload_capacity)||16*1024*1024,maxUpload));c.kind=k;
-c.note.textContent=f.name+' · '+(f.size/1048576).toFixed(2)+' MiB — '+k.note;c.note.className='pd '+(k.ok?'good':'bad');buttons();
+/* Follow the detected shape until the operator locks a mode by hand. */
+if(!c.modeTouched&&k.ok&&k.mode)c.mode.value=k.mode;
+c.note.textContent=f.name+' · '+(f.size/1048576).toFixed(2)+' MiB — '+k.note+(c.mode.value&&c.mode.value!==k.mode?'（手动'+c.mode.value+'）':'');c.note.className='pd '+(k.ok?'good':'bad');buttons();
 await scanOthers(c,f);buttons();}
 function drawParts(force){const parts=visibleParts();const id=tableId||runningTable();
 const sig=id+'|'+(showAll()?'all':'one')+'|'+parts.map(p=>p.name+(opened[p.name]?'+':'')).join(',');
@@ -99,17 +127,20 @@ nav.hidden=!parts.length;
 $('pnote').textContent=id?(id===runningTable()?'与设备当前运行的分区表一致。':'与设备当前运行的分区表不同：写入按此表校验；两张表物理重叠（原厂 kernel0 = ubiconcat0，usercfg…plugin = ubiconcat1）。'):'';
 for(const p of parts){const lock=locked(p),el=document.createElement('div'),ph=document.createElement('div');
 const pick=document.createElement('input'),b=document.createElement('b'),sz=document.createElement('span');
+/* mtd number/label from the authoritative DTB order, not the internal table's
+ * row index (which counts boot's env sub-range as a separate partition). */
+const [mtdIdx,mtdName]=mtdOf(id,p.name);
 const note=document.createElement('div'),row=document.createElement('div');
 const file=document.createElement('input'),mode=document.createElement('select'),btn=document.createElement('button');
 const bar=document.createElement('progress'),st=document.createElement('div');
 el.id='pc-'+p.name;el.className='pc'+(lock?' locked':'');
 ph.className='ph';pick.type='checkbox';pick.className='pick';pick.disabled=lock;
-pick.checked=!lock&&(checked[p.name]!==undefined?checked[p.name]:!!whole);
+pick.checked=!lock&&(checked[p.name]!==undefined?checked[p.name]:false);
 pick.setAttribute('aria-label','选择 '+p.name+' 参与一键恢复');
 pick.hidden=!showAll();   /* ticking only exists where the bulk row is */
 pick.onchange=e=>{checked[p.name]=e.target.checked;buttons();};
 pick.onclick=e=>e.stopPropagation();
-b.textContent=p.name;sz.className='sz';
+b.textContent=(mtdIdx>=0?'mtd'+mtdIdx+' · ':'')+mtdName;sz.className='sz';
 sz.textContent=(p.size/1048576).toFixed(1)+' MiB @ '+hex(p.offset)+(p.raw?' · 固定偏移':'')+(lock?' · 受保护':'');
 ph.append(pick,b,sz);note.className='pd';
 row.className='row';file.type='file';file.setAttribute('aria-label',p.name+' 镜像');btn.type='button';
@@ -126,7 +157,7 @@ if(p.name==='env'){
  note.textContent=lock?'受保护：'+lockWhy(p)+'。解锁后可在「bootweb 与 bootcmd」页改 bootcmd。':'env 不按镜像刷写：改 bootcmd 在左侧「bootweb 与 bootcmd」页，其他变量保留。';
 } else if(lock){file.disabled=mode.disabled=true;btn.textContent='解锁';btn.onclick=()=>unlock(p);
  el.onclick=e=>{if(e.target!==btn&&e.target!==pick)unlock(p);};}
-else{btn.textContent='刷写';file.onchange=()=>cardPick(c);mode.onchange=()=>cardPick(c);btn.onclick=()=>writeCard(c);}
+else{btn.textContent='刷写';file.onchange=()=>cardPick(c);mode.onchange=()=>{c.modeTouched=!!mode.value;cardPick(c);};btn.onclick=()=>writeCard(c);}
 if(p.name==='others'&&!lock){
  /* The image decides whether bootweb survives, so the warning belongs on the
   * card, next to the file picker -- not in a dialog after the fact. */
@@ -139,39 +170,36 @@ if(p.name==='others'&&!lock){
  c.bw=w;c.bwLine=line;c.bwBox=bx;
 }
 box.appendChild(el);cards.push(c);
-const a=document.createElement('a');a.href='#pc-'+p.name;a.textContent=p.name;
+const a=document.createElement('a');a.href='#pc-'+p.name;a.textContent=(mtdIdx>=0?'mtd'+mtdIdx+' · ':'')+mtdName;
 if(lock)a.className='off';const n=document.createElement('i');n.textContent=(lock?'锁 · ':'')+(p.size/1048576)+' MiB';a.appendChild(n);nav.appendChild(a);}
 buttons();}
-/* A whole-flash dump ticks every writable partition of the CURRENT table.
- * It is a convenience, never a write: the operator still presses one button,
- * and a protected partition stays unticked until it is unlocked by hand. */
-function autoCheck(force){const f=$('rfile').files[0];if(!whole||!f||!wholeVisible())return;
-const key=f.name+':'+f.size;if(!force&&key===autoKey)return;autoKey=key;
-let n=0;for(const c of cards){if(c.el.classList.contains('locked'))continue;
-checked[c.p.name]=true;if(c.pick)c.pick.checked=true;n++;}
-$('bulkNote').textContent='整片备份已自动勾选 '+n+' 个可写分区';buttons();}
+/* Whole-flash restore now lives on its own page and is fixed to the VENDOR
+ * table; it no longer ticks the per-partition cards. Those cards take their
+ * own files, so selecting a whole dump cannot silently change a card's target. */
+function autoCheck(){}
 async function detectWhole(){const f=$('rfile').files[0];whole=f&&wholeVisible()?wholeKind(f.size):null;
 $('rname').textContent=f?f.name+' · '+(f.size/1048576).toFixed(2)+' MiB':'未选择文件';
-if(!f){$('wsum').textContent='';$('wbwLine').hidden=true;autoKey='';buttons();return;}
-if(!wholeVisible()){$('wsum').textContent='整片备份是原厂 14 分区表的照片，当前表不是原厂表：先在上面切到「原厂 14 分区表」，或改用分区卡片逐个恢复（ZWRT 还可以用下面的「重建 UBI」）。';autoKey='';buttons();return;}
-if(!whole){$('wsum').textContent='不是整片备份（'+f.size+' 字节）：单分区文件请在上方对应分区卡片里上传。';autoKey='';buttons();return;}
-const head='识别为整片备份（'+(whole.oob?'带 OOB，每页 '+whole.stride+' 字节':'不带 OOB')+'）：'+tableParts().length+' 个分区。';
+if(!f){$('wsum').textContent='';$('wbwLine').hidden=true;buttons();return;}
+if(!whole){$('wsum').textContent='不是整片备份（'+f.size+' 字节）：只接受 256 MiB 原厂整片 dump；单分区镜像请到「分区刷写」页。';buttons();return;}
+const head='识别为整片备份（'+(whole.oob?'带 OOB，每页 '+whole.stride+' 字节':'不带 OOB')+'），按原厂表切片。';
 /* A whole dump is addressed in absolute flash offsets, so the very bytes that
  * will land on 0x4300000 are at 0x4300000 in the file. Same check as the
  * "others" card: an empty window means this restore erases bootweb. */
 const r=await bootwebScan(f,BOOTWEB_AT,whole.oob?whole.stride:geom().page);
-if(r==='blank'){$('wsum').textContent=head+'其中 bootweb 窗口（0x4300000–0x4700000）是空的：恢复会把 bootweb 抹掉，重启回不到本页，结束后到「bootweb 与 bootcmd」页重刷一次。';
+if(r==='blank'){$('wsum').textContent=head+'bootweb 窗口（0x4300000–0x4700000）是空的：写完 bootweb 就没了，重启回不到本页，结束后到「bootweb 与 bootcmd」页重刷。';
  $('wbwLine').hidden=false;
- log('检查整片备份：bootweb 窗口（0x4300000–0x4700000）无内容——恢复会清掉 bootweb，可在「bootweb 与 bootcmd」页重刷');}
-else $('wsum').textContent=head+'可写分区已自动打钩：点「恢复整片」按分区顺序写回，或「一键恢复」只写勾选的分区。';
-autoCheck(true);buttons();}
+ log('检查整片备份：bootweb 窗口无内容，写完会清掉 bootweb');}
+else $('wsum').textContent=head+'点「一键刷写整片」按原厂表顺序写回。';
+buttons();}
 const ubiVisible=()=>state&&state.layout==='sg350h'&&(tableId||runningTable())==='zwrt';
 /* A whole-flash dump is a picture of the VENDOR 14-partition table (that is
  * what the factory tool dumps, and what the offsets in the file mean). On the
  * ZWRT table the same bytes land on ubiconcat0/kernel1/ubiconcat1, so offer it
  * only under the stock table: ZWRT restores per partition or rebuilds UBI. */
 const tableNow=()=>tableId||runningTable();
-const wholeVisible=()=>!!state&&isSG()&&tableNow()==='stock';
+/* Whole-flash page is fixed to the VENDOR table regardless of the left-hand
+ * table picker: a factory dump's byte offsets are stock offsets. */
+const wholeVisible=()=>!!state&&isSG();
 /* The one thing that makes bootweb come back after a power cut. */
 const BOOTWEB_CHAIN='nand read 0x93000000 0x4300000 0x40000; bootm 0x93000000';
 const hasChain=t=>/4300000/.test(t||'')&&/93000000/.test(t||'');
@@ -250,14 +278,17 @@ $('bulkNote').textContent=picked.length?'已勾选 '+picked.length+' 个分区':
  * only shown to the other models that still use them. */
 $('pkg1').hidden=$('pkg2').hidden=!!isSG();
 $('upload').disabled=sending||!state||state.state!=='idle';$('cancel').disabled=sending||!state||!['ready','failed','receiving'].includes(state.state);$('confirmation').classList.toggle('hidden',!ready);$('confirm').disabled=!ready||!state.can_confirm||$('board').value.trim().toLowerCase()!==model().trim().toLowerCase()||!$('agree').checked;$('reboot').disabled=sending||!state||!state.can_reboot;$('boot').disabled=sending||!state||['receiving','queued','writing'].includes(state.state);
-$('upgrade').disabled=sending||!canUpg||!$('upgfile').files[0];
+$('upgrade').disabled=sending||!canUpg||!$('upgfile').files[0]||!!upgradeTarget().error;
 $('upgNote').textContent=!isSG()?'':(!state||!state.can_upgrade?'当前构建不能写（RAM 版），请用 --vendor-write 版本':'');
 $('advBox').hidden=!(isSG()&&tableNow()==='zwrt');
-$('restoreSel').classList.toggle('hidden',!isSG()||view!=='parts');$('viewTools').classList.toggle('hidden',!isSG()||view!=='tools');
+$('restoreSel').classList.toggle('hidden',!isSG()||view!=='parts');$('viewWhole').classList.toggle('hidden',!isSG()||view!=='whole');$('viewTools').classList.toggle('hidden',!isSG()||view!=='tools');
+/* U-Boot whole-flash tick is greyed out unless THIS build lifted the lock. */
+const canUboot=!!(state&&state.can_uboot_write);
+$('includeUboot').disabled=!canUboot;
+if(!canUboot)$('includeUboot').checked=false;
+$('ubootLine').classList.toggle('dim',!canUboot);
 $('side').classList.toggle('hidden',!isSG());$('shell').classList.toggle('single',!isSG());
 $('bootcmdWrite').disabled=sending||!state||!state.can_env;
-$('wholeBox').classList.toggle('hidden',!wholeVisible());
-if(!wholeVisible()&&whole){whole=null;autoKey='';$('wsum').textContent='';$('wbwLine').hidden=true;}
 $('ubiBox').classList.toggle('hidden',!ubiVisible());$('ubiReset').disabled=sending||!state||!state.can_ubi||!rIdle;
 if(!all&&ubiVisible())$('ubiBox').open=true;
 $('ubiNote').textContent=ubiVisible()&&state&&!state.can_ubi?'当前构建不能写（RAM 版），请用 --vendor-write 版本':(state&&state.ubi_skipped?'上次跳过 '+state.ubi_skipped+' 个坏块':'');
@@ -286,7 +317,8 @@ if(v.phase&&v.phase!==lastPhase){lastPhase=v.phase;
  if(v.phase==='ubi-done')log('UBI 重建完成'+(v.ubi_skipped?'，跳过 '+v.ubi_skipped+' 个坏块':'')+'：重启后 overlay 会重新创建');
  else if(v.phase==='ubi-failed')log('UBI 重建失败：'+(v.error||'见状态'));
  else if(v.phase==='upgrade-done'){log('bootweb 已写入 0x4300000 并回读校验');
-  if(bootcmdMissing())log('注意：bootcmd 里还没有加载它的命令，当前这次能进本页只是因为它还在运行——重启前请点「补上启动命令」');
+  if(autoFix&&bootcmdMissing())autoFixBootcmd();
+  else if(bootcmdMissing())log('注意：bootcmd 里还没有加载它的命令，当前这次能进本页只是因为它还在运行——重启前请点「补上启动命令」，或勾选「升级后自动检查并补上」');
   else if(v.bootcmd&&v.bootcmd.checked)log('bootcmd 已包含启动命令：重启后仍会进入本页');}}
 if(changed&&v.restore){
  const r=v.restore;
@@ -294,7 +326,34 @@ if(changed&&v.restore){
  warnTruncated(r.partition,r);}
 buttons();}
 async function refresh(){if(polling)return;polling=true;try{const r=await fetch('/api/state',{cache:'no-store'});if(!r.ok)throw Error('HTTP '+r.status);render(await r.json());}catch(e){const writing=state&&state.state==='writing';$('status').textContent=writing?'擦写进行中，连接暂时不可用（请勿断电，页面会自动重连）':'连接中断：'+e.message+'。不会自动重试写入。';$('status').className=writing?'':'bad';$('upload').disabled=$('confirm').disabled=$('reboot').disabled=true;}finally{polling=false;}}
-$('board').oninput=buttons;$('agree').onchange=buttons;$('upgfile').onchange=buttons;
+/* Advanced upgrade target: 128 KiB aligned, whole image must fit inside the
+ * 4 MiB bootweb window. The device repeats these checks; the page checks too
+ * so a typo never reaches flash. Default 0x4300000 is what bootcmd loads.
+ * The upper bound DEPENDS ON THE CHOSEN IMAGE: 4 MiB end minus the blocks the
+ * image occupies, so the tail of the image never crosses 0x4700000. Until a
+ * file is chosen there is no meaningful bound and the address field stays
+ * hidden behind the page-level advanced toggle. */
+const UPG_START=0x4300000,UPG_END=0x4700000,UPG_BLOCK=0x20000,UPG_HDR=64;
+function upgMaxAddr(){const f=$('upgfile').files[0];if(!f)return null;
+ const payload=f.size-UPG_HDR;if(payload<1)return null;
+ const blocks=Math.ceil(payload/UPG_BLOCK);
+ return UPG_END-blocks*UPG_BLOCK;}
+function upgradeTarget(){
+ if(!$('upgAdv').checked)return {path:'/api/upgrade',addr:UPG_START};
+ const max=upgMaxAddr();if(max===null)return {error:'请先选择 bootweb 镜像，才能确定可写地址上限'};
+ const text=($('upgAddr').value||'').trim();
+ if(!/^0x[0-9a-fA-F]+$/.test(text))return {error:'地址要写成 0x 开头的十六进制'};
+ const addr=Number.parseInt(text,16);
+ if(!Number.isFinite(addr)||addr<UPG_START||addr>max)return {error:'地址须在 '+hex(UPG_START)+'~'+hex(max)+' 之间（按所选镜像大小计算）'};
+ if(addr%UPG_BLOCK)return {error:'地址须按 128 KiB（0x20000）对齐'};
+ return {path:'/api/upgrade/'+addr,addr:addr};}
+function upgAddrRefresh(){const max=upgMaxAddr();
+ $('upgAddrHint').textContent=max===null?'先选镜像后显示可写上限（4 MiB 末尾减去镜像占用）':
+  '可写范围 '+hex(UPG_START)+'~'+hex(max)+'，写别处不改变下次启动镜像';}
+$('board').oninput=buttons;$('agree').onchange=buttons;
+$('upgfile').onchange=()=>{upgAddrRefresh();buttons();};
+$('upgAdv').onchange=()=>{$('upgAddrLine').hidden=!$('upgAdv').checked;upgAddrRefresh();buttons();};
+$('upgAddr').oninput=buttons;
 $('ptable').onchange=()=>{tableId=$('ptable').value;drawParts(true);detectWhole();buttons();};
 $('rpick').onclick=()=>$('rfile').click();
 $('rfile').onchange=()=>{$('wbw').checked=false;$('wbwLine').hidden=true;detectWhole();};
@@ -338,19 +397,11 @@ if(doneState&&doneState.state!=='success')throw Error(q.name+'：'+(doneState.er
 $('uploadText').textContent=(sent/1048576).toFixed(1)+' / '+(total/1048576).toFixed(1)+' MiB · 完成';
 cardProg(card,100,'完成：写 '+(sent/1048576).toFixed(1)+' MiB');
 log('恢复结束：共写入 '+(sent/1048576).toFixed(1)+' MiB');}
-async function restoreWhole(c){const file=$('rfile').files[0];
-if(!wholeVisible())throw Error('整片备份只按原厂 14 分区表切片：请先切表，或在该分区卡片里单独选文件');
-if(!file||!whole)throw Error(c.p.name+' 没有镜像：请选择该分区文件或先选整片备份');
-const p=c.p,prefix=(tableId&&tableId!==runningTable())?tableId+'/':'';
-const blank=p.name==='others'?await othersGuard(c,file,BOOTWEB_AT,whole.oob?whole.stride:geom().page):false;
-const plan=buildPlan([p],whole,true,file.size);
-if(!plan.length)throw Error(p.name+'：全部落在受保护区间，未写入');
-await runPlan(plan,file,prefix,c);
-if(blank&&c.bwBox&&c.bwBox.checked)await restoreBootcmd();}
+/* Per-partition cards only take their OWN file. Whole-flash dumping moved to
+ * the dedicated page, so a card never borrows the dump selected over there. */
 async function restoreOne(c){const file=c.file&&c.file.files[0];
 if(file)return restoreFile(c,file);
-if(wholeVisible()&&whole)return restoreWhole(c);
-throw Error(c.p.name+' 没有镜像：请在该分区卡片里选择文件'+(wholeVisible()?'，或先选整片备份':''));}
+throw Error(c.p.name+' 没有镜像：请在该分区卡片里选择文件（整片写请到「整片写」页）');}
 async function restoreFile(c,file){const p=c.p;
 const g=geom(),cap=Math.min((state&&state.upload_capacity)||16*1024*1024,maxUpload);
 const k=BWCore.fileKind(file.size,p,g,cap),pick=c.mode.value,mode=pick||k.mode;
@@ -417,30 +468,43 @@ $('restoreAll').onclick=restoreAll;$('unlockAll').onclick=unlockAll;
  * region simply yields no slices. The bootweb window is checked first: this is
  * the one operation that always rewrites it, so the operator learns before the
  * first erase, not after the last one. */
+/* Slice list for the whole-flash page: always the VENDOR table, `env` folded
+ * into boot's tail (never a separate write), and the U-Boot code region added
+ * back as a protected hole UNLESS this build unlocked it and the operator
+ * ticked "include U-Boot". On a default build the device refuses 0x0–0x180000
+ * anyway, so the page excludes it too. */
+function wholeSliceParts(){const stock=tables&&tables.find(t=>t.id==='stock');
+const src=stock?stock.partitions:tableParts();
+const withUboot=!!(state&&state.can_uboot_write)&&$('includeUboot').checked;
+return src.filter(p=>p.name!=='env').map(p=>{
+ if(p.name!=='boot'||withUboot)return p;
+ const pr=(p.protected||[]).slice();
+ if(!pr.some(r=>r.offset===0&&r.size>=0x180000))pr.push({offset:0,size:0x180000});
+ return Object.assign({},p,{protected:pr});});}
 async function restoreWholeAll(){const file=$('rfile').files[0];
-if(!wholeVisible())return log('整片备份只按原厂 14 分区表切片：请先把左侧切到「原厂 14 分区表」');
+if(!wholeVisible())return log('整片写只适用于 SG350H');
 if(!file||!whole)return log('请先选择整片备份文件');
-const list=tableParts().filter(p=>p.name!=='env');
-const prefix=(tableId&&tableId!==runningTable())?tableId+'/':'';
+const list=wholeSliceParts();
+const withUboot=!!(state&&state.can_uboot_write)&&$('includeUboot').checked;
+const prefix='stock/';
 const blank=(await bootwebScan(file,BOOTWEB_AT,whole.oob?whole.stride:geom().page))==='blank';
 $('wbwLine').hidden=!blank;
 const want=blank&&$('wbw').checked;
-if(!confirm('恢复整片备份：按原厂 14 分区表写回 '+list.length+' 个分区，U-Boot 代码区（0x0–0x180000）除外。\n\n会覆盖 kernel0/kernel1/usercfg/…/plugin、parameter tags 与 VID 校准块（每机不同），env 也按备份恢复。'+
- (blank?'\n\n检查：备份里 bootweb 窗口（0x4300000–0x4700000）是空的，写完后 bootweb 就没了，重启回不到本页——结束后到「bootweb 与 bootcmd」页重刷。'+
-   (want?'\n已勾选同时恢复 bootcmd：结束后把 bootcmd 改成系统启动命令。':'\n未勾选：bootcmd 按备份恢复，若它指向 0x4300000，重启前必须先重刷 bootweb。'):'')+
- '\n\n任一分区失败即停止，已完成的不回滚。确认继续？'))return;
+if(!confirm('一键刷写整片：按原厂表写回 '+list.length+' 个分区，U-Boot 代码区'+(withUboot?'一并写入（已勾选解锁）':'除外')+'。会覆盖 kernel0/kernel1/usercfg…plugin、parameter tags 与 VID 校准块（每机不同），env 按 boot 尾部写回。'+
+ (blank?'\n\n备份里 bootweb 窗口是空的：写完 bootweb 就没了，重启回不到本页——结束后到「bootweb 与 bootcmd」页重刷。'+(want?'\n已勾选同时恢复 bootcmd。':'\n未勾选：若 bootcmd 指向 0x4300000，重启前必须先重刷 bootweb。'):'')+
+ '\n\n任一分区失败即停止，不回滚。确认继续？'))return;
 sending=true;buttons();
 try{let done=0;
 for(let i=0;i<list.length;i++){const p=list[i],c=cards.find(x=>x.p.name===p.name);
- $('status').textContent='整片恢复 '+(i+1)+'/'+list.length+'：'+p.name;
+ $('status').textContent='整片写 '+(i+1)+'/'+list.length+'：'+p.name;
  const plan=buildPlan([p],whole,true,file.size);
- if(!plan.length){log(p.name+'：全部落在 U-Boot 代码区，跳过');cardProg(c,0,'跳过：U-Boot 代码区');continue;}
+ if(!plan.length){log(p.name+'：没有可写分片，跳过');cardProg(c,0,'跳过：无可写分片');continue;}
  cardProg(c,0,'等待写入');
  await runPlan(plan,file,prefix,c);
  done++;log('已完成 '+p.name+'（'+(i+1)+'/'+list.length+'）');}
- log('整片恢复结束：'+done+'/'+list.length+' 个分区。'+(blank?'bootweb 已不在，重启前到「bootweb 与 bootcmd」页重刷。':''));
+ log('整片写结束：'+done+'/'+list.length+' 个分区。'+(blank?'bootweb 已不在，重启前到「bootweb 与 bootcmd」页重刷。':''));
  if(want)await restoreBootcmd();}
-catch(e){log('整片恢复停止：'+e.message+'（已完成的保持，未开始的未动）');}
+catch(e){log('整片写停止：'+e.message+'（已完成的保持，未开始的未动）');}
 sending=false;buttons();refresh();}
 $('restoreWholeBtn').onclick=restoreWholeAll;
 async function loadBootcmd(){if(!isSG())return;
@@ -482,13 +546,42 @@ catch(e){return log('读取当前 bootcmd 失败，未写入：'+e.message);}
 if(hasChain(cur))return log('当前 bootcmd 已经包含启动本页的命令');
 const text=BOOTWEB_CHAIN+(cur?'; '+cur:'');
 $('bootcmd').value=text;showView('tools');writeBootcmd(text);};
+/* Opt-in auto-fix right after an upgrade: the fresh image can only be reached
+ * on the NEXT boot if bootcmd loads it. Same read -> prepend chain -> write as
+ * the manual button, but the checkbox is the confirmation. Fail closed when
+ * the env block CRC is bad (the device would reject the write anyway) or the
+ * current value cannot be read; never build the command from a stale box. */
+async function autoFixBootcmd(){if(!autoFix||!isSG())return;
+let cur='';
+try{const r=await fetch('/api/bootcmd',{cache:'no-store'});const v=await r.json();
+ if(!r.ok)throw Error(v.error||('HTTP '+r.status));
+ if(!v.crc_ok)throw Error('env 块 CRC 异常：先整块恢复 env，不会自动写');
+ cur=(v.bootcmd||'').trim();}
+catch(e){return log('自动补启动命令失败，未写入：'+e.message);}
+if(hasChain(cur))return log('bootcmd 已包含启动本页的命令，无需自动补');
+const text=BOOTWEB_CHAIN+(cur?'; '+cur:'');
+$('bootcmd').value=text;
+log('自动补启动命令（勾选即授权，写入前再核对一次）：'+text);
+await writeBootcmdRaw(text);}
+/* Same validation as writeBootcmd but without confirm -- the opt-in already
+ * authorized it. One write path only for both; the only difference is prompt. */
+async function writeBootcmdRaw(text){const t=(text||'').trim();
+if(!t)return log('bootcmd 不能为空');
+if(!/^[\x20-\x7e]+$/.test(t))return log('bootcmd 只能是可见 ASCII 单行（不能换行）');
+sending=true;buttons();
+try{await post('/api/bootcmd',t);log('bootcmd 已自动写入并回读校验');await loadBootcmd();}
+catch(e){log('自动写入失败：'+e.message);}
+sending=false;buttons();refresh();}
 $('ubiReset').onclick=async()=>{if(!confirm('重建 UBI：擦除 ubiconcat0（32 MiB）与 ubiconcat1（179 MiB），写入空 UBI。\n\nZWRT 系统在 kernel1，不会被擦；但 overlay、配置和插件全部丢失，不可恢复。\n\n确认继续？'))return;
 sending=true;buttons();
 try{await post('/api/ubi-reset');log('已开始重建 UBI（共 211 MiB），进度见下方；完成前请勿断电');}
 catch(e){log('重建失败：'+e.message);}
 sending=false;buttons();refresh();};
 $('confirm').onclick=async()=>{if(!state||state.state!=='ready')return;const id=state.id,digest=state.result.sha256;const ok=confirm('确认写入 '+state.result.kind+'？\nSHA256 '+digest+'\n请勿断电。');if(!ok)return;$('confirm').disabled=true;try{render(await post('/api/confirm',id+'\n'+digest+'\n'));}catch(e){log(e.message);refresh();}};
-$('upgrade').onclick=async()=>{const f=$('upgfile').files[0];if(!f)return log('请先选择 bootweb 镜像（.img）');if(f.size>1024*1024+64)return log('镜像超过 1 MiB 上限');sending=true;buttons();try{const v=await post('/api/upgrade',await f.arrayBuffer());log('镜像校验通过（sha256='+v.sha256+'），正在写入：先 0x4500000 暂存校验，后 0x4300000 运行槽；请留意下方 phase 进度');}catch(e){log('升级失败：'+e.message);}sending=false;buttons();refresh();};
+$('upgrade').onclick=async()=>{const f=$('upgfile').files[0];if(!f)return log('请先选择 bootweb 镜像（.img）');if(f.size>1024*1024+64)return log('镜像超过 1 MiB 上限');
+const tgt=upgradeTarget();if(tgt.error)return log('写入地址无效：'+tgt.error);
+if(tgt.addr!==UPG_START&&!confirm('高级模式：镜像将写到 '+hex(tgt.addr)+'，不是 bootcmd 加载的 0x4300000。\n本次启动不受影响，下次启动仍加载 0x4300000 的旧镜像。\n确认继续？'))return;
+sending=true;buttons();try{const v=await post(tgt.path,await f.arrayBuffer());log('镜像校验通过（sha256='+v.sha256+'，目标 '+(v.target||hex(tgt.addr))+'），正在写入并回读校验；写坏需 TTL + tftp 恢复，请留意 phase 进度');}catch(e){log('升级失败：'+e.message);}sending=false;buttons();refresh();};
 $('cancel').onclick=async()=>{try{$('board').value='';$('agree').checked=false;render(await post('/api/cancel'));}catch(e){log(e.message);}};
 $('boot').onclick=async()=>{if(!confirm('确认退出恢复模式，继续启动设备上已安装的系统？'))return;try{await post('/api/boot');log('已请求启动系统：本页将失去连接');}catch(e){log(e.message);}};
 $('reboot').onclick=async()=>{if(!confirm('确认重启？重启后须检查系统与 U-Boot，才算完成升级验证。'))return;try{await post('/api/reboot');log('已请求重启');}catch(e){log(e.message);}};

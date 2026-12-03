@@ -23,6 +23,14 @@ from host.core import Core, LAYOUTS, MAX_UPLOAD, ROOT, STATES, Task, ValidationE
 from host.simulator import SparseNand
 
 
+def build_version():
+    """Same value the device reports, read from the single C source of truth."""
+    for line in (ROOT / "include" / "bootweb.h").read_text(encoding="utf-8").splitlines():
+        if line.startswith("#define BW_VERSION "):
+            return line.split('"')[1]
+    return "unknown"
+
+
 class Demo(socketserver.ThreadingTCPServer):
     allow_reuse_address = True
     daemon_threads = True
@@ -76,13 +84,23 @@ class Demo(socketserver.ThreadingTCPServer):
     def state(self):
         with self.lock:
             state = STATES[self.task.state]
-            return {"board": "skyworth_sk-d840n", "base": self.base, "layout": self.layout,
+            # Mirrors the device's state(): report the board of the layout under
+            # test, not a hard-coded D840N id. The page maps board -> model and
+            # would otherwise claim SK-D840N on an SG350H preview.
+            board = {"d840n-ubi": "skyworth_sk-d840n", "f7005": "zte_f7005mv3",
+                     "sg350h": "star_sg350h", "sg350h-stock": "star_sg350h"}[self.layout]
+            return {"version": build_version(), "board": board, "base": self.base,
+                    "layout": self.layout,
                     "mode": "电脑内存模拟" if self.nand else "电脑校验预览（写入锁定）",
                     "notice": "仅本机演示：不会连接设备，不会读写真实 Flash；未完成实机验收。",
                     "token": self.token, "state": state, "id": str(self.task.id),
                     "error": self.task.error.decode(), "phase": self.phase,
                     "done": self.done, "total": self.total,
                     "can_confirm": self.nand is not None, "can_reboot": False,
+                    "can_upgrade": True, "can_env": True, "can_ubi": True,
+                    # Demo builds are RAM-only and never lift the U-Boot lock,
+                    # so the whole-flash U-Boot checkbox stays greyed out.
+                    "can_uboot_write": False,
                     "result": self.task.result.report() if self.task.result.count else None}
 
     def execute(self):
@@ -143,6 +161,17 @@ class Handler(socketserver.StreamRequestHandler):
                     return self.reply(200, web_page.render(), "text/html; charset=utf-8")
                 if path == "/api/state":
                     return self.reply(200, server.state())
+                if path == "/api/layouts":
+                    # The device exposes both SG350H tables in one shot so the
+                    # page can switch 原厂/ZWRT without a reload. Serve the same
+                    # shape from the same C library, not a Python copy that
+                    # could drift from the real partitions/protected ranges.
+                    if server.layout not in ("sg350h", "sg350h-stock"):
+                        return self.reply(200, {"running": "", "tables": []})
+                    tables = [{"id": ident, "partitions": server.core.partitions(layout)}
+                              for ident, layout in (("stock", "sg350h-stock"), ("zwrt", "sg350h"))]
+                    return self.reply(200, {"running": "stock" if server.layout == "sg350h-stock" else "zwrt",
+                                            "tables": tables})
                 raise ValidationError("GET route not allowed")
             if not secrets.compare_digest(request.token.decode(), server.token):
                 raise ValidationError("invalid token")
