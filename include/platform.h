@@ -26,6 +26,11 @@ struct bw_platform {
     /* Optional serial-side exit for RAM trials, checked only BETWEEN tasks.
      * No HTTP route exposes this. Never abandons an accepted flash task. */
     int (*stop_requested)(void *);
+    /* 0 = serve until stop_requested()/reboot (`serve` flag). Non-zero = the
+     * unattended probe window: return to the caller once this many
+     * milliseconds pass without the /recover page being opened, so U-Boot can
+     * continue the normal boot. Nothing else closes the window. */
+    uint32_t probe_ms;
 };
 BW_API int bw_serve(struct bw_platform *);
 int bw_vendor_attach(struct bw_platform *, int argc, char *const argv[]);

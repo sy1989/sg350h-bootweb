@@ -19,6 +19,12 @@ struct server {
      * bw_self_upgrade() reports progress through serve_one(), which must not
      * recurse into an open connection. */
     uint32_t upgrade_pending, upgrade_len;
+    /* Unattended probe window (`bootm 0x93000000` without `serve`): seen is
+     * set by the first request that is not a status poll, so a stale browser
+     * tab polling /api/state cannot silently lock the window open.
+     * boot_requested is /api/boot handing control back to U-Boot. */
+    uint32_t seen, boot_requested;
+    uint64_t window_end;
 };
 struct output {char data[3072];size_t n;int overflow;};
 static void append(struct output *o,const char *s) {
@@ -36,14 +42,24 @@ static int transmit(struct server *s,int fd,const void *v,size_t n) {
 static int reply(struct server *s,int fd,int status,const char *type,const void *data,size_t n) {
     struct output h;bw_zero(&h,sizeof(h));
     append(&h,status==200?"HTTP/1.1 200 OK\r\n":status==202?"HTTP/1.1 202 Accepted\r\n":
+           status==403?"HTTP/1.1 403 Forbidden\r\n":
            status==409?"HTTP/1.1 409 Conflict\r\n":"HTTP/1.1 400 Bad Request\r\n");
     append(&h,"Connection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n");
     append(&h,"Content-Security-Policy: default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'\r\n");
     append(&h,"Content-Type: ");append(&h,type);append(&h,"\r\nContent-Length: ");number(&h,n);append(&h,"\r\n\r\n");
     if(h.overflow||transmit(s,fd,h.data,h.n))return -1;return transmit(s,fd,data,n);
 }
-static int enabled(struct server *s) {
-    uint32_t caps=s->writer.capabilities;
+/* /recover only arms the service; the browser is then sent to the real page so
+ * the URL, refresh and history all behave like a normal visit. */
+static int redirect(struct server *s,int fd,const char *to) {
+    struct output h;bw_zero(&h,sizeof(h));
+    append(&h,"HTTP/1.1 302 Found\r\nLocation: ");append(&h,to);
+    append(&h,"\r\nContent-Length: 0\r\nContent-Type: text/plain\r\nConnection: close\r\n"
+              "Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n\r\n");
+    if(h.overflow)return -1;
+    return transmit(s,fd,h.data,h.n);
+}
+static int enabled(struct server *s) {    uint32_t caps=s->writer.capabilities;
     const struct bw_layout_info *li=bw_layout_info(s->task.layout);
     if(!li||(caps&BW_REQUIRED)!=BW_REQUIRED)return 0;
     if(!(caps&BW_CAP_NATIVE_LAYOUT))return 0;
@@ -159,8 +175,28 @@ static void serve_one(struct server *s,int fast) {
         n++;s->p->poll(s->p->context);if(n>=4&&bw_equal(header+n-4,"\r\n\r\n",4))break;
     }
     if(bw_http_parse(header,n,&r,error)) {reject(s,fd,error);goto close;}
+    /* Probe window = silent listener. ONLY the explicit /recover page arms the
+     * service; every other request (including "/" and /api/state) is answered
+     * with a one-line refusal and does NOT extend or close the window. A port
+     * scan, a router's HTTP probe or another device on the LAN therefore
+     * cannot hijack the boot into recovery. */
+    if(s->window_end&&!s->seen) {
+        if(bw_string(r.method,"GET")&&bw_string(r.path,"/recover")) {
+            s->seen=1;
+            redirect(s,fd,"/");
+        } else {
+            /* A human who typed the bare address gets a pointer instead of a
+             * dead end; scanners only learn that a recovery listener exists. */
+            static const char msg[]=
+                "<!doctype html><meta charset=utf-8><title>bootweb</title>"
+                "<p>恢复服务未激活。若确需恢复，请访问 <a href=\"/recover\">/recover</a>；"
+                "否则设备将在窗口结束后正常启动。</p>";
+            reply(s,fd,403,"text/html; charset=utf-8",msg,sizeof(msg)-1);
+        }
+        goto close;
+    }
     if(bw_string(r.method,"GET")) {
-        if(bw_string(r.path,"/"))reply(s,fd,200,"text/html; charset=utf-8",bw_page,sizeof(bw_page));
+        if(bw_string(r.path,"/")||bw_string(r.path,"/recover"))reply(s,fd,200,"text/html; charset=utf-8",bw_page,sizeof(bw_page));
         else if(bw_string(r.path,"/api/state")||bw_string(r.path,"/api/env"))state(s,fd,200);
         else reject(s,fd,"GET route not allowed");
         goto close;
@@ -278,6 +314,13 @@ static void serve_one(struct server *s,int fast) {
          reply(s,fd,202,"application/json; charset=utf-8",o.data,o.n);}
     } else if(bw_string(r.path,"/api/cancel")&&r.length==0) {
         if(bw_task_cancel(&s->task,r.token))reject(s,fd,s->task.error);else state(s,fd,200);
+    } else if(bw_string(r.path,"/api/boot")&&r.length==0) {
+        /* "Start the installed system": leave the service cleanly so U-Boot
+         * continues the bootcmd that launched this image. No flash write, no
+         * reset; refused while a flash task is in flight. */
+        if(s->task.state==BW_QUEUED||s->task.state==BW_WRITING||
+           s->task.state==BW_RECEIVING) {reject(s,fd,"task in progress");goto close;}
+        state(s,fd,202);s->p->close(s->p->context,fd);s->boot_requested=1;return;
     } else if(bw_string(r.path,"/api/reboot")&&r.length==0&&s->p->reboot&&
               (s->p->nand.capabilities&BW_REQUIRED)==BW_REQUIRED) {
         state(s,fd,202);s->p->close(s->p->context,fd);s->p->reboot(s->p->context);return;
@@ -382,8 +425,12 @@ int bw_serve(struct bw_platform *p) {
             }
         }
     }
-    if(p->listen(p->context,0xc0a80901u,80))return -1;
+    if(p->listen(p->context,BW_IPV4,BW_PORT))return -1;
     bw_set_poll(watchdog,&s);
+    /* Armed only for the unattended entry: the explicit `serve` flag leaves
+     * probe_ms at 0 and the service never times out. */
+    if(p->probe_ms&&p->milliseconds)
+        s.window_end=p->milliseconds(p->context)+p->probe_ms;
     for(;;) {
         if(p->stop_requested&&p->stop_requested(p->context))break;
         p->poll(p->context);serve_one(&s,0);
@@ -400,6 +447,12 @@ int bw_serve(struct bw_platform *p) {
             } else s.phase="upgrade-done";
         }
         if(s.task.state==BW_QUEUED)bw_task_run(&s.task,&s.writer,p->scratch,p->scratch_capacity);
+        /* Hand-back points, both deliberately AFTER any queued task has run:
+         * never abandon an erase/write that the operator already confirmed. */
+        if(s.boot_requested) {s.phase="boot";break;}
+        if(s.window_end&&!s.seen&&p->milliseconds(p->context)>=s.window_end) {
+            s.phase="window-closed";break;
+        }
     }
     /* Do not leave a callback to this stack frame after a RAM-only exit. */
     bw_set_poll(0,0);return 0;

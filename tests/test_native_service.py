@@ -27,9 +27,11 @@ SG350H_SEED = b"D" * 0x20000 + b"\xff" * 0x1e0000
 
 
 class MemoryHTTP:
-    def __init__(self, lib, *, capabilities=0, layout="d840n-ubi", sg350h_restore=False):
+    def __init__(self, lib, *, capabilities=0, layout="d840n-ubi", sg350h_restore=False,
+                 probe_ms=0, autostop=True):
         self.lib = lib
         self.layout = layout
+        self.autostop = autostop
         f7005 = layout == "f7005"
         sg350h = layout == "sg350h"
         seed = nand_seed_f7005() if f7005 else SG350H_SEED if sg350h else nand_seed()
@@ -56,6 +58,7 @@ class MemoryHTTP:
         self.platform = Platform(self.nand.port, None, C.addressof(self.upload), len(self.upload),
                                  C.addressof(self.scratch), len(self.scratch), self.token.encode(),
                                  1 if f7005 else 2 if sg350h else 0, *self.callbacks)
+        self.platform.probe_ms = probe_ms
 
     def add(self, method, path, body=b"", *, declared=None, host="192.168.9.1", origin=None,
             token=None, disconnect_reply=False):
@@ -72,7 +75,7 @@ class MemoryHTTP:
                            "disconnect_reply": disconnect_reply})
 
     def listen(self, ctx, address, port):
-        if (address, port) != (0xc0a80901, 80):
+        if (address, port) != (0xc0a80102, 80):
             self.errors.append("incorrect recovery address")
             return -1
         return 0
@@ -143,8 +146,10 @@ class MemoryHTTP:
         return 0
 
     def stop(self, ctx):
-        # Checked between tasks, not inside erase/write/readback.
-        return int(self.stopped or not self.queue)
+        # Checked between tasks, not inside erase/write/readback. A probe-window
+        # test keeps the server alive with autostop=False so only the window
+        # (or /api/boot) can end it.
+        return int(self.stopped or (self.autostop and not self.queue))
 
     def run(self):
         rc = self.lib.bw_serve(C.byref(self.platform))
@@ -588,3 +593,63 @@ class SG350HRestoreServiceTests(unittest.TestCase):
         self.assertIn("larger than the partition", r["body"]["error"])
         self.assertIn("OOB", r["body"]["error"])
         self.assertEqual(transport.nand.events, [])
+
+class SG350HProbeWindowTests(unittest.TestCase):
+    """Unattended boot (`bootm 0x93000000` without `serve`) = silent listener for
+    BW_PROBE_WINDOW_MS. Only GET /recover arms the service; any other request is
+    refused without committing, so a port scan or another LAN device cannot
+    hijack the boot. /api/boot hands control back to U-Boot."""
+
+    @classmethod
+    def setUpClass(cls):
+        suffix = ".dll" if sys.platform == "win32" else ".so"
+        path = ROOT / ".build" / ("bootweb-service-test-sg350h" + suffix)
+        if not path.is_file():
+            raise unittest.SkipTest("build with --test-service for the SG350H service DLL")
+        cls.lib = C.CDLL(str(path))
+        cls.lib.bw_test_build.restype = C.c_int
+        if cls.lib.bw_test_build() != 1:
+            raise RuntimeError("refusing a non-synthetic native service test library")
+        cls.lib.bw_serve.argtypes, cls.lib.bw_serve.restype = [C.POINTER(Platform)], C.c_int
+
+    def transport(self):
+        return MemoryHTTP(self.lib, capabilities=0x1ff, layout="sg350h",
+                          sg350h_restore=True, probe_ms=5, autostop=False)
+
+    def test_window_closes_when_nothing_visits(self):
+        transport = self.transport()
+        self.assertEqual(transport.run(), 0)
+        self.assertEqual(transport.responses, [])
+        self.assertEqual(transport.nand.events, [])
+
+    def test_only_the_recover_page_may_arm_the_service(self):
+        transport = self.transport()
+        transport.add("GET", "/")
+        transport.add("GET", "/api/state")
+        self.assertEqual(transport.run(), 0)
+        self.assertEqual([r["status"] for r in transport.responses], [403, 403])
+        self.assertIn(b"/recover", transport.responses[0]["body"])
+        self.assertEqual(transport.nand.events, [])
+
+    def test_recover_arms_the_service_and_boot_hands_back(self):
+        transport = self.transport()
+        transport.add("GET", "/recover")
+        transport.add("GET", "/")
+        transport.add("GET", "/api/state")
+        transport.add("POST", "/api/boot", b"")
+        self.assertEqual(transport.run(), 0)
+        self.assertEqual([r["status"] for r in transport.responses], [302, 200, 200, 202])
+        # /recover only arms the service; the browser lands on the real page.
+        self.assertEqual(transport.responses[0]["headers"][b"Location"], b"/")
+        self.assertEqual(transport.responses[2]["body"]["state"], "idle")
+
+    def test_boot_needs_the_request_token(self):
+        transport = self.transport()
+        transport.add("GET", "/recover")
+        transport.add("POST", "/api/boot", b"", token="b" * 64)
+        transport.add("POST", "/api/boot", b"")
+        self.assertEqual(transport.run(), 0)
+        self.assertEqual(transport.responses[-2]["status"], 409)
+        self.assertIn("invalid request token", transport.responses[-2]["body"]["error"])
+        self.assertEqual(transport.responses[-1]["status"], 202)
+

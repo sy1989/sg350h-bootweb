@@ -324,6 +324,26 @@ int bootweb_entry(int argc,char *const argv[]) {
      * unknown and never repairs it (see service.c).  Probing 0x180000 here
      * would read U-Boot's own image, fail the CRC and force the web service on
      * every normal boot. */
+#if BW_PLATFORM_SG350H
+    if(!gate&&(p.layout==BW_LAYOUT_SG350H||p.layout==BW_LAYOUT_SG350H_STOCK)) {
+        /* Network-triggered recovery (2026-12-03): an unattended boot brings
+         * the link up and listens for a browser for BW_PROBE_WINDOW_MS. The
+         * first real request turns this into the normal service; no request
+         * returns 0, so the bootcmd that launched this image (`bootm ...;
+         * zxboot`) continues into the installed system. Every failure is a
+         * normal boot, never a hang, and probe mode never writes flash. */
+#if BW_PROBE_WINDOW_MS
+        if(!bw_vendor_net(&p)) {
+            bw_gate_puts("[bootweb] probe window open\r\n");
+            p.probe_ms=BW_PROBE_WINDOW_MS;
+            bw_serve(&p);
+            bw_gate_puts("[bootweb] probe window closed: continuing boot\r\n");
+        }
+#endif
+        bw_led_off(); bw_led_restore();
+        return 0;
+    }
+#endif
     if(!gate&&(p.layout==BW_LAYOUT_F7005||
                p.layout==BW_LAYOUT_SG350H||
                p.layout==BW_LAYOUT_SG350H_STOCK)) {

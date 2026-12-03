@@ -17,4 +17,5 @@ class Platform(C.Structure):
                 ("upload_capacity", C.c_size_t), ("scratch", C.c_void_p), ("scratch_capacity", C.c_size_t),
                 ("token", C.c_char * 65), ("layout", C.c_uint32), ("listen", LISTEN),
                 ("accept", ACCEPT), ("recv", RECV), ("send", SEND), ("close", CLOSE),
-                ("poll", POLL), ("milliseconds", NOW), ("reboot", INIT), ("stop_requested", INIT)]
+                ("poll", POLL), ("milliseconds", NOW), ("reboot", INIT), ("stop_requested", INIT),
+                ("probe_ms", C.c_uint32)]

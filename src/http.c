@@ -20,10 +20,10 @@ int bw_http_parse(const void *v,size_t n,struct bw_request *r,char error[BW_ERRO
        !(same(p+b+1,e-b-1,"HTTP/1.1")||same(p+b+1,e-b-1,"HTTP/1.0")))return bw_fail(error,"invalid HTTP request line");
     bw_copy(r->method,p,a);bw_copy(r->path,p+a+1,b-a-1);
     if(!bw_string(r->method,"GET")&&!bw_string(r->method,"POST"))return bw_fail(error,"method not allowed");
-    if(!(bw_string(r->path,"/")||bw_string(r->path,"/api/state")||bw_string(r->path,"/api/upload")||
+    if(!(bw_string(r->path,"/")||bw_string(r->path,"/recover")||bw_string(r->path,"/api/state")||bw_string(r->path,"/api/upload")||
          bw_string(r->path,"/api/upload/stock")||bw_string(r->path,"/api/upload/zwrt")||
          bw_string(r->path,"/api/upgrade")||
-         bw_string(r->path,"/api/confirm")||bw_string(r->path,"/api/cancel")||bw_string(r->path,"/api/reboot")||
+         bw_string(r->path,"/api/confirm")||bw_string(r->path,"/api/cancel")||bw_string(r->path,"/api/boot")||bw_string(r->path,"/api/reboot")||
          bw_string(r->path,"/api/env-repair")||
          (b-a-1>sizeof("/api/upload/restore/")-1&&
           bw_equal(p+a+1,"/api/upload/restore/",sizeof("/api/upload/restore/")-1))))

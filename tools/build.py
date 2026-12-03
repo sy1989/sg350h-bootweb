@@ -70,6 +70,15 @@ def main():
                              "region 0x0..0x180000 (BW_ALLOW_UBOOT_WRITE=1). The 512 KiB env "
                              "block stays writable either way; the bootweb window inside "
                              "others is protected in every configuration")
+    parser.add_argument("--ip", default="192.168.1.2", metavar="A.B.C.D",
+                        help="recovery service IPv4 (default 192.168.1.2). Deliberately outside "
+                             "the vendor U-Boot subnet so a laptop can keep both addresses")
+    parser.add_argument("--port", type=int, default=80,
+                        help="recovery service TCP port (default 80)")
+    parser.add_argument("--probe-ms", type=int, default=5000, metavar="MS",
+                        help="unattended boot (no `serve` flag) listens this long for GET /recover "
+                             "before returning to U-Boot so the bootcmd continues; 0 disables the "
+                             "window and keeps explicit `serve` as the only entry")
     parser.add_argument("--f7005-write-test", action="store_true",
                         help="ALSO enable the F7005 erase/page-write path and run a single-block "
                              "erase/write/verify/erase test inside the kernel window, choosing "
@@ -85,9 +94,22 @@ def main():
     zig = args.zig.resolve()
     if not zig.is_file():
         parser.error("provide --zig; no compiler was found")
+    parts = args.ip.split(".")
+    if len(parts) != 4 or any(not p.isdigit() or int(p) > 255 for p in parts):
+        parser.error("--ip must be a dotted quad such as 192.168.1.2")
+    if not 0 < args.port < 65536:
+        parser.error("--port must be 1..65535")
+    ipv4 = 0
+    for part in parts:
+        ipv4 = (ipv4 << 8) | int(part)
+    # The address, port and probe window are single defines: the lwIP netif, the
+    # listener and /api/state all read them, so a build cannot half-move.
+    net_flags = ["-DBW_IPV4=%uu" % ipv4, "-DBW_PORT=%du" % args.port,
+                 "-DBW_PROBE_WINDOW_MS=%du" % args.probe_ms]
     build = ROOT / ".build"
     build.mkdir(exist_ok=True)
     flags = ["-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-fno-builtin",
+             *net_flags,
              "-I" + str(ROOT / "include"), "-I" + str(ROOT / "src"), "-I" + str(build)]
     suffix = ".dll" if sys.platform == "win32" else ".so"
     fake = hashlib.sha256(b"B" * 0x160000).hexdigest()

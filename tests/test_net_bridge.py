@@ -41,7 +41,7 @@ class NetTests(unittest.TestCase):
         incoming, outgoing, callback_errors = [], [], []
         clock = [1000]
         pc, dev = bytes.fromhex("020000000002"), bytes.fromhex("020000000001")
-        pcip, devip = bytes([192, 168, 9, 2]), bytes([192, 168, 9, 1])
+        pcip, devip = bytes([192, 168, 1, 3]), bytes([192, 168, 1, 2])
 
         def transmit(ctx, p, n):
             outgoing.append(C.string_at(p, n))
@@ -64,12 +64,32 @@ class NetTests(unittest.TestCase):
         platform = Platform()
         self.assertEqual(lib.bw_lwip_bind(C.byref(platform), C.byref(ethernet)), 0)
         self.assertEqual(platform.nand.capabilities, 0)
-        self.assertEqual(platform.listen(None, 0xc0a80901, 80), 0)
+        self.assertEqual(platform.listen(None, 0xc0a80102, 80), 0)
         # ARP request and response. Frames never leave Python memory.
         arp = struct.pack("!HHBBH", 1, 0x800, 6, 4, 1) + pc + pcip + bytes(6) + devip
         incoming.append(b"\xff" * 6 + pc + b"\x08\x06" + arp)
         platform.poll(None)
         self.assertTrue(any(frame[12:14] == b"\x08\x06" and frame[20:22] == b"\x00\x02" for frame in outgoing))
+        outgoing.clear()
+
+        # ICMP echo: the device must answer ping on 192.168.1.2 while the probe
+        # window is open, so an operator can confirm reachability before
+        # deciding to open /recover. ARP is already resolved above.
+        icmp = struct.pack("!BBHHH", 8, 0, 0, 0x1234, 1) + b"bootweb-ping"
+        icmp = icmp[:2] + struct.pack("!H", checksum(icmp)) + icmp[4:]
+        ip = struct.pack("!BBHHHBBH4s4s", 0x45, 0, 20 + len(icmp), 0, 0, 64, 1, 0, pcip, devip)
+        ip = ip[:10] + struct.pack("!H", checksum(ip)) + ip[12:]
+        incoming.append(dev + pc + b"\x08\x00" + ip + icmp)
+        platform.poll(None)
+        pings = [frame for frame in outgoing
+                 if len(frame) >= 42 and frame[12:14] == b"\x08\x00" and frame[23] == 1]
+        self.assertEqual(len(pings), 1)
+        echo, ihl = pings[0], (pings[0][14] & 15) * 4
+        self.assertEqual(echo[0:6], pc)                               # back to the PC
+        self.assertEqual(echo[26:30], devip)                          # from the device
+        self.assertEqual(echo[14 + ihl], 0)                           # echo reply
+        self.assertEqual(echo[14 + ihl + 4:14 + ihl + 8], b"\x12\x34\x00\x01")
+        self.assertEqual(echo[14 + ihl + 8:], b"bootweb-ping")
         outgoing.clear()
 
         def packet(seq, ack, flags, data=b"", *, port=40000):
@@ -98,7 +118,7 @@ class NetTests(unittest.TestCase):
         platform.poll(None)
         fd = platform.accept(None)
         self.assertGreater(fd, 0)
-        request = b"GET /api/state HTTP/1.1\r\nHost: 192.168.9.1\r\n\r\n"
+        request = b"GET /api/state HTTP/1.1\r\nHost: 192.168.1.2\r\n\r\n"
         incoming.append(packet(1001, server_seq, 0x18, request))
         platform.poll(None)
         buf = C.create_string_buffer(32768)
@@ -146,7 +166,6 @@ class NetTests(unittest.TestCase):
             platform.poll(None)
         self.assertEqual(callback_errors, [])
         self.assertEqual(platform.nand.capabilities, 0)
-
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -76,6 +76,6 @@ PAYLOAD_BYTES=1441792
 
 只允许 `GET /`、`GET /api/state` 以及带 token 的 `POST /api/upload`、`/api/confirm`、`/api/cancel`、`/api/reboot`。无 shell、任意内存写、Flash 偏移或文件路径接口。
 
-单头部上限 4096 字节，最多 32 个头；拒绝 chunked、Expect、重复 Content-Length、异常换行、折叠头和 GET body。设备端 Host 必须为 `192.168.9.1[:80]`，Origin 如存在也必须匹配；不启用 CORS，返回 no-store 与限制性 CSP。
+单头部上限 4096 字节，最多 32 个头；拒绝 chunked、Expect、重复 Content-Length、异常换行、折叠头和 GET body。设备端 Host 必须为 `192.168.1.2[:80]`（默认值，可用 `--ip` 修改），Origin 如存在也必须匹配；不启用 CORS，返回 no-store 与限制性 CSP。
 
 token 必须来自设备熵源，不可用公开 MAC 或启动时间代替。当前设备熵源也尚未适配。网络端为无 TLS 的隔离直连恢复网段，不面向 WAN。

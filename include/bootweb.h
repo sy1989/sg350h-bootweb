@@ -61,6 +61,29 @@
 #define BW_STAGE2_SIZE (BW_STAGE2_END - BW_STAGE2_START)
 #define BW_ERROR_SIZE 192u
 
+/* Recovery service address. Deliberately outside the vendor U-Boot's own
+ * ipaddr subnet so a laptop can hold both without re-addressing, and
+ * overridable at build time: -DBW_IPV4=0xc0a80102u (192.168.1.2) or
+ * tools/build.py --ip 192.168.1.2. The same value feeds the lwIP netif, the
+ * listener and the page, so a build can never half-move to a new address. */
+#ifndef BW_IPV4
+#define BW_IPV4 0xc0a80102u
+#endif
+#ifndef BW_PORT
+#define BW_PORT 80u
+#endif
+#define BW_IPV4_A ((uint8_t)((BW_IPV4 >> 24) & 0xffu))
+#define BW_IPV4_B ((uint8_t)((BW_IPV4 >> 16) & 0xffu))
+#define BW_IPV4_C ((uint8_t)((BW_IPV4 >> 8) & 0xffu))
+#define BW_IPV4_D ((uint8_t)(BW_IPV4 & 0xffu))
+/* Unattended boot (`bootm 0x93000000` without `serve`) listens this long for
+ * the first real browser request before returning to U-Boot: a network request
+ * is the trigger, a closed window is a normal boot. 0 disables the window and
+ * keeps the old "probe and return" behaviour. */
+#ifndef BW_PROBE_WINDOW_MS
+#define BW_PROBE_WINDOW_MS 5000u
+#endif
+
 /* d840n-ubi: D840N after the 2026-11-17 rebuild (docs/
  * PARTITION-UBI-D840N-20261117.md §2). bootweb moved out of the boot tail
  * block into a standalone 1 MiB partition @0x200000; kernel grew to 16 MiB

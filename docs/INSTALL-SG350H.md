@@ -50,31 +50,56 @@ tftpboot 0x93000000 bootweb-sg350h.img
 # 2. 擦除 others 空闲尾部（不要动 0x4200000..0x4300000 的 tag 与 0x4780000 的 VID 块）
 nand erase 0x4300000 0x400000
 
-# 3. 写入（长度用镜像实际值，mk_sg350h_img.py 会打印，页对齐）
-nand write 0x93000000 0x4300000 0x24000
+# 3. 写入（长度用镜像实际值，mk_sg350h_img.py 会打印，页对齐；当前 0x28000）
+nand write 0x93000000 0x4300000 0x28000
 
 # 4. 试运行（不改动 bootcmd）
-nand read 0x93000000 0x4300000 0x24000
+nand read 0x93000000 0x4300000 0x28000
 bootm 0x93000000 serve
 ```
 
-`serve` 参数强制进入服务模式（SG350H 构建不采样 Reset 键：该板 gpio0 line0 的
+`serve` 参数强制常驻服务模式（SG350H 构建不采样 Reset 键：该板 gpio0 line0 的
 pinctrl 映射未实测，铁律禁止碰未验证的 GPIO mux）。服务起来后串口会打印
-`attach-readonly-net-ready`、MAC 与 token；恢复地址 192.168.9.1，电脑静态
-192.168.9.2。普通 `bootm 0x93000000`（无 serve）只做只读探测后正常返回。
+`attach-readonly-net-ready`、MAC 与 token。
+
+**恢复地址 192.168.1.2**（与厂商 U-Boot 自己的 `ipaddr` 分属不同地址，互不冲突），
+电脑设静态 `192.168.1.3/24`，无需网关。地址/端口/窗口均可编译期改：
+
+```
+python tools/build.py --sg350h --vendor-ram --ip 192.168.1.2 --port 80 --probe-ms 5000
+```
+
+同一次构建里 lwIP netif、监听端口和页面读的是同一组宏（`BW_IPV4`/`BW_PORT`/
+`BW_PROBE_WINDOW_MS`），不会出现“网卡一个地址、服务另一个地址”。
+
+### 网络触发：只有 `/recover` 算数
+
+无参数 `bootm 0x93000000`（即 bootcmd 里的写法）是**静默监听**：
+
+1. 链路起来后开 `BW_PROBE_WINDOW_MS`（默认 5000 ms）的窗口；
+2. 窗口内**只有** `GET /recover` 会激活服务：浏览器随后被 302 重定向到 `/`，页面正常；
+3. 其它任何请求（包括 `/`、`/api/state`）一律 403 并提示去 `/recover`，**不会**激活、也不会延长窗口——局域网里别的设备扫端口、路由器的 HTTP 探测都误触发不了；
+4. 窗口内 ICMP 正常回显：`ping 192.168.1.2` 通，可先确认设备在线再决定是否进恢复；
+5. 窗口到点无 `/recover` → bootweb 返回，bootcmd 继续执行 `zxboot`，原厂系统照常启动。
+
+页面底部「启动已安装系统」按钮（`POST /api/boot`）用于反方向操作：不重启、不写 flash，
+直接交出控制权让 bootcmd 继续启动系统。
 
 ## 改 bootcmd（可选，刷入验证成功后再做）
 
 改 env 里的 bootcmd 让每次开机自动进入 bootweb（F7005 同款链式写法）：
 
 ```
-setenv bootcmd 'nand read 0x93000000 0x4300000 0x24000; bootm 0x93000000; zxboot'
+setenv bootcmd 'nand read 0x93000000 0x4300000 0x40000; bootm 0x93000000; zxboot'
 saveenv
 ```
 
-- `; zxboot` 兜底：bootweb 3 秒内未被满足即返回，原厂系统照常启动。
+- 读取长度故意给到 0x40000（镜像当前 0x28000）：留出后续版本增长的余量，bootcmd 不用跟着改；
+  `nand_read_skip_bad` 是“凑够长度为止”，多读的部分 bootm 不解析。
+- `; zxboot` 兜底：5 秒窗口内无人访问 `/recover` 即返回，原厂系统照常启动。
 - 只想手动进入时不要改 bootcmd，保留 `bootweb` 变量即可：
-  `setenv bootweb 'nand read 0x93000000 0x4300000 0x24000; bootm 0x93000000 serve'`，`saveenv`。
+  `setenv bootweb 'nand read 0x93000000 0x4300000 0x40000; bootm 0x93000000 serve'`，`saveenv`。
+- 想彻底关掉自动窗口（只认 `serve`）：`--probe-ms 0` 重新编译。
 - env 为单副本 512 KiB（0x180000 起，CRC 覆盖整块）；写坏只会打印
   `*** Warning - bad CRC, using default environment` 后继续启动，不会变砖。
 
@@ -90,8 +115,9 @@ saveenv
    0x9E000000..0xA0000000，说明这台机器 DRAM 顶端不同，把日志发回来重新校准门限。
 2. `[bootweb] mtd candidates=` 至少 1，`rd rc=0`，BTL sha256 与上面指纹一致。
 3. `[bootweb] sg350h layout id=2`（ZWRT）或 `3`（原厂）。
-4. `eth0 mac=…` 与机身标签一致；电脑 ping 192.168.9.1 通。
-5. 打开 http://192.168.9.1/，设备信息页应显示 SG350H 与对应布局说明。
+4. `eth0 mac=…` 与机身标签一致；窗口内 `ping 192.168.1.2` 应回显（ICMP 由 lwIP 应答）。
+5. 5 秒内打开 http://192.168.1.2/recover；应 302 跳到 `/`，设备信息页显示 SG350H 与布局说明。
+   直接开 http://192.168.1.2/ 只会得到 403 提示页，这是防误触发的设计。
 
 ## 自升级（web 通道）
 
@@ -120,10 +146,10 @@ saveenv
 若运行槽写坏（bootm 启动失败停提示符），暂存槽 0x4500000 仍有一份完整镜像：
 
 ```
-nand read 0x93000000 0x4500000 0x26000
+nand read 0x93000000 0x4500000 0x28000
 nand erase 0x4300000 0x400000
-nand write 0x93000000 0x4300000 0x26000
-nand read 0x93000000 0x4300000 0x26000; bootm 0x93000000 serve
+nand write 0x93000000 0x4300000 0x28000
+nand read 0x93000000 0x4300000 0x28000; bootm 0x93000000 serve
 ```
 
 长度以 `/api/state` 或升级响应中的镜像长度为准（页对齐向上取整）。
