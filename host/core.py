@@ -29,7 +29,7 @@ class Result(C.Structure):
                 ("package_bytes", C.c_uint64), ("package_sha256", C.c_char * 65), ("writes", Span * 3),
                 ("root_generated", C.c_uint32), ("reserved0", C.c_uint32),
                 ("root_source_offset", C.c_uint64), ("root_source_length", C.c_uint64),
-                ("restore_mode", C.c_uint32)]
+                ("restore_mode", C.c_uint32), ("restore_skipped", C.c_uint32)]
 
     def report(self):
         return {"kind": "system" if self.kind == 1 else "uboot", "layout": list(LAYOUTS)[self.layout],

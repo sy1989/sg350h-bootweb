@@ -78,9 +78,22 @@ const struct bw_layout_info *bw_layout_info(uint32_t layout) {
     return layout < BW_LAYOUT_COUNT ? &table[layout] : 0;
 }
 /* Restorable units for the raw partition restore path (layout 2/3 only).
- * RAW = content read at raw addresses: restore must be padbad with every
- * block good. MTD-backed partitions (jffs2 tags/usercfg/..., UBI halves) are
- * bad-block aware, so both padbad and skipbad restores are valid there.
+ * The dump format picks the write mode: a partition-sized backup goes padbad
+ * (file block i at partition offset i), a compact one goes skipbad (file block
+ * k into the k-th good block). Either way the partition ends up holding the
+ * dump again; mixing the two would desynchronise the stream, so the size table
+ * decides and a manually chosen mode must match its own size.
+ * BW_PART_RAW_ADDR marks units whose reader uses FIXED offsets: the BTL /
+ * U-Boot code at the front of boot, the others tag and ZXICVID block, the
+ * optical calibration in vid. A compacted write would move that content away
+ * from where the reader looks, so those restores must be padbad.
+ * The kernel slots are deliberately NOT marked: U-Boot reads them through
+ * nand_read_skip_bad (`nand read`), which walks the good blocks in order, so a
+ * compact write is exactly what reassembles a slot whose bad block sits inside
+ * the image -- and a compact dump can only be rebuilt compactly.
+ * Padbad tolerates bad blocks either way: each one costs only its own erase
+ * block, and the blocks after it stay at their original offsets (a factory bad
+ * block inside kernel1 does not make the slot unrestorable).
  * "env" is not a DT partition: it is the writable 512 KiB sub-range of boot
  * and the main reason to restore anything in the boot partition at all
  * (bootcmd changes). Restoring "others" or "boot" still cannot reach the
@@ -90,7 +103,7 @@ static const struct bw_partition sg350h_parts[] = {
     {"boot", BW_SG350H_BOOT_OFFSET, BW_SG350H_BOOT_SIZE, BW_PART_RAW_ADDR},
     {"env", BW_ENV_SG350H_OFFSET, BW_ENV_SG350H_SIZE, 0},
     {"ubiconcat0", BW_SG350H_UBICONCAT0_OFFSET, BW_SG350H_UBICONCAT0_SIZE, 0},
-    {"kernel1", BW_SG350H_KERNEL1_OFFSET, BW_SG350H_KERNEL1_SIZE, BW_PART_RAW_ADDR},
+    {"kernel1", BW_SG350H_KERNEL1_OFFSET, BW_SG350H_KERNEL1_SIZE, 0},
     {"others", BW_SG350H_OTHERS_OFFSET, BW_SG350H_OTHERS_SIZE, BW_PART_RAW_ADDR},
     {"tags", BW_SG350H_TAGS_OFFSET, BW_SG350H_TAGS_SIZE, 0},
     {"ubiconcat1", BW_SG350H_UBICONCAT1_OFFSET, BW_SG350H_UBICONCAT1_SIZE, 0},
@@ -99,8 +112,8 @@ static const struct bw_partition sg350h_parts[] = {
 static const struct bw_partition sg350h_stock_parts[] = {
     {"boot", BW_SG350H_BOOT_OFFSET, BW_SG350H_BOOT_SIZE, BW_PART_RAW_ADDR},
     {"env", BW_ENV_SG350H_OFFSET, BW_ENV_SG350H_SIZE, 0},
-    {"kernel0", BW_SG350H_STOCK_KERNEL0_OFFSET, BW_SG350H_STOCK_KERNEL0_SIZE, BW_PART_RAW_ADDR},
-    {"kernel1", BW_SG350H_STOCK_KERNEL1_OFFSET, BW_SG350H_STOCK_KERNEL1_SIZE, BW_PART_RAW_ADDR},
+    {"kernel0", BW_SG350H_STOCK_KERNEL0_OFFSET, BW_SG350H_STOCK_KERNEL0_SIZE, 0},
+    {"kernel1", BW_SG350H_STOCK_KERNEL1_OFFSET, BW_SG350H_STOCK_KERNEL1_SIZE, 0},
     {"others", BW_SG350H_STOCK_OTHERS_OFFSET, BW_SG350H_STOCK_OTHERS_SIZE, BW_PART_RAW_ADDR},
     {"tags", BW_SG350H_STOCK_TAGS_OFFSET, BW_SG350H_STOCK_TAGS_SIZE, 0},
     {"usercfg", BW_SG350H_STOCK_USERCFG_OFFSET, BW_SG350H_STOCK_USERCFG_SIZE, 0},

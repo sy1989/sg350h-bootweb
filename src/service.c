@@ -120,7 +120,8 @@ static void state(struct server *s,int fd,int code) {
             append(&o,",\"restore\":{\"partition\":\"");append(&o,s->task.partition);
             append(&o,"\",\"mode\":\"");
             append(&o,s->task.result.restore_mode==BW_RESTORE_PADBAD?"padbad":"skipbad");
-            append(&o,"\"}");
+            append(&o,"\",\"skipped\":");number(&o,s->task.result.restore_skipped);
+            append(&o,"}");
         }
     }
     /* Partition sizes for the page's client-side restore mode preview. */

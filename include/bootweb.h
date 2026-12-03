@@ -265,10 +265,12 @@ enum bw_state { BW_IDLE, BW_RECEIVING, BW_VALIDATING, BW_READY, BW_QUEUED,
                 BW_WRITING, BW_SUCCESS, BW_FAILED, BW_CANCELLED };
 /* Restorable units for the SG350H layouts (layout 2/3 only). "env" is not a
  * DT partition but the single writable sub-range of boot (bootcmd changes).
- * BW_PART_RAW_ADDR marks content read at raw addresses (BTL/U-Boot, the FIT
- * kernel slots, the boot-image tag block, the optical calibration data): a
- * restore MUST be padbad (absolute offsets) and every block must be good --
- * skipping even one block shifts the image and bricks the boot path. */
+ * BW_PART_RAW_ADDR marks units read at FIXED offsets (BTL/U-Boot code at the
+ * front of boot, the others tag block, the optical calibration data in vid):
+ * a compacted restore would move that content, so only padbad is accepted
+ * there. The kernel slots are not marked -- U-Boot reads them with
+ * nand_read_skip_bad, i.e. it walks good blocks in order, so a compact dump is
+ * restored compactly and reassembles correctly. */
 #define BW_PART_RAW_ADDR 1u
 struct bw_partition {
     const char *name;
@@ -296,6 +298,10 @@ struct bw_result {
     uint64_t root_source_offset, root_source_length;
     /* Raw partition restore only: the resolved BW_RESTORE_* mode. */
     uint32_t restore_mode;
+    /* Raw partition restore only: bad blocks inside the target span that were
+     * never written (left with their old content). 0 means every block was
+     * programmed; for skipbad this is simply the partition's bad-block count. */
+    uint32_t restore_skipped;
 };
 
 /* All offsets below are physical NAND byte offsets. These are NOT raw/OOB
@@ -369,12 +375,13 @@ BW_API int bw_restore_validate(const void *data, size_t length, uint32_t layout,
                                const char *partition, uint32_t mode,
                                struct bw_result *, char error[BW_ERROR_SIZE]);
 /* Executes a validated restore: preflight bad bitmap over the partition, then
- * padbad writes file block i to partition offset + i (bad blocks skipped only
- * where the file block is entirely erased; a raw-address partition requires
- * every block good), or skipbad writes the file compacted into the good
- * blocks. Readback is hashed per written block. */
+ * padbad writes file block i to partition offset + i. Bad blocks are skipped
+ * only where the file block is entirely erased (the block was already bad when
+ * the backup was taken), and the count lands in result->restore_skipped; a bad
+ * block holding real data fails before the first erase. skipbad writes the
+ * file compacted into the good blocks. Readback is hashed per written block. */
 BW_API int bw_restore_execute(const void *data, size_t length, uint32_t layout,
-                              const struct bw_result *, const struct bw_port *,
+                              struct bw_result *, const struct bw_port *,
                               void *scratch, size_t scratch_bytes,
                               char error[BW_ERROR_SIZE]);
 

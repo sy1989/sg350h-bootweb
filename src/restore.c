@@ -45,7 +45,7 @@ int bw_restore_validate(const void *v,size_t n,uint32_t layout,const char *parti
     if(mode==BW_RESTORE_SKIPBAD&&n%BW_ERASE_SIZE)
         return bw_fail(error,"skipbad restore requires a block-aligned image size");
     if(mode==BW_RESTORE_SKIPBAD&&(part->flags&BW_PART_RAW_ADDR))
-        return bw_fail(error,"partition is read at raw addresses; a compacted restore would shift the image (padbad with every block good required)");
+        return bw_fail(error,"partition is read at fixed offsets; a compacted restore would move the content (padbad required)");
     out->kind=BW_SYSTEM;out->layout=layout;out->count=1;
     out->package_bytes=n;out->restore_mode=mode;
     bw_sha256(v,n,out->package_sha256);

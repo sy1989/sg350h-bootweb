@@ -322,13 +322,13 @@ static int all_ff(const uint8_t *p,size_t n) {while(n--)if(*p++!=0xff)return 0;r
 static int name_is(const char *a,const char *b) {
     size_t i=0;while(a[i]&&b[i])i++;return a[i]==0&&b[i]==0&&bw_equal(a,b,i);
 }
-int bw_restore_execute(const void *data,size_t n,uint32_t layout,const struct bw_result *r,
+int bw_restore_execute(const void *data,size_t n,uint32_t layout,struct bw_result *r,
                        const struct bw_port *p,void *work,size_t work_bytes,
                        char error[BW_ERROR_SIZE]) {
     const uint8_t *d=data;uint8_t *scratch=work,bad[BW_FLASH_SIZE/BW_ERASE_SIZE];
     const struct bw_layout_info *li;const struct bw_partition *parts,*part=0;
     const struct bw_span *s;char before[4][65]={{0}},after[4][65]={{0}},actual[65];
-    struct bw_hash hexpect,hflash;unsigned count,i,pb,done;uint32_t off,good_bytes=0;
+    struct bw_hash hexpect,hflash;unsigned count,i,pb,done;uint32_t off,good_bytes=0,skipped=0;
     int absolute;size_t k=0,hash_bytes=0;
     if(!error)return -1;error[0]=0;
     if(!r||r->count!=1||r->kind!=BW_SYSTEM)return bw_fail(error,"invalid restore result");
@@ -351,22 +351,32 @@ int bw_restore_execute(const void *data,size_t n,uint32_t layout,const struct bw
     if(!allowed(s,s->offset,s->capacity,li))return bw_fail(error,"protected/overflowing target rejected");
     pb=s->capacity/BW_ERASE_SIZE;
     bw_zero(bad,sizeof(bad));
-    for(off=s->offset;off<s->offset+s->capacity;off+=BW_ERASE_SIZE) {
-        int b;kick(p);b=p->is_bad(p->context,off);
-        if(b<0||b>1)return bw_fail(error,"bad-block query failed");
-        bad[(off-s->offset)/BW_ERASE_SIZE]=(uint8_t)b;
-        if(!b)good_bytes+=BW_ERASE_SIZE;
-    }
+    /* Count bad blocks the image still needs a slot for: padbad needs all pb
+     * of them (the file covers the partition), skipbad stops consuming file
+     * blocks once the image is placed, so bad blocks in the untouched tail are
+     * not "skipped" -- nothing was meant to go there. */
+    {uint32_t need=(uint32_t)(n/BW_ERASE_SIZE),placed=0;
+     for(off=s->offset;off<s->offset+s->capacity;off+=BW_ERASE_SIZE) {
+         int b;kick(p);b=p->is_bad(p->context,off);
+         if(b<0||b>1)return bw_fail(error,"bad-block query failed");
+         bad[(off-s->offset)/BW_ERASE_SIZE]=(uint8_t)b;
+         if(b) {if(placed<need)skipped++;}
+         else {good_bytes+=BW_ERASE_SIZE;placed++;}
+     }}
     if(absolute) {
         for(i=0;i<pb;i++) {
             if(!bad[i])continue;
-            if(part->flags&BW_PART_RAW_ADDR)
-                return bw_fail(error,"raw-address partition has a bad block; restore impossible on this unit");
-            /* Padbad keeps absolute offsets, so a bad block that only holds
-             * erased data is harmless, but real data there would silently be
-             * lost: fail instead of shifting anything (宁可失败不可错位). */
+            /* Padbad keeps absolute offsets, so a bad block costs exactly its
+             * own 128 KiB: nothing after it moves. An erased (0xFF) slice at
+             * that offset means the block was already bad when the backup was
+             * taken -- the hole predates the restore, so leaving the block
+             * alone reproduces the backup faithfully, on raw-address
+             * partitions too (a factory bad block inside kernel1 must not make
+             * the whole slot unrestorable). Real data in that slice has
+             * nowhere to go: fail before the first erase instead of dropping
+             * it or shifting anything (宁可失败不可错位). */
             if(!all_ff(d+(size_t)i*BW_ERASE_SIZE,BW_ERASE_SIZE))
-                return bw_fail(error,"bad block appeared after the backup; padded data at this block would be lost");
+                return bw_fail(error,"bad block holds image data; it cannot be written and the bytes have nowhere to go (backup from a different unit?)");
         }
     } else if(n>good_bytes)
         return bw_fail(error,"not enough good NAND blocks in the partition for a compacted restore");
@@ -445,5 +455,6 @@ audit:
     if(protected_hash(p,layout,scratch,after)||!bw_equal(before,after,sizeof(before)))
         return bw_fail(error,"protected region hash changed/read failed; NOT success");
     if(error[0])return -1;
+    r->restore_skipped=skipped;
     progress(p,"complete",1,1);return 0;
 }

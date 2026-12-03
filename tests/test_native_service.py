@@ -509,7 +509,8 @@ class SG350HRestoreServiceTests(unittest.TestCase):
         names = [p["name"] for p in body["partitions"]]
         self.assertIn("env", names)
         self.assertIn("ubiconcat0", names)
-        self.assertTrue(next(p for p in body["partitions"] if p["name"] == "kernel1")["raw"])
+        self.assertTrue(next(p for p in body["partitions"] if p["name"] == "boot")["raw"])
+        self.assertFalse(next(p for p in body["partitions"] if p["name"] == "kernel1")["raw"])
         self.assertFalse(next(p for p in body["partitions"] if p["name"] == "env")["raw"])
 
     def test_env_restore_roundtrip_with_confirm_flow(self):
@@ -533,7 +534,7 @@ class SG350HRestoreServiceTests(unittest.TestCase):
         self.assertEqual(r[0]["status"], 200)
         self.assertEqual(r[0]["body"]["result"]["writes"][0]["name"], "env")
         self.assertEqual(r[0]["body"]["result"]["writes"][0]["offset"], 0x180000)
-        self.assertEqual(r[1]["body"]["restore"], {"partition": "env", "mode": "padbad"})
+        self.assertEqual(r[1]["body"]["restore"], {"partition": "env", "mode": "padbad", "skipped": 0})
         self.assertTrue(r[1]["body"]["can_confirm"])
         self.assertEqual(r[2]["status"], 202)
         final = transport.responses[-1]
@@ -566,7 +567,7 @@ class SG350HRestoreServiceTests(unittest.TestCase):
         transport.add("POST", "/api/upload/restore/env/bogus", b"\xff" * 0x80000)
         transport.add("POST", "/api/upload/restore/nope", b"\xff" * 0x80000)
         transport.add("POST", "/api/upload/restore/ENV", b"\xff" * 0x80000)  # bad charset
-        transport.add("POST", "/api/upload/restore/kernel1/skipbad", b"\xff" * 0x20000)
+        transport.add("POST", "/api/upload/restore/vid/skipbad", b"\xff" * 0x20000)
         transport.add("POST", "/api/cancel")
         # A manually chosen mode must match its own expected size.
         transport.add("POST", "/api/upload/restore/env/padbad", b"\xff" * (es * 2))
@@ -579,7 +580,7 @@ class SG350HRestoreServiceTests(unittest.TestCase):
         self.assertEqual(r[2]["status"], 409)
         self.assertIn("invalid partition name", r[2]["body"]["error"])
         self.assertEqual(r[3]["status"], 409)
-        self.assertIn("raw addresses", r[3]["body"]["error"])
+        self.assertIn("read at fixed offsets", r[3]["body"]["error"])
         self.assertEqual(r[5]["status"], 409)
         self.assertIn("exactly partition-sized", r[5]["body"]["error"])
         self.assertEqual(transport.nand.events, [])

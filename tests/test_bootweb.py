@@ -1384,8 +1384,10 @@ class SG350HRestoreTests(EngineHarness, unittest.TestCase):
         usercfg = next(p for p in stock if p["name"] == "usercfg")
         self.assertEqual((usercfg["offset"], usercfg["size"]), (0x4c00000, 0x800000))
         self.assertFalse(usercfg["raw"])
-        for name in ("boot", "kernel0", "kernel1", "others", "vid"):
+        for name in ("boot", "others", "vid"):
             self.assertTrue(next(p for p in stock if p["name"] == name)["raw"])
+        for name in ("kernel0", "kernel1"):
+            self.assertFalse(next(p for p in stock if p["name"] == name)["raw"])
         env = next(p for p in stock if p["name"] == "env")
         self.assertEqual((env["offset"], env["size"]), (0x180000, 0x80000))
         self.assertFalse(env["raw"])
@@ -1413,11 +1415,31 @@ class SG350HRestoreTests(EngineHarness, unittest.TestCase):
         result = self.validate(image, "usercfg", mode=2)
         self.assertEqual(result.restore_mode, 2)
 
-    def test_raw_address_partitions_reject_skipbad(self):
+    def test_fixed_offset_partitions_reject_skipbad(self):
         image = bytes(range(256)) * (0x400000 // 256)
-        self.reject(image, "kernel0", "raw addresses")
-        # boot is only 2 MiB, so use a smaller (still aligned) skipbad image.
-        self.reject(b"\xff" * 0x20000, "boot", "raw addresses")
+        # vid (calibration at a fixed offset) and boot (BTL/U-Boot code) are
+        # read at fixed offsets: compaction would move the content. The kernel
+        # slots are read with nand_read_skip_bad, so skipbad is valid there.
+        self.reject(image[:0x100000], "vid", "read at fixed offsets", mode=2)
+        self.reject(b"\xff" * 0x20000, "boot", "read at fixed offsets")
+        self.assertEqual(self.validate(image, "kernel0", mode=2).restore_mode, 2)
+
+    def test_skipbad_restore_reassembles_a_kernel_slot_with_a_bad_block(self):
+        es = 0x20000
+        blocks = [bytes([0x11 + i]) * es for i in range(4)]
+        image = b"".join(blocks)
+        result = self.validate(image, "kernel1")
+        self.assertEqual(result.restore_mode, 2)  # smaller than 32 MiB -> skipbad
+        nand = self.nand()
+        nand.bad.add(0x2200000 + es)
+        rc, err = self.execute_restore(image, result, nand)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(result.restore_skipped, 1)
+        self.assertEqual(nand.read(0x2200000, es), blocks[0])
+        self.assertEqual(nand.read(0x2200000 + es, es), b"\xff" * es)      # hole
+        self.assertEqual(nand.read(0x2200000 + 2 * es, es), blocks[1])     # compacted
+        self.assertEqual(nand.read(0x2200000 + 3 * es, es), blocks[2])
+        self.assertEqual(nand.read(0x2200000 + 4 * es, es), blocks[3])
 
     def test_unknown_partition_and_foreign_layouts(self):
         self.reject(b"\xff" * 0x20000, "nope", "unknown partition name")
@@ -1454,7 +1476,7 @@ class SG350HRestoreTests(EngineHarness, unittest.TestCase):
         nand.bad.add(0x4e00000)
         rc, err = self.execute_restore(image, result, nand)
         self.assertNotEqual(rc, 0)
-        self.assertIn("bad block appeared after the backup", err)
+        self.assertIn("bad block holds image data", err)
         self.assertEqual(nand.events, [])
 
     def test_padbad_bad_block_holding_erased_data_is_skipped(self):
@@ -1468,18 +1490,38 @@ class SG350HRestoreTests(EngineHarness, unittest.TestCase):
         nand.bad.add(0x4c20000)  # that same second block is bad on the device
         rc, err = self.execute_restore(image, result, nand)
         self.assertEqual(rc, 0, err)
+        self.assertEqual(result.restore_skipped, 1)
         self.assertEqual(nand.read(0x4c00000, 0x20000), image[0:0x20000])
         self.assertEqual(nand.read(0x4c20000, 0x20000), b"\xff" * 0x20000)
         self.assertEqual(nand.read(0x4c40000, 0x20000), image[0x40000:0x60000])
 
-    def test_raw_partition_with_bad_block_fails_even_for_padbad(self):
+    def test_raw_partition_padbad_skips_factory_bad_block(self):
+        # kernel1 with a factory bad block: padbad keeps absolute offsets, so
+        # the hole costs only its own block and the slot stays restorable.
+        es = 0x20000
+        image = bytearray(b"\xff" * 0x2000000)
+        image[0:4] = b"\x27\x05\x19\x56"
+        image[0:es] = b"\x11" * es
+        image[3 * es:4 * es] = b"\x33" * es
+        image = bytes(image)
+        result = self.validate(image, "kernel1", mode=1)
+        nand = self.nand()
+        nand.bad.add(0x2200000 + es)
+        rc, err = self.execute_restore(image, result, nand)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(result.restore_skipped, 1)
+        self.assertEqual(nand.read(0x2200000, es), b"\x11" * es)
+        self.assertEqual(nand.read(0x2200000 + es, es), b"\xff" * es)   # untouched hole
+        self.assertEqual(nand.read(0x2200000 + 3 * es, es), b"\x33" * es)  # not shifted
+
+    def test_raw_partition_bad_block_with_data_fails_before_any_erase(self):
         image = b"\x27\x05\x19\x56" + bytes(0x2000000 - 4)  # kernel0 is 32 MiB
         result = self.validate(image, "kernel0", mode=1)
         nand = self.nand()
         nand.bad.add(0x200000 + 0x20000)
         rc, err = self.execute_restore(image, result, nand)
         self.assertNotEqual(rc, 0)
-        self.assertIn("raw-address partition has a bad block", err)
+        self.assertIn("bad block holds image data", err)
         self.assertEqual(nand.events, [])
 
     def test_protected_spans_are_refused_before_touching_nand(self):
