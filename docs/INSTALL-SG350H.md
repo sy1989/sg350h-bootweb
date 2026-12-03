@@ -10,10 +10,21 @@ bootweb 的 SG350H 镜像落在 **others 分区空闲尾部 0x4300000..0x4700000
 ## 构建镜像
 
 ```
+# Windows（zig 已解到 .build/toolchain/）
 python tools/build.py --zig .build/toolchain/zig-x86_64-windows-0.14.1/zig.exe \
     --sg350h --vendor-ram
 python tools/mk_sg350h_img.py            # -> out/bootweb-sg350h.img
+
+# WSL / Linux（同一份产物，sha256 必须一致）
+python3 tools/build.py --sg350h --vendor-ram --zig ~/zig0141/zig
+python3 tools/mk_sg350h_img.py
 ```
+
+zig 0.14.1 从 PyPI 的 `ziglang` 包取（wheel 内就是官方编译器）：`ziglang-0.14.1-py3-none-win_amd64.whl`
+解压后是 `zig.exe` + `lib/`，`lib/` 必须放在 `zig.exe` 同级目录，否则报
+`unable to find zig installation directory`。lwIP 2.2.0 需在 `.build/deps/lwip-2.2.0/`，
+`tools/verify.py` 会用 `dependencies.lock.json` 里的 `source_and_headers_sha256`
+（181 个文件）核对是不是同一份源码。
 
 - 链接/加载地址 0x93000000，legacy uImage，type standalone。
 - 只读 attach：mtd_info / eth0 / RX hook 全部运行时发现（与 F7005 同一路线），
@@ -131,6 +142,33 @@ pinctrl **pin14**；注入的 pinctrl 驱动里 bank0 第三段（count 3 width 
 它**不进**自动自检——读的是 U-Boot 未必映射的寄存器，踩空会当场异常，第一次请接着串口点。
 服务起来后串口会打印 `attach-readonly-net-ready`、MAC 与 token。
 
+#### 在 ZWRT 里核对同一颗键（先做这一步）
+
+页面上读的是 U-Boot 环境下的寄存器，和 ZWRT 内核看到的是不是同一个引脚，要在 ZWRT 里交叉验证一次。
+**先停掉按键动作**，否则短按就会重启、按住 5 秒会 factoryreset：
+
+```
+cat /etc/rc.button/reset      # 短按(SEEN<1) → REBOOT；按住≥5s → failsafe；≥5s 后松开 → FACTORY RESET
+mv /etc/rc.button/reset /etc/rc.button/reset.off    # procd 每次事件都重读脚本，不用重启
+```
+
+然后四项一起看：
+
+```
+grep -B2 -A6 -i "reset" /proc/bus/input/devices     # 找到 gpio-keys 的 eventN
+evtest /dev/input/eventN                            # 按下: type 1 (EV_KEY), code 408 (KEY_RESTART), value 1
+devmem 0x10e20000                                   # bits[30:29]=01 → (值 & 0x60000000) == 0x20000000
+devmem 0x10d10000                                   # bit0=0 → 输入方向
+devmem 0x10d10014                                   # bit0: 松开 1 / 按下 0（低有效）
+mount -t debugfs none /sys/kernel/debug 2>/dev/null; grep -E "pin 14" /sys/kernel/debug/pinctrl/*/pinmux-pins
+                                                    # 应显示 pin 14 (gpio0)，说明没被别的外设占走
+mv /etc/rc.button/reset.off /etc/rc.button/reset    # 用完恢复
+```
+
+四项都对上，再回 U-Boot 点页面那个按钮：松开 `raw=1`、按下 `raw=0`，两边一致才算这张表可信。
+反过来，若 ZWRT 里对而 U-Boot 里 `mux≠1`（页面报「读数无效」），说明 vendor U-Boot 把 pin14 复用成了
+别的东西——这才是会卡住的真实原因，不是编号写错。
+
 **恢复地址 192.168.1.2**（与厂商 U-Boot 自己的 `ipaddr` 分属不同地址，互不冲突），
 电脑设静态 `192.168.1.3/24`，无需网关。地址/端口/窗口均可编译期改：
 
@@ -181,6 +219,49 @@ CRC 结论；改完点「写入 bootcmd」。同一页「高级模式」里的 b
 各读一次 bootcmd，判断里面是否同时含 `0x4300000` 与 `0x93000000`。缺命令时页面在分区卡片上方直接出黄色
 横幅和「补上启动命令」按钮，点一下会读回设备上的当前值、拼成 `nand read 0x93000000 0x4300000 0x80000;
 bootm 0x93000000; <原命令>`，确认后写入（读长度是旧的 0x40000 也算「缺命令」，会一起改成 0x80000）——否则下次开机跑的是原厂 `zxboot`，页面再也回不来。
+
+## 在 ZWRT 系统里写（SSH + mtd-utils）
+
+刷过一次之后，重装/升级不必再接 TTL：ZWRT 起来后用 SSH 按物理偏移写这 4 个块即可。
+
+要写的位置是 `others` 分区尾部：`others` 是 6 MiB @0x4200000，bootweb 在 **+0x100000**（物理 0x4300000）。
+`others` 头部 +0 是 BootImageNum tag、+0x580000 是 ZXICVID，所以**不能整分区 `mtd write`**，只能按偏移擦写。
+
+```
+cat /proc/mtd                          # 记下 others 的编号，下文按 mtd3 写（以 /proc/mtd 为准）
+cat /sys/class/mtd/mtd3/erasesize      # 必须是 0x20000
+cat /sys/class/mtd/mtd3/flags          # 没有 writable 就先 flash_unlock /dev/mtd3
+
+scp bootweb-sg350h.img root@<设备IP>:/tmp/
+
+flash_erase /dev/mtd3 8 4              # 0x100000 / 0x20000 = 8；擦 4 块 = 512 KiB
+nandwrite -p -s 0x100000 /dev/mtd3 /tmp/bootweb-sg350h.img
+
+nanddump -o -s 0x100000 -l 0x80000 /dev/mtd3 | sha256sum
+sha256sum /tmp/bootweb-sg350h.img       # 两个值必须一样
+```
+
+- `-o`（omap）让 `nanddump` 丢掉 OOB，输出才和文件逐字节可比；不带它每 2048 字节会多出 64/128 字节。
+- `flash_erase`/`nandwrite` 自己会跳过坏块，和 bootcmd 里 `nand_read_skip_bad` 的读法一致，所以两边拼得回去。
+- 只擦 4 块：镜像本身就固定 512 KiB（`mk_sg350h_img.py` 打印 `nand write length: 0x80000`）。
+- 别用 `mtd erase others` / `mtd write ... others`：那会从 0x4200000 开始，把 BootImageNum tag 一起抹掉。
+
+改 ZWRT 的 bootcmd（**保留后半段原命令一个字都不动**）：
+
+```
+printenv bootcmd     # 先抄下当前值，ZWRT 默认是 mtd read kernel1 0x88000000 0 0x2000000; bootm 0x88000000
+setenv bootcmd 'nand read 0x93000000 0x4300000 0x80000; bootm 0x93000000; mtd read kernel1 0x88000000 0 0x2000000; bootm 0x88000000'
+saveenv
+```
+
+两个地址不冲突：bootweb 用 0x93000000，kernel1 用 0x88000000。`bootdelay` 只有 1 秒时先
+`setenv bootdelay 3; saveenv`，否则很难打断。
+
+`fw_setenv` 也能改，但要先确认 `/etc/fw_env.config` 指向 `/dev/mtd0` 的 **0x180000**、长度 **0x80000**，
+并且 `fw_printenv` 能读出完整变量表再用——配置不对时它会按错误的 env 大小重写整块，把 `ethaddr`、`mtdparts`
+一起冲掉。拿不准就走 TTL `setenv`，或用写版固件的页面（「bootweb 与 env」页只替换 `bootcmd`，其余逐字节保留）。
+
+已经装过 bootweb 的机器有更省事的路：进页面用「bootweb 自升级」，它自己写 0x4300000 并回读 SHA256，不需要 mtd-utils。
 
 ## 回退
 
