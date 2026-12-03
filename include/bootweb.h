@@ -125,7 +125,9 @@ enum bw_layout { BW_LAYOUT_D840N = 0, BW_LAYOUT_F7005 = 1,
  *   ubiconcat0   32M @0x00200000
  *   kernel1      32M @0x02200000 480B ZTE header + FIT + squashfs (running slot)
  *   others        6M @0x04200000 BootImageNum tag @+0, ZXICVID @+0x580000, RO
- *   parameter tags 4M @0x04800000 jffs2 vendor data, read-only
+ *   parameter tags 4M @0x04800000 vendor param store (JFFS2-shaped 0x1985
+ *                                records, not mountable; SN/MAC in `paramtag`,
+ *                                optics tables in `UX3361.ini`), read-only
  *   ubiconcat1  179M @0x04c00000
  *   GN25L95_datas 1M @0x0ff00000 optical calibration, read-only
  * The kernel attaches one ubi0 device over concat(ubiconcat0, ubiconcat1) =

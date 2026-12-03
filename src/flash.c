@@ -22,7 +22,8 @@ struct region {uint32_t offset,size;};
  * SG350H has no such contiguous boot range: kernel1 sits between the two UBI
  * concat halves, so the read-only partitions are listed one by one (boot with
  * BTL/U-Boot/env, others with the BootImageNum tag and the ZXICVID selector,
- * the jffs2 parameter tags and the GN25L95 calibration block). */
+ * the vendor parameter store (JFFS2-shaped records, holds SN/MAC and the
+ * optics tables) and the GN25L95 calibration block). */
 static unsigned protected_regions(uint32_t layout,struct region r[4]) {
     if(layout==BW_LAYOUT_F7005) {r[0].offset=0;r[0].size=0x700000;return 1;}
     if(layout==BW_LAYOUT_SG350H||layout==BW_LAYOUT_SG350H_STOCK) {

@@ -337,6 +337,35 @@ cb 32 12 8f 62 61 75 64 72 61 74 65 3d 31 31 35     .2..baudrate=115
 `flash_erase /dev/mtdN 8 4` + `nandwrite -p -s 0x100000`，它的坏块判断用 `-s` 起点，是对的；校验用
 `nanddump -o`（`-o` 丢掉 OOB，输出才能和文件逐字节比 sha256）。
 
+## parameter tags（mtd4）里是什么——实测 4 MiB dump
+
+`parameter tags` 是 4 MiB @ `0x4800000`（`0x4800000–0x4C0000`），紧接 `others` 之后、`ubiconcat1` 之前，
+两套 DTS 都标 `read-only`。它属于原厂固件的参数区，ZWRT 起来后**没有任何代码读它**（rootfs 在 UBI 里），
+`sysupgrade` 也只重写 `kernel1` + 重建 UBI，所以刷 ZWRT 之后它就静静躺在那儿。
+
+对这个 4 MiB 的实际 dump（`mtd2_parameter_tags.bin`，sha256 `a3757c63…`）逐字节看：
+
+- **只有最后一个擦除块有数据**：分区内偏移 `0x3C0000–0x3DA000`，106,496 B；其余 3.87 MiB 全是 `0xFF`。
+- 记录格式照 JFFS2 抄的：`85 19`（magic `0x1985`）+ 类型 + 长度 + 4 字节字段，12 字节头、4 字节对齐；
+  `0xE001` 是目录项（带文件名）、`0xE002` 是文件内容（`ino/version/mode/atime/…` 都和 JFFS2 inode 对得上）、
+  `0x2004` 是填充节点（46 条，全零）。但头部那个 4 字节不是 JFFS2 的 `hdr_crc`（同一个常量 `0x98f7fb1d`
+  在几十条记录里反复出现），内容摘要也不是 `crc32(data)`，所以**它不是能 `mount -t jffs2` 的镜像**，别试。
+- 共 7 个条目：
+
+| 文件名 | 大小 | 内容 |
+| --- | --- | --- |
+| `flag_type` | 15 B | 多个版本，历史值为 `current : 0` |
+| `GN28L95_datas_backup` | 0 | 只有目录项 |
+| `BOB_CHIP_SELECT` | 12 B | `current : 2` |
+| `UX3361_MCU_MODE` | 20 B | `UX3361_MCU_MODE : 1` |
+| `GN28L95_CP_FLAG` | 12 B | `current : 1` |
+| `UX3361.ini` | 25,199 B | 1031 行 ini：`[A2]` + `Table80h..Table86h`，逐字节一张表（`A2__00__0 = "50"` …），光模块校准/参数 |
+| `paramtag` | 468 B | TLV：`TAGH0201` 头 + `STAR002396`（SN）+ `SG350H`（型号）+ `HV1.0.350H`（硬件版本）+ 4 个 MAC `30:23:CD:AE:C9:E1..E4` |
+
+**这 468 字节的 `paramtag` 是全机唯一数据**（SN、型号、硬件版本、四个 MAC），`UX3361.ini` 是这块板的
+光模块校准表。所以：整片备份必须把它收进来；恢复别人的备份等于把自己的 SN/MAC/校准换成别人的；
+bootweb 与固件包都不写它。
+
 
 ## 回退
 
