@@ -550,7 +550,8 @@ class SG350HRestoreServiceTests(unittest.TestCase):
         self.assertEqual(r[0]["body"]["result"]["writes"][0]["name"], "env")
         self.assertEqual(r[0]["body"]["result"]["writes"][0]["offset"], 0x180000)
         self.assertEqual(r[1]["body"]["restore"], {"partition": "env", "mode": "padbad", "skipped": 0, "bad": 0,
-                                          "truncated": 0, "truncated_ff": False})
+                                          "truncated": 0, "truncated_ff": False,
+                                          "pad": 0})
         self.assertTrue(r[1]["body"]["can_confirm"])
         self.assertEqual(r[2]["status"], 202)
         final = transport.responses[-1]
@@ -637,6 +638,28 @@ class SG350HRestoreServiceTests(unittest.TestCase):
         self.assertIn("exactly partition-sized", r[5]["body"]["error"])
         self.assertEqual(transport.nand.events, [])
 
+    def test_pad_suffix_accepts_an_unaligned_firmware(self):
+        """A custom firmware rarely ends on a 128 KiB boundary. The page asks
+        once and posts the file with a "_pad" suffix; without it the device
+        refuses the size (a dump truncated mid-block must not be zeroed)."""
+        es = 0x20000
+        image = b"\x33" * (es + 0x800)
+        transport = self.transport()
+        transport.add("POST", "/api/upload/restore/env/skipbad", image)
+        transport.add("POST", "/api/upload/restore/env/skipbad_pad", image)
+        # The rejected upload still consumed task id 1, so this one is id 2.
+        transport.add("POST", "/api/confirm", "2\n" + hashlib.sha256(image).hexdigest() + "\n")
+        self.assertEqual(transport.run(), 0)
+        r = transport.responses
+        self.assertEqual(r[0]["status"], 409)
+        self.assertIn("not erase-block aligned", r[0]["body"]["error"])
+        self.assertEqual(r[1]["status"], 200)
+        self.assertEqual(r[1]["body"]["restore"]["pad"], es - 0x800)
+        self.assertEqual(r[2]["status"], 202)
+        self.assertEqual(transport.nand.read(0x180000 + es, 0x800), b"\x33" * 0x800)
+        self.assertEqual(transport.nand.read(0x180000 + es + 0x800, es - 0x800),
+                         b"\xff" * (es - 0x800))
+
     def test_slice_restore_writes_only_that_run(self):
         """One slice of a whole-flash dump over HTTP: the device erases and
         writes that block run only, never the whole partition."""
@@ -651,7 +674,8 @@ class SG350HRestoreServiceTests(unittest.TestCase):
         self.assertEqual(r[0]["status"], 200)
         self.assertEqual(r[0]["body"]["restore"],
                          {"partition": "env", "mode": "padbad", "skipped": 0, "bad": 0,
-                                          "truncated": 0, "truncated_ff": False})
+                                          "truncated": 0, "truncated_ff": False,
+                                          "pad": 0})
         self.assertEqual(r[1]["status"], 202)
         self.assertEqual(transport.nand.read(0x1a0000, es), image)
         self.assertEqual(transport.nand.read(0x180000, 2), b"\xff\xff")

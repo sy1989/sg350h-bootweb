@@ -125,6 +125,7 @@ static void state(struct server *s,int fd,int code) {
             append(&o,",\"bad\":");number(&o,s->task.result.restore_bad);
             append(&o,",\"truncated\":");number(&o,s->task.result.restore_truncated);
             append(&o,",\"truncated_ff\":");append(&o,s->task.result.restore_truncated_ff?"true":"false");
+            append(&o,",\"pad\":");number(&o,s->task.result.restore_pad);
             append(&o,"}");
         }
     }
@@ -259,7 +260,7 @@ static void serve_one(struct server *s,int fast) {
              * file size, but the SIZE TABLE here is authoritative. */
             const char *name=r.path+sizeof("/api/upload/restore/")-1;
             char pname[16];unsigned j;unsigned count;uint32_t mode=BW_RESTORE_AUTO;
-            uint32_t offset=0;int chunked=0;const struct bw_partition *parts;
+            uint32_t offset=0;int chunked=0,pad_tail=0;const struct bw_partition *parts;
             for(j=0;name[j]&&name[j]!='/'&&j<sizeof(pname)-1;j++)pname[j]=name[j];
             pname[j]=0;
             if(name[j]&&name[j]!='/') {reject(s,fd,"partition name too long");goto close;}
@@ -268,9 +269,15 @@ static void serve_one(struct server *s,int fast) {
                  * inside the partition and marks a SLICE of a whole-flash dump
                  * that the page cut; it may be 0 when the slice is still only
                  * part of the partition. */
-                const char *m=name+j+1;char mbuf[12];unsigned k=0;
+                const char *m=name+j+1;char mbuf[16];unsigned k=0;
                 for(;m[k]&&m[k]!='/'&&k<sizeof(mbuf)-1;k++)mbuf[k]=m[k];
                 mbuf[k]=0;
+                /* A "_pad" suffix is the user's explicit consent to fill the
+                 * tail of the last erase block with 0xFF. It is a property of
+                 * THIS request, never a default: without it an image that ends
+                 * part-way into a block is refused. */
+                {unsigned len=k;
+                 if(len>4&&bw_equal(mbuf+len-4,"_pad",4)) {pad_tail=1;mbuf[len-4]=0;}}
                 if(bw_string(mbuf,"auto"))mode=BW_RESTORE_AUTO;
                 else if(bw_string(mbuf,"padbad"))mode=BW_RESTORE_PADBAD;
                 else if(bw_string(mbuf,"skipbad"))mode=BW_RESTORE_SKIPBAD;
@@ -304,6 +311,7 @@ static void serve_one(struct server *s,int fast) {
             bw_copy(s->task.partition,pname,(unsigned)sizeof(pname));
             s->task.restore=1;s->task.restore_mode=mode;
             s->task.restore_offset=offset;s->task.restore_chunked=(uint32_t)chunked;
+            s->task.restore_pad_tail=(uint32_t)pad_tail;
             {int z=receive_task(s,fd,r.length);
              if(z==1)reject(s,fd,s->task.error);
              if(z)goto close;
@@ -333,6 +341,7 @@ static void serve_one(struct server *s,int fast) {
         /* Package uploads must never inherit restore dispatch from a
          * previously parsed restore path. */
         s->task.restore=0;s->task.restore_mode=0;s->task.partition[0]=0;
+        s->task.restore_pad_tail=0;
         {int z=receive_task(s,fd,r.length);
          if(z==1)reject(s,fd,s->task.error);
          if(z)goto close;

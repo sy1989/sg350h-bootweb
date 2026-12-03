@@ -35,7 +35,8 @@ int bw_task_finish(struct bw_task *t) {
         /* Raw single-partition restore (SG350H): size-table mode dispatch. */
         if(bw_restore_validate(t->buffer,t->received,t->layout,t->partition,
                                t->restore_mode,t->restore_offset,(int)t->restore_chunked,
-                               t->chip_oob,&t->result,t->error)) {t->state=BW_FAILED;return -1;}
+                               (int)t->restore_pad_tail,t->chip_oob,
+                               &t->result,t->error)) {t->state=BW_FAILED;return -1;}
         t->state=BW_READY;return 0;
     }
     if(bw_validate_runtime(t->buffer,t->received,t->layout,&t->result,t->error)) {t->state=BW_FAILED;return -1;}
@@ -54,6 +55,7 @@ int bw_task_cancel(struct bw_task *t,const char *token) {
         return bw_fail(t->error,"cannot clear a queued/writing/successful task (reboot required)");
     t->state=BW_IDLE;t->received=0;t->expected=0;t->id=0;t->error[0]=0;
     t->restore=0;t->restore_mode=0;t->restore_offset=0;t->restore_chunked=0;
+    t->restore_pad_tail=0;
     t->partition[0]=0;
     bw_zero(&t->result,sizeof(t->result));return 0;
 }
@@ -63,6 +65,7 @@ int bw_task_release(struct bw_task *t) {
         return bw_fail(t->error,"restore task is not finished");
     t->state=BW_IDLE;t->id=0;t->expected=t->received=0;
     t->restore=0;t->restore_mode=0;t->restore_offset=0;t->restore_chunked=0;
+    t->restore_pad_tail=0;
     t->partition[0]=0;bw_zero(&t->result,sizeof(t->result));return 0;
 }
 int bw_task_run(struct bw_task *t,const struct bw_port *p,void *work,size_t n) {

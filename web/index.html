@@ -28,7 +28,7 @@
 </div>
 <small>整片备份（256 MiB pad dump，或页数×(2 KiB+OOB) 的 pad+OOB dump）在本页按分区切开，每 16 MiB 一片上传（设备只有 24 MiB 缓冲）。每个分区单独恢复，受保护的分区（U-Boot 代码区、运行中的 bootweb 窗口）自动跳过；按偏移从小到大执行，任一分区失败即停止。<br>
 OOB 大小属于 NAND 芯片（并口常见 64 字节，SPI-NAND 128 字节），本页从设备上报的 mtd 几何读取，只接受与当前芯片一致的 stride。<br>
-单分区文件：大小=分区 → padbad；更小且按 128 KiB 对齐 → skipbad；等于「页数×(页大小+芯片 OOB)」→ oob（只取 spare 开头两字节的坏块标记，不回写；<code>--bb=padbad</code> 的备份这里是 0xFF，全靠设备坏块表）。手动模式仍按大小复检。格式必须一致：padbad 当 skipbad 写会多插一个 0xFF 空块，后面全错位。备份必须按 128 KiB 整块对齐：非对齐的直接拒绝，不补 0xFF、不做尾块合并——擦除是整块，补了会毁掉该块原有内容，请重新 dump 整个分区。标「固定偏移」的分区（boot/others/tags/vid）只接受 padbad；kernel0/kernel1 由 U-Boot <code>nand read</code> 按好块顺序读（实测：原厂 kernel1 的 FIT 比容器长 128 KiB，就是跳过一个坏块），skipbad 正好拼回来。<br>
+单分区文件：大小=分区 → padbad；更小且按 128 KiB 对齐 → skipbad；等于「页数×(页大小+芯片 OOB)」→ oob（只取 spare 开头两字节的坏块标记，不回写；<code>--bb=padbad</code> 的备份这里是 0xFF，全靠设备坏块表）。手动模式仍按大小复检。格式必须一致：padbad 当 skipbad 写会多插一个 0xFF 空块，后面全错位。末尾不是整块的固件（如 0x6ea800 的 FIT）不会直接拒绝：擦除按整块，只写文件覆盖的页，其余自然是 0xFF。上传前确认一次，带 <code>_pad</code> 后缀才接受；dump 仍请整块对齐——非对齐的 dump 多半被截断，补 0xFF 会抹掉最后一块。标「固定偏移」的分区（boot/others/tags/vid）只接受 padbad；kernel0/kernel1 由 U-Boot <code>nand read</code> 按好块顺序读（实测：原厂 kernel1 的 FIT 比容器长 128 KiB，就是跳过一个坏块），skipbad 正好拼回来。<br>
 坏块只损失自己那 128 KiB：padbad 遇到镜像为 0xFF 的坏块就原位跳过并计数，有真实数据才在擦除前失败。skipbad 是紧凑写：分区又出现新坏块时数据顺延到后面的好块，好块用尽就停在分区末尾、绝不写进下一个分区，未写入的尾部记入日志（原本 0xFF 填充则无影响）。紧凑备份不能切片，超过单包上限时请用整片或 padbad。<br>
 恢复 boot 会连 env 一起还原：bootcmd 回到备份时的样子（原厂 dump 是指向 kernel0 的，bootweb 不再自动启动；它自己在 others 的窗口受保护，不会被擦）。</small>
 </div>

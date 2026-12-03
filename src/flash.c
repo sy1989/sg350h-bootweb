@@ -396,9 +396,12 @@ int bw_restore_execute(const void *data,size_t n,uint32_t layout,struct bw_resul
         if(r->restore_mode==BW_RESTORE_OOB)return bw_fail(error,"OOB restore mode without a stride");
         if(r->restore_mode==BW_RESTORE_SKIPBAD&&r->restore_offset)
             return bw_fail(error,"a compacted restore cannot start at an offset");
-        /* padbad may be a slice; skipbad always covers the whole partition. */
-        span_cap=absolute?(uint32_t)n:s->capacity;
-        if(absolute&&n%BW_ERASE_SIZE)
+        /* padbad may be a slice; skipbad always covers the whole partition.
+         * An image accepted with pad_tail ends part-way into a block, so the
+         * span is the padded size: the block is erased and the tail stays
+         * erased (0xFF), which the readback hash expects. */
+        span_cap=absolute?(uint32_t)(n+r->restore_pad):s->capacity;
+        if(absolute&&(uint32_t)(n+r->restore_pad)%BW_ERASE_SIZE)
             return bw_fail(error,"restore image length does not match the validated plan");
         if(span_cap>s->capacity-r->restore_offset)
             return bw_fail(error,"restore slice runs past the end of the partition");
@@ -426,7 +429,7 @@ int bw_restore_execute(const void *data,size_t n,uint32_t layout,struct bw_resul
      * (宁可失败不可错位). An OOB dump can say "bad" itself, through the
      * factory marker in the spare's first byte: those blocks are simply not
      * written, and their (padded) data is irrelevant. */
-    {uint32_t need=oob?pb:(uint32_t)(n/BW_ERASE_SIZE),placed=0;
+    {uint32_t need=oob?pb:(uint32_t)((n+BW_ERASE_SIZE-1)/BW_ERASE_SIZE),placed=0;
      for(off=tgt.offset;off<tgt.offset+tgt.capacity;off+=BW_ERASE_SIZE) {
          size_t bi=(size_t)(off-tgt.offset)/BW_ERASE_SIZE;
          int b,img_bad=0;

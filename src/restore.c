@@ -24,6 +24,12 @@
  * A compacted OOB dump is refused: its bad blocks were dropped, so their
  * offsets cannot be recovered.
  *
+ * An image that ends part-way into an erase block is accepted only with
+ * pad_tail: the tail block is erased and the file bytes are programmed, so the
+ * remainder reads back 0xFF (the pad is free, not an extra write). Without
+ * pad_tail such a file is refused -- a firmware blob (0x6ea800) wants the pad,
+ * a dump truncated mid-block must not be written with its tail zeroed.
+ *
  * A whole-flash dump is cut in the browser (no 256 MiB upload into a 24 MiB
  * buffer) and posted partition by partition, then chunk by chunk. Such a slice
  * names its byte offset inside the partition: chunked=1 relaxes padbad/oob to a
@@ -36,12 +42,12 @@ static int same(const char *a,const char *b) {
     return *a==*b;
 }
 int bw_restore_validate(const void *v,size_t n,uint32_t layout,const char *partition,
-                        uint32_t mode,uint32_t offset,int chunked,uint32_t chip_oob,
-                        struct bw_result *out,char error[BW_ERROR_SIZE]) {
+                        uint32_t mode,uint32_t offset,int chunked,int pad_tail,
+                        uint32_t chip_oob,struct bw_result *out,char error[BW_ERROR_SIZE]) {
     const struct bw_layout_info *li;const struct bw_partition *parts,*part=0;
     unsigned count,i,j,size_t_name=0,oob=0,c,nc=0;
     uint32_t cand[2];
-    size_t size,span=0,pages=0;
+    size_t size,span=0,pages=0,pad=0;
     if(!error)return -1;error[0]=0;
     if(!v||!out||!partition)return bw_fail(error,"invalid restore request");
     if(mode>BW_RESTORE_OOB)return bw_fail(error,"unknown restore mode");
@@ -76,23 +82,30 @@ int bw_restore_validate(const void *v,size_t n,uint32_t layout,const char *parti
              if(n==(size_t)whole*(BW_PAGE_SIZE+cand[c])) {oob=cand[c];break;}}
         if(n>size&&!oob)
             return bw_fail(error,"image is larger than the partition but is not a whole-partition OOB dump for this chip's spare size");
-        /* A backup covers whole erase blocks: a full partition, or a compacted
-         * one that is still block-aligned. A short, unaligned file would need a
-         * partial last block, and NAND erases 128 KiB at a time -- the rest of
-         * that block (old partition content) would be destroyed. Refuse instead
-         * of padding the tail with 0xFF and calling it restored. */
-        if(mode==BW_RESTORE_AUTO&&n!=size&&!oob&&n%BW_ERASE_SIZE)
-            return bw_fail(error,"image is shorter than the partition and not erase-block aligned (128 KiB): a partial last block cannot be written, re-dump the whole partition");
+        /* A raw firmware image is often not a whole number of erase blocks
+         * (the kernel FIT from the field log, 0x6ea800, is page-aligned and
+         * 96 KiB short of a block). NAND erases 128 KiB at a time, so the tail
+         * block is erased and only the image bytes are programmed; the rest of
+         * that block stays erased and reads back 0xFF -- "pad with 0xFF" is
+         * free, not a second write pass. That is right for a firmware blob but
+         * WRONG to infer for an unknown file: a dump truncated mid-block would
+         * get its last block quietly zeroed. So padding is opt-in (pad_tail)
+         * and the page asks the user before posting such a file. */
+        if(!oob&&n%BW_ERASE_SIZE) {
+            if(!pad_tail)
+                return bw_fail(error,"image is not erase-block aligned (128 KiB): it ends part-way into a block; enable 0xFF padding to write it anyway");
+            pad=BW_ERASE_SIZE-n%BW_ERASE_SIZE;
+            if(n+pad>size)
+                return bw_fail(error,"image plus 0xFF padding is larger than the partition");
+        }
         if(mode==BW_RESTORE_AUTO)
             /* Equal size -> padbad. When a partition has no bad blocks both
              * encodings are byte-identical, so padbad is always the safe pick. */
-            mode=n==size?BW_RESTORE_PADBAD:oob?BW_RESTORE_OOB:BW_RESTORE_SKIPBAD;
+            mode=n+pad==size?BW_RESTORE_PADBAD:oob?BW_RESTORE_OOB:BW_RESTORE_SKIPBAD;
         if(mode==BW_RESTORE_OOB&&!oob)
             return bw_fail(error,"OOB restore needs an image with (page+spare) bytes for every page, using this NAND chip's spare size");
-        if(mode==BW_RESTORE_PADBAD&&n!=size)
+        if(mode==BW_RESTORE_PADBAD&&n+pad!=size)
             return bw_fail(error,"padbad restore requires an image exactly partition-sized");
-        if(mode==BW_RESTORE_SKIPBAD&&n%BW_ERASE_SIZE)
-            return bw_fail(error,"skipbad restore requires a block-aligned image size (128 KiB); re-dump the whole partition");
         if(mode==BW_RESTORE_SKIPBAD&&(part->flags&BW_PART_RAW_ADDR))
             return bw_fail(error,"partition is read at fixed offsets; a compacted restore would move the content (padbad required)");
         span=size;
@@ -115,17 +128,24 @@ int bw_restore_validate(const void *v,size_t n,uint32_t layout,const char *parti
                 return bw_fail(error,"OOB slice must hold whole erase blocks of (page+spare) bytes for this chip and fit the partition");
             span=pages*BW_PAGE_SIZE;
         } else {
-            if(n%BW_ERASE_SIZE)
-                return bw_fail(error,"a padbad slice must be erase-block sized");
-            if(n>size-offset)
+            /* A padbad slice is one block run of a whole-flash dump, so it is
+             * block-sized by construction. The one exception is the last slice
+             * of a file that stops part-way into a block: pad_tail lets that
+             * single block be padded, never past the partition end. */
+            if(n%BW_ERASE_SIZE) {
+                if(!pad_tail)
+                    return bw_fail(error,"a padbad slice must be erase-block sized (this one ends part-way into a block; enable 0xFF padding)");
+                pad=BW_ERASE_SIZE-n%BW_ERASE_SIZE;
+            }
+            if(n+pad>size-offset)
                 return bw_fail(error,"slice runs past the end of the partition");
-            span=n;
+            span=n+pad;
         }
     }
     if(!span)return bw_fail(error,"restore covers no whole erase block");
     out->kind=BW_SYSTEM;out->layout=layout;out->count=1;
     out->package_bytes=n;out->restore_mode=mode;out->restore_oob=oob;
-    out->restore_offset=offset;
+    out->restore_offset=offset;out->restore_pad=(uint32_t)pad;
     bw_sha256(v,n,out->package_sha256);
     {struct bw_span *s=&out->writes[0];
      bw_copy(s->name,part->name,size_t_name+1);

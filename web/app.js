@@ -30,8 +30,8 @@ const geom=()=>BWCore.geom(state);
 const partByName=n=>(state&&state.partitions||[]).find(p=>p.name===n);
 const wholeKind=size=>BWCore.wholeKind(size,geom());
 const writableRuns=p=>BWCore.writableRuns(p,geom());
-const buildPlan=(parts,kind,whole)=>BWCore.plan(parts,kind,whole,geom(),
-  Math.min((state&&state.upload_capacity)||16*1024*1024,16*1024*1024));
+const buildPlan=(parts,kind,whole,fileBytes)=>BWCore.plan(parts,kind,whole,geom(),
+  Math.min((state&&state.upload_capacity)||16*1024*1024,16*1024*1024),fileBytes);
 let whole=null,wrows=[];
 function fillParts(){const sel=$('part');const cur=sel.value;while(sel.firstChild)sel.removeChild(sel.firstChild);for(const p of(state&&state.partitions)||[]){const o=document.createElement('option');o.value=p.name;o.textContent=p.name+' · '+(p.size/1048576)+' MiB'+(p.raw?' · 固定偏移':'');sel.appendChild(o);}if(cur)sel.value=cur;}
 function buildWhole(){const box=$('wlist');while(box.firstChild)box.removeChild(box.firstChild);
@@ -89,7 +89,7 @@ const v=await uploadSlice('/api/upload/restore/'+q.name+'/'+q.mode+'/'+q.offset,
 $('up').value=100*(sent+loaded)/total;$('uploadText').textContent=((sent+loaded)/1048576).toFixed(1)+' / '+(total/1048576).toFixed(1)+' MiB';});
 sent+=q.imgLen;
 const doneState=await confirmSlice(v);
-log('已写 '+q.name+' '+hex(q.offset)+' + '+(q.len/1048576).toFixed(1)+' MiB（'+q.mode+'）'+(doneState&&doneState.restore&&doneState.restore.skipped?'，跳过 '+doneState.restore.skipped+' 个坏块':''));
+log('已写 '+q.name+' '+hex(q.offset)+' + '+(q.len/1048576).toFixed(1)+' MiB（'+q.mode+'）'+(q.pad?'，末尾补 '+q.pad+' 字节 0xFF':'')+(doneState&&doneState.restore&&doneState.restore.skipped?'，跳过 '+doneState.restore.skipped+' 个坏块':''));
 if(doneState&&doneState.state!=='success')throw Error(q.name+'：'+(doneState.error||('状态 '+doneState.state)));}
 $('uploadText').textContent=(sent/1048576).toFixed(1)+' / '+(total/1048576).toFixed(1)+' MiB · 完成';
 log('恢复结束：共写入 '+(sent/1048576).toFixed(1)+' MiB');}
@@ -98,32 +98,40 @@ if(!file)return log('请先选择分区备份镜像');if(!p)return log('请先�
 if(whole)return log('这是整片备份：请勾选分区后用「按分区依次恢复」');
 const g=geom(),cap=Math.min((state&&state.upload_capacity)||16*1024*1024,maxUpload);
 const k=BWCore.fileKind(file.size,p,g,cap),pick=$('rmode').value,mode=pick||k.mode;
+/* A file that ends part-way into an erase block is normal for a custom
+ * firmware; the tail block is erased and only the file bytes are programmed,
+ * so the rest reads back 0xFF. Ask once, then mark the request(s) "_pad" --
+ * the device refuses such a size without that explicit consent. */
+const pad=(g.erase-file.size%g.erase)%g.erase;
+function confirmPad(){if(!pad)return true;
+return confirm('检查：'+p.name+' 文件 '+file.size+' 字节，末尾差 '+pad+' 字节到 '+(g.erase/1024)+' KiB 整块边界。\n写入会擦除最后一块，只写文件内容，剩余 '+pad+' 字节保持 0xFF（等于补 0xFF）。\n确认继续？');}
 /* The mode may be forced, but only into a shape its own size rule accepts;
  * the device repeats every check. */
 if(!mode)return log(k.note);
-if(mode==='padbad'&&file.size!==p.size)return log('padbad 备份必须与分区等大（'+p.size+' 字节），当前 '+file.size+' 字节');
+if(mode==='padbad'&&file.size!==p.size&&file.size+pad!==p.size)return log('padbad 备份必须与分区等大（'+p.size+' 字节），当前 '+file.size+' 字节'+(pad?'（补 '+pad+' 字节 0xFF 后仍差 '+(p.size-file.size-pad)+' 字节）':''));
 if(mode==='oob'&&k.mode!=='oob')return log('该文件不是本芯片的整片 OOB（页数×('+g.page+'+'+BWCore.spares(g).join('/')+')）：'+k.note);
 if(mode==='skipbad'){
  if(file.size>maxUpload)return log('紧凑（skipbad）备份 '+mb(file.size)+' MiB 超过单包上限，且紧凑写不能切片：请改用 padbad 或整片备份');
- if(file.size%g.erase)return log('skipbad 备份必须按 '+(g.erase/1024)+' KiB 整块对齐（差 '+((g.erase-file.size%g.erase))+' 字节），当前 '+file.size+' 字节：请重新 dump 整个分区');
  if(file.size>p.size)return log('skipbad 备份不能大于分区');
  if(p.raw)return log(p.name+' 按固定偏移读，紧凑写会移动内容：请用 padbad');
+ if(!confirmPad())return log('已取消：未写入任何块');
  sending=true;buttons();try{$('uploadText').textContent='0 / '+file.size+' 字节';
-  const v=await uploadSlice('/api/upload/restore/'+p.name+'/skipbad',file,loaded=>{$('up').value=100*loaded/file.size;$('uploadText').textContent=loaded+' / '+file.size+' 字节';});
+  const v=await uploadSlice('/api/upload/restore/'+p.name+'/skipbad'+(pad?'_pad':''),file,loaded=>{$('up').value=100*loaded/file.size;$('uploadText').textContent=loaded+' / '+file.size+' 字节';});
   /* The device counted the partition's CURRENT bad blocks. When image + holes
    * no longer fit, the write stops at the partition end; say exactly how much
    * will be missing and let the user force it (the tail is often 0xFF). */
   const bad=(v.restore&&v.restore.bad)||0;
-  if(bad*g.erase+file.size>p.size){
-   const over=(bad*g.erase+file.size-p.size)/1024;
+  if(bad*g.erase+file.size+pad>p.size){
+   const over=(bad*g.erase+file.size+pad-p.size)/1024;
    if(!confirm('检查：'+p.name+' 现有 '+bad+' 个坏块（'+(bad*g.erase/1048576).toFixed(2)+' MiB），加紧凑镜像 '+(file.size/1048576).toFixed(2)+' MiB，超过分区 '+(p.size/1048576).toFixed(2)+' MiB 约 '+over.toFixed(0)+' KiB。\n继续写入会填到分区末尾即停，超出的尾部不会写入。\n仍要强行写入？')){
     await post('/api/cancel');log('已取消：未写入任何块');sending=false;buttons();refresh();return;}
-   log('已确认强行写入：坏块 '+bad+' 个，预计尾部 '+((bad*g.erase+file.size-p.size)/1024).toFixed(0)+' KiB 不写入');}
+   log('已确认强行写入：坏块 '+bad+' 个，预计尾部 '+((bad*g.erase+file.size+pad-p.size)/1024).toFixed(0)+' KiB 不写入');}
   const doneState=await confirmSlice(v);
   if(doneState&&doneState.state!=='success')throw Error(doneState.error||('状态 '+doneState.state));
   log('恢复完成：'+p.name+'（skipbad）');}catch(e){log('恢复未执行：'+e.message);refresh();}sending=false;buttons();return;}
 const kind=mode==='oob'?{oob:k.oob,stride:k.stride}:{oob:0,stride:g.page};
-const plan=buildPlan([p],kind,false);
+if(mode!=='oob'&&!confirmPad())return log('已取消：未写入任何块');
+const plan=buildPlan([p],kind,false,file.size);
 if(!plan.length)return log('该分区全部落在受保护区间，未写入');
 sending=true;buttons();
 try{await runPlan(plan,file);}catch(e){log('恢复停止：'+e.message);refresh();}
@@ -131,7 +139,7 @@ sending=false;buttons();refresh();};
 $('wrun').onclick=async()=>{const file=$('rfile').files[0];if(!file||!whole)return;
 const parts=wrows.filter(r=>r.cb.checked&&!r.cb.disabled).map(r=>r.part);
 if(!parts.length)return log('没有勾选任何可写分区');
-const plan=buildPlan(parts,whole,true);
+const plan=buildPlan(parts,whole,true,file.size);
 if(!plan.length)return log('计划为空：所选分区都落在受保护区间');
 sending=true;buttons();
 log('整片恢复：'+plan.length+' 片，共 '+(plan.reduce((a,q)=>a+q.imgLen,0)/1048576).toFixed(1)+' MiB，按分区依次写入');

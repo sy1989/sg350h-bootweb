@@ -58,8 +58,13 @@
   /* Cut a dump into the requests the device can take: per writable run, per
    * upload buffer, never overlapping and never across a protected hole.
    * abs addresses are flash-relative; the FILE offset equals them only for a
-   * whole dump -- a single-partition file starts at its own partition. */
-  function plan(parts, kind, whole, g, cap) {
+   * whole dump -- a single-partition file starts at its own partition.
+   * fileBytes lets the LAST request end where the file ends: a raw firmware
+   * blob need not fill its last erase block, and the device pads that block
+   * with 0xFF only when the request says "_pad". Without the clamp the page
+   * would ask for bytes that do not exist and the slice would fail the size
+   * check. */
+  function plan(parts, kind, whole, g, cap, fileBytes) {
     const es = g.erase;
     const maxBlocks = Math.max(1, Math.floor(cap / es));
     const used = new Uint8Array(Math.ceil(g.flash / es)), out = [];
@@ -74,12 +79,17 @@
           while (i + n * es < r.size && n < maxBlocks && !used[b0 + n]) n++;
           if (!n) { i += es; continue; }
           for (let k = 0; k < n; k++) used[b0 + k] = 1;
-          const len = n * es;
-          out.push({name: p.name, mode: kind.oob ? 'oob' : 'padbad',
-                    offset: r.start + i, len: len,
+          let len = n * es, pad = 0;
+          if (!kind.oob && fileBytes != null) {
+            const left = fileBytes - off;
+            if (left <= 0) { i += len; continue; }
+            if (left < len) { len = left; pad = (es - len % es) % es; }
+          }
+          out.push({name: p.name, mode: kind.oob ? 'oob' : (pad ? 'padbad_pad' : 'padbad'),
+                    offset: r.start + i, len: len + pad, pad: pad,
                     imgStart: kind.oob ? Math.floor(off / g.page) * kind.stride : off,
                     imgLen: kind.oob ? (len / g.page) * kind.stride : len});
-          i += len;
+          i += len + pad;
         }
       }
     }
@@ -88,34 +98,40 @@
 
   /* One partition's backup -> how it must be written. Same size table the
    * firmware applies in bw_restore_validate(), so the page can explain the
-   * decision before a byte is uploaded; the device still re-checks it. */
+   * decision before a byte is uploaded; the device still re-checks it.
+   *
+   * A file that ends part-way into an erase block is NOT refused: a custom
+   * firmware (the field kernel FIT is 0x6ea800) is page-aligned but rarely
+   * block-aligned, and NAND pads the tail block with 0xFF for free. The page
+   * returns pad = the bytes to append and asks the user once; the upload then
+   * carries the "_pad" suffix, which is the only way the device accepts it. */
   function fileKind(size, part, g, cap) {
     const page = g.page, es = g.erase;
-    if (!size || !part) return {ok: false, mode: '', note: ''};
+    if (!size || !part) return {ok: false, mode: '', pad: 0, note: ''};
     const head = part.name + '：' + size + ' 字节，分区 ' + part.size + ' 字节 → ';
-    if (size === part.size)
-      return {ok: true, mode: 'padbad', oob: 0, stride: page,
-              note: head + '相等：padbad（绝对偏移写，超过单包上限自动切片）'};
+    const pad = (es - size % es) % es;
+    const tail = pad ? '，末尾补 ' + pad + ' 字节 0xFF 到 ' + (es / 1024) + ' KiB 整块' : '';
+    if (size + pad === part.size)
+      return {ok: true, mode: 'padbad', oob: 0, stride: page, pad: pad,
+              note: head + (pad ? '差 ' + pad + ' 字节到分区末尾' : '相等') +
+                    '：padbad（绝对偏移写' + tail + '；超过单包上限自动切片）'};
     if (size < part.size) {
-      if (size % es)
-        return {ok: false, mode: '',
-                note: head + '更小且未按 ' + (es / 1024) + ' KiB 对齐（差 ' +
-                      (es - size % es) + ' 字节到整块边界）：备份必须整块对齐，请重新 dump 整个分区'};
       if (size > cap)
-        return {ok: false, mode: 'skipbad',
+        return {ok: false, mode: 'skipbad', pad: pad,
                 note: head + '紧凑（skipbad）备份超过单包上限，紧凑写不能切片：请改用 padbad 或整片备份'};
       if (part.raw)
-        return {ok: false, mode: 'skipbad',
-                note: head + '更小且块对齐：skipbad，但该分区按固定偏移读，紧凑写会移动内容：服务端会拒绝'};
-      return {ok: true, mode: 'skipbad', oob: 0, stride: page,
-              note: head + '更小且块对齐：skipbad（紧凑写，' + (size / es) + ' 块）'};
+        return {ok: false, mode: 'skipbad', pad: pad,
+                note: head + '更小：skipbad，但该分区按固定偏移读，紧凑写会移动内容：服务端会拒绝'};
+      return {ok: true, mode: 'skipbad', oob: 0, stride: page, pad: pad,
+              note: head + '更小' + (pad ? '且未按 ' + (es / 1024) + ' KiB 对齐（差 ' + pad + ' 字节）' : '且块对齐') +
+                    '：skipbad（紧凑写，' + Math.ceil(size / es) + ' 块' + tail + '）'};
     }
     const pages = part.size / page;
     for (const oob of spares(g))
       if (size === pages * (page + oob))
-        return {ok: true, mode: 'oob', oob: oob, stride: page + oob,
+        return {ok: true, mode: 'oob', oob: oob, stride: page + oob, pad: 0,
                 note: head + '逐页 ' + page + '+' + oob + '：oob（OOB 只作坏块名册，超过单包上限自动切片）'};
-    return {ok: false, mode: '',
+    return {ok: false, mode: '', pad: 0,
             note: head + '更大但不是本芯片的整片 OOB（页数×(' + page + '+' +
                   spares(g).join('/') + ')），也不是整片 dump：服务端会拒绝'};
   }

@@ -1357,15 +1357,16 @@ class SG350HRestoreTests(EngineHarness, unittest.TestCase):
     sparse NAND model."""
 
     def validate(self, data, partition, *, layout="sg350h-stock", mode=0,
-                 offset=0, chunked=None, oob_bytes=0):
+                 offset=0, chunked=None, pad_tail=False, oob_bytes=0):
         return self.core.restore_validate(data, partition=partition, layout=layout, mode=mode,
-                                          offset=offset, chunked=chunked, oob_bytes=oob_bytes)
+                                          offset=offset, chunked=chunked,
+                                          pad_tail=pad_tail, oob_bytes=oob_bytes)
 
     def reject(self, data, partition, message, *, layout="sg350h-stock", mode=0,
-               offset=0, chunked=None, oob_bytes=0):
+               offset=0, chunked=None, pad_tail=False, oob_bytes=0):
         with self.assertRaises(ValidationError) as raised:
             self.validate(data, partition, layout=layout, mode=mode, offset=offset,
-                          chunked=chunked, oob_bytes=oob_bytes)
+                          chunked=chunked, pad_tail=pad_tail, oob_bytes=oob_bytes)
         self.assertIn(message, str(raised.exception))
 
     def execute_restore(self, data, result, nand, layout="sg350h-stock"):
@@ -1423,12 +1424,63 @@ class SG350HRestoreTests(EngineHarness, unittest.TestCase):
         # that block). The kernel FIT from the field log (0x6ea800) is the same
         # shape: page-aligned, block-misaligned.
         self.reject(image[:0x200001], "usercfg", "not erase-block aligned")
-        self.reject(image[:0x6ea800], "usercfg", "re-dump the whole partition")
+        self.reject(image[:0x6ea800], "usercfg", "not erase-block aligned")
+        # ... and the same file is accepted once the caller opts into 0xFF
+        # padding: NAND pads the tail block for free, and a custom firmware
+        # (0x6ea800 is page-aligned but 0x15800 short of a block) is the
+        # normal case, not a truncated dump.
+        padded = self.validate(image[:0x6ea800], "usercfg", pad_tail=True)
+        self.assertEqual(padded.restore_mode, 2)          # skipbad
+        self.assertEqual(padded.restore_pad, 0x15800)
+        # One block short of the partition: same pad, but padbad (absolute).
+        almost = self.validate(image[:0x800000 - 0x1000], "usercfg", pad_tail=True)
+        self.assertEqual(almost.restore_mode, 1)          # padbad
+        self.assertEqual(almost.restore_pad, 0x1000)
+        self.reject(image[:0x800000 - 0x1000], "usercfg", "not erase-block aligned")
+        self.reject(image + b"\xff" * 0x1000, "usercfg", "larger than the partition", pad_tail=True)
         self.reject(image[:0x400000], "usercfg", "exactly partition-sized", mode=1)
         # A skipbad request for a partition-sized image is pointless but sound:
         # it only survives when every block is good (checked at execute time).
         result = self.validate(image, "usercfg", mode=2)
         self.assertEqual(result.restore_mode, 2)
+
+    def test_unaligned_firmware_pads_its_last_block(self):
+        """A custom firmware does not have to end on a 128 KiB boundary: the
+        tail block is erased, the file bytes are programmed and the remainder
+        stays 0xFF -- exactly what the readback hash expects."""
+        es = 0x20000
+        body = b"\x71" * es + b"\x72" * 0x1234
+        result = self.validate(body, "env", pad_tail=True)
+        self.assertEqual(result.restore_mode, 2)                 # skipbad
+        self.assertEqual(result.restore_pad, es - 0x1234)
+        nand = self.nand()
+        rc, err = self.execute_restore(body, result, nand)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(nand.read(0x180000, es), b"\x71" * es)
+        tail = nand.read(0x180000 + es, es)
+        self.assertEqual(tail[:0x1234], b"\x72" * 0x1234)
+        self.assertEqual(tail[0x1234:], b"\xff" * (es - 0x1234),
+                         "the pad bytes must be erased, not programmed data")
+        self.assertEqual(result.restore_pad, es - 0x1234)
+
+    def test_unaligned_slice_is_padded_only_at_the_tail(self):
+        """A whole-partition padbad dump that is short by a partial block: the
+        slice carries its offset, and padding may fill only that one block."""
+        es = 0x20000
+        image = b"\x60" * (es + 0x800)
+        result = self.validate(image, "env", mode=1, offset=0, chunked=True, pad_tail=True)
+        self.assertEqual(result.restore_mode, 1)
+        self.assertEqual(result.restore_pad, es - 0x800)
+        nand = self.nand()
+        rc, err = self.execute_restore(image, result, nand)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(nand.read(0x180000 + es, 0x800), b"\x60" * 0x800)
+        self.assertEqual(nand.read(0x180000 + es + 0x800, es - 0x800),
+                         b"\xff" * (es - 0x800))
+        # Padding never reaches past the partition end.
+        self.reject(image, "env", "slice runs past the end of the partition", mode=1,
+                    offset=0x60000, chunked=True, pad_tail=True)
+        self.reject(image, "env", "erase-block sized", mode=1, offset=0, chunked=True)
 
     def test_fixed_offset_partitions_reject_skipbad(self):
         image = bytes(range(256)) * (0x400000 // 256)
@@ -1917,7 +1969,14 @@ class WholeFlashSliceTests(unittest.TestCase):
         self.assertTrue(files["oob"]["ok"])
         self.assertFalse(files["rawSkipbad"]["ok"],
                          "a fixed-offset partition cannot take a compacted restore")
-        self.assertFalse(files["short"]["ok"], "an unaligned short file is refused")
+        self.assertTrue(files["short"]["ok"],
+                        "an unaligned file is offered, not refused: pad the tail")
+        self.assertEqual(files["short"]["pad"], 1)
+        # One byte short of the partition: padbad keeps absolute offsets, so the
+        # single missing byte becomes 0xFF instead of shifting every block.
+        self.assertEqual(files["short"]["mode"], "padbad")
+        self.assertEqual(files["firmware"]["pad"], 0x15800,
+                         "the field kernel FIT (0x6ea800) pads to a whole block")
 
     def test_single_partition_file_uses_file_relative_offsets(self):
         _, out = self.plan()
@@ -1927,6 +1986,21 @@ class WholeFlashSliceTests(unittest.TestCase):
         # The FILE starts at the partition's first byte, so a 32 MiB dump is two
         # slices beginning at 0 -- not at the partition's flash address.
         self.assertEqual([q["imgStart"] for q in single["requests"]], [0, 0x1000000])
+
+    def test_unaligned_firmware_plan_marks_only_the_last_request(self):
+        _, out = self.plan()
+        fw = out["firmware"]
+        self.assertEqual(sum(q["imgLen"] for q in fw["requests"]), 0x6ea800,
+                         "the plan must not read past the file")
+        self.assertEqual(fw["total"], 0x6ea800)             # file bytes requested
+        self.assertEqual(fw["data"], 0x700000)              # flash span incl. pad
+        self.assertEqual(fw["last"]["mode"], "padbad_pad")
+        self.assertEqual(fw["last"]["pad"], 0x15800)
+        self.assertEqual(fw["last"]["imgLen"], 0x6ea800)
+        self.assertEqual(fw["last"]["len"], 0x700000, "the tail block is padded, not skipped")
+        self.assertEqual(fw["count"], 1, "7.25 MiB fits one 16 MiB request")
+        self.assertTrue(all(q["mode"] == "padbad" for q in fw["requests"][:-1]),
+                        "only the tail request carries padding")
 
     def test_chunk_size_follows_the_advertised_buffer(self):
         _, out = self.plan(upload_capacity=4 * 1024 * 1024)

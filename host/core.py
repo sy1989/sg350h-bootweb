@@ -32,7 +32,8 @@ class Result(C.Structure):
                 ("restore_mode", C.c_uint32), ("restore_skipped", C.c_uint32),
                 ("restore_bad", C.c_uint32),
                 ("restore_oob", C.c_uint32), ("restore_offset", C.c_uint32),
-                ("restore_truncated", C.c_uint32), ("restore_truncated_ff", C.c_uint32)]
+                ("restore_truncated", C.c_uint32), ("restore_truncated_ff", C.c_uint32),
+                ("restore_pad", C.c_uint32)]
 
     def report(self):
         return {"kind": "system" if self.kind == 1 else "uboot", "layout": list(LAYOUTS)[self.layout],
@@ -52,6 +53,7 @@ class Task(C.Structure):
     _fields_ = [("state", C.c_uint32), ("layout", C.c_uint32),
                 ("restore", C.c_uint32), ("restore_mode", C.c_uint32),
                 ("restore_offset", C.c_uint32), ("restore_chunked", C.c_uint32),
+                ("restore_pad_tail", C.c_uint32),
                 ("chip_oob", C.c_uint32), ("partition", C.c_char * 16),
                 ("id", C.c_uint64),
                 ("expected", C.c_size_t), ("received", C.c_size_t), ("capacity", C.c_size_t),
@@ -113,7 +115,8 @@ class Core:
             "bw_validate": ([C.c_void_p, C.c_size_t, C.c_char_p, C.c_uint32, C.POINTER(Result), C.c_void_p], C.c_int),
             "bw_execute": ([C.c_void_p, C.c_size_t, C.c_char_p, C.c_uint32, C.POINTER(Port), C.c_void_p, C.c_size_t, C.c_void_p, C.c_size_t, C.c_void_p], C.c_int),
             "bw_restore_validate": ([C.c_void_p, C.c_size_t, C.c_uint32, C.c_char_p, C.c_uint32,
-                                     C.c_uint32, C.c_int, C.c_uint32, C.POINTER(Result), C.c_void_p], C.c_int),
+                                     C.c_uint32, C.c_int, C.c_int, C.c_uint32,
+                                     C.POINTER(Result), C.c_void_p], C.c_int),
             "bw_span_writable": ([C.c_uint32, C.c_uint32, C.c_uint32], C.c_int),
             "bw_protected_ranges": ([C.c_uint32, C.c_void_p, C.c_uint], C.c_uint),
             "bw_task_release": ([C.POINTER(Task)], C.c_int),
@@ -186,19 +189,21 @@ class Core:
         return out
 
     def restore_validate(self, data, *, partition, layout="sg350h-stock", mode=0,
-                         offset=0, chunked=None, oob_bytes=0):
+                         offset=0, chunked=None, pad_tail=False, oob_bytes=0):
         """mode: 0=auto, 1=padbad, 2=skipbad, 3=oob (BW_RESTORE_* in bootweb.h).
 
         offset/chunked describe one slice of a whole-flash dump; chunked
-        defaults to "the caller named an offset". oob_bytes is the chip's spare
-        size (0 = unknown, probe 64/128)."""
+        defaults to "the caller named an offset". pad_tail accepts an image
+        that ends part-way into an erase block (the tail block reads back
+        0xFF). oob_bytes is the chip's spare size (0 = unknown, probe 64/128)."""
         result, error = Result(), C.create_string_buffer(192)
         if chunked is None:
             chunked = offset != 0
         with self.lock:
             rc = self.lib.bw_restore_validate(data, len(data), LAYOUTS[layout],
                                               partition.encode(), mode, offset,
-                                              1 if chunked else 0, oob_bytes,
+                                              1 if chunked else 0,
+                                              1 if pad_tail else 0, oob_bytes,
                                               C.byref(result), error)
         if rc:
             raise ValidationError(error.value.decode())

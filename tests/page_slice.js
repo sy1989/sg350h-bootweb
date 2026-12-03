@@ -26,6 +26,11 @@ const pad = api.plan(parts, kinds.pad, true, g, cap);
 const oobKind = kinds.oob64 || kinds.oob128;
 const oob = oobKind ? api.plan(parts, oobKind, true, g, cap) : [];
 const single = api.plan([parts.find(p => p.name === 'kernel1')], {oob: 0, stride: g.page}, false, g, cap);
+// A custom firmware that stops part-way into its last block (the field kernel
+// FIT, 0x6ea800): the page must ask for exactly the bytes that exist and mark
+// that last request "_pad" so the device is allowed to fill the block tail.
+const firmware = api.plan([parts.find(p => p.name === 'kernel1')], {oob: 0, stride: g.page},
+                          false, g, cap, 0x6ea800);
 
 function summary(plan) {
   return {
@@ -49,10 +54,12 @@ const files = {
                          kernel1, g, cap),
   rawSkipbad: api.fileKind(boot.size - g.erase, boot, g, cap),
   short: api.fileKind(kernel1.size - 1, kernel1, g, cap),
+  firmware: api.fileKind(0x6ea800, kernel1, g, cap),
 };
 
 console.log(JSON.stringify({
   geometry: g, kinds, files,
   runs: Object.fromEntries(parts.map(p => [p.name, api.writableRuns(p, g)])),
   pad: summary(pad), oob: summary(oob), single: summary(single),
+  firmware: Object.assign(summary(firmware), {last: firmware[firmware.length - 1]}),
 }));

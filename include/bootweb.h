@@ -330,6 +330,11 @@ struct bw_result {
      * of it was 0xFF padding (harmless) or real data (the partition is
      * incomplete). Both 0 for every other mode. */
     uint32_t restore_truncated, restore_truncated_ff;
+    /* Bytes of 0xFF the plan appends to the last block: non-zero only when
+     * validation accepted a file that ends part-way into an erase block
+     * (pad_tail). The executor erases the whole block, programs the file bytes
+     * and leaves the rest erased, so the tail reads back as this padding. */
+    uint32_t restore_pad;
 };
 /* Absolute, block-aligned ranges the running image refuses to touch (BTL /
  * U-Boot code, the live bootweb window). Used by the page to decide, per
@@ -412,6 +417,13 @@ BW_API int bw_execute(const void *, size_t, const char *base_hash, uint32_t layo
  * A manually chosen mode must match its own expected size. The partition must
  * exist in bw_partitions() for the layout. No device is contacted.
  *
+ * pad_tail accepts an image that ends part-way into an erase block (a raw
+ * firmware blob such as the 0x6ea800 kernel FIT is page-aligned but not block-
+ * aligned). The tail block is erased and the file bytes programmed, so the
+ * remainder reads back 0xFF; that is what restore_pad reports. Without
+ * pad_tail such a size is refused, because the same shape also describes a
+ * dump truncated mid-block, and padding THAT would zero real data.
+ *
  * chip_oob is the spare size the NAND part in this unit reports (port
  * oob_bytes). The spare size belongs to the CHIP, not to the format: 64 B on
  * parallel NAND, 128 B on SPI-NAND. An OOB dump is only accepted when its
@@ -426,7 +438,8 @@ BW_API int bw_execute(const void *, size_t, const char *base_hash, uint32_t layo
  * and leaves every block outside [offset, offset+span) untouched. */
 BW_API int bw_restore_validate(const void *data, size_t length, uint32_t layout,
                                const char *partition, uint32_t mode,
-                               uint32_t offset, int chunked, uint32_t chip_oob,
+                               uint32_t offset, int chunked, int pad_tail,
+                               uint32_t chip_oob,
                                struct bw_result *, char error[BW_ERROR_SIZE]);
 /* Executes a validated restore: preflight bad bitmap over the partition, then
  * padbad writes file block i to partition offset + i. Bad blocks are skipped
@@ -474,8 +487,11 @@ struct bw_task {
      * name in partition[]. The ordinary package path keeps restore=0. */
     uint32_t restore, restore_mode;
     /* Chunked restore: byte offset inside the partition and whether the URL
-     * carried that offset (chunked relaxes the size rules). */
-    uint32_t restore_offset, restore_chunked;
+     * carried that offset (chunked relaxes the size rules). restore_pad_tail
+     * is the user's explicit "pad the last block with 0xFF" consent, parsed
+     * from the "_pad" mode suffix; validation refuses an unaligned image
+     * without it. */
+    uint32_t restore_offset, restore_chunked, restore_pad_tail;
     /* Spare bytes per page of the part in the socket, copied from the port at
      * init. An OOB upload must use this stride; 0 keeps the 64/128 probe. */
     uint32_t chip_oob;
