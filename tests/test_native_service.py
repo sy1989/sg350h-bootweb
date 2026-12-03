@@ -13,6 +13,8 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "tools"))
+import page as web_page
 from host.platform import ACCEPT, CLOSE, INIT, LISTEN, NOW, POLL, RECV, SEND, Platform
 from host.simulator import SparseNand
 from fixtures import (F7005_PREFIX, SG350H_PREFIX, bootweb_uimage, fdt_f7005,
@@ -187,7 +189,7 @@ class NativeServiceTests(unittest.TestCase):
         transport.add("GET", "/api/state")
         self.assertEqual(transport.run(), 0)
         responses = transport.responses
-        self.assertEqual(responses[0]["body"], (ROOT / "web/index.html").read_bytes())
+        self.assertEqual(responses[0]["body"], web_page.render())
         self.assertIn(b"frame-ancestors 'none'", responses[0]["headers"][b"Content-Security-Policy"])
         self.assertEqual(responses[1]["status"], 200)
         self.assertEqual(responses[2]["status"], 200)
@@ -517,6 +519,7 @@ class SG350HRestoreServiceTests(unittest.TestCase):
         self.assertEqual(body["flash_bytes"], 0x10000000)
         self.assertEqual(body["page_bytes"], 0x800)
         self.assertEqual(body["erase_bytes"], 0x20000)
+        self.assertEqual(body["oob_bytes"], 64, "the page needs the chip's spare size")
         env = next(p for p in body["partitions"] if p["name"] == "env")
         self.assertEqual((env["offset"], env["size"], env["writable"]), (0x180000, 0x80000, True))
         boot = next(p for p in body["partitions"] if p["name"] == "boot")
@@ -546,7 +549,8 @@ class SG350HRestoreServiceTests(unittest.TestCase):
         self.assertEqual(r[0]["status"], 200)
         self.assertEqual(r[0]["body"]["result"]["writes"][0]["name"], "env")
         self.assertEqual(r[0]["body"]["result"]["writes"][0]["offset"], 0x180000)
-        self.assertEqual(r[1]["body"]["restore"], {"partition": "env", "mode": "padbad", "skipped": 0})
+        self.assertEqual(r[1]["body"]["restore"], {"partition": "env", "mode": "padbad", "skipped": 0, "bad": 0,
+                                          "truncated": 0, "truncated_ff": False})
         self.assertTrue(r[1]["body"]["can_confirm"])
         self.assertEqual(r[2]["status"], 202)
         final = transport.responses[-1]
@@ -566,11 +570,47 @@ class SG350HRestoreServiceTests(unittest.TestCase):
         r = transport.responses
         self.assertEqual(r[0]["status"], 200)
         self.assertEqual(r[1]["body"]["restore"]["mode"], "skipbad")
+        self.assertEqual(r[1]["body"]["restore"]["bad"], 1,
+                         "the device counts the partition's current bad blocks")
         self.assertEqual(r[2]["status"], 202)
         self.assertEqual(transport.nand.read(0x180000, es), image[0:es])
         self.assertEqual(transport.nand.read(0x1a0000, es), b"\xff" * es)
         self.assertEqual(transport.nand.read(0x1c0000, es), image[es:2 * es])
         self.assertEqual(transport.nand.read(0x1e0000, es), image[2 * es:3 * es])
+
+    def test_skipbad_reports_the_tail_that_no_longer_fits(self):
+        """Three-block image, two bad blocks in a four-block partition: the
+        device reports the count before the write, then stops at the partition
+        end and records the dropped 0xFF tail."""
+        es = 0x20000
+        image = b"\x61" * es + b"\x62" * es + b"\xff" * es
+        transport = self.transport()
+        appended = []
+        # Final poll after bw_task_run() returns, so it observes SUCCESS.
+        transport.on_progress = lambda phase, done, total: (
+            appended.append(True) or (transport.add("GET", "/api/state"),
+                                      transport.add("GET", "/api/state"))
+            if phase == "complete" and not appended else None)
+        transport.nand.bad.add(0x180000)
+        transport.nand.bad.add(0x1a0000)
+        transport.add("POST", "/api/upload/restore/env", image)   # auto -> skipbad
+        transport.add("GET", "/api/state")
+        transport.add("POST", "/api/confirm",
+                      "1\n" + hashlib.sha256(image).hexdigest() + "\n")
+        self.assertEqual(transport.run(), 0)
+        r = transport.responses
+        self.assertEqual(r[1]["body"]["restore"]["bad"], 2)
+        self.assertEqual(r[1]["body"]["restore"]["truncated"], 0)
+        self.assertEqual(r[2]["status"], 202)
+        final = transport.responses[-1]
+        self.assertEqual(final["body"]["state"], "success")
+        self.assertEqual(final["body"]["restore"]["truncated"], es)
+        self.assertTrue(final["body"]["restore"]["truncated_ff"])
+        self.assertEqual(transport.nand.read(0x1c0000, es), b"\x61" * es)
+        self.assertEqual(transport.nand.read(0x1e0000, es), b"\x62" * es)
+        for kind, off in transport.nand.events:
+            self.assertTrue(0x180000 <= off < 0x200000,
+                            "%s outside env at 0x%x" % (kind, off))
 
     def test_manual_mode_and_bad_names_are_rejected(self):
         es = 0x20000
@@ -610,7 +650,8 @@ class SG350HRestoreServiceTests(unittest.TestCase):
         r = transport.responses
         self.assertEqual(r[0]["status"], 200)
         self.assertEqual(r[0]["body"]["restore"],
-                         {"partition": "env", "mode": "padbad", "skipped": 0})
+                         {"partition": "env", "mode": "padbad", "skipped": 0, "bad": 0,
+                                          "truncated": 0, "truncated_ff": False})
         self.assertEqual(r[1]["status"], 202)
         self.assertEqual(transport.nand.read(0x1a0000, es), image)
         self.assertEqual(transport.nand.read(0x180000, 2), b"\xff\xff")

@@ -22,6 +22,8 @@ import build as builder
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import page as web_page  # noqa: E402
 from host.core import Core, read_package
 from host.image import analyze, load_profile
 from check_recovery_size import check as recovery_size
@@ -176,8 +178,8 @@ def main():
                                        "flashable": False}
                                for name in ("bootweb-unadapted.elf", "bootweb-unadapted.bin")}
         report["native_elf"] = elf_info((ROOT / ".build/bootweb-unadapted.elf").read_bytes())
-        page = (ROOT / "web/index.html").read_bytes()
-        report["page"] = {"bytes": len(page), "limit_bytes": 32768, "sha256": sha256(page),
+        page = web_page.render()
+        report["page"] = {"bytes": len(page), "limit_bytes": web_page.LIMIT, "sha256": sha256(page),
                           "visual_browser_qa": False}
         if args.compat_system:
             report["existing_system_format_check"] = Core().validate(read_package(args.compat_system)).report()

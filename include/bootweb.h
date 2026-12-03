@@ -308,14 +308,28 @@ struct bw_result {
      * never written (left with their old content). 0 means every block was
      * programmed; for skipbad this is simply the partition's bad-block count. */
     uint32_t restore_skipped;
-    /* BW_RESTORE_OOB only: spare bytes per page (64 or 128) the image carries.
-     * 0 for every other mode. Pages are (BW_PAGE_SIZE + restore_oob) apart. */
+    /* Bad blocks the target span holds on THIS unit, counted before the write
+     * (skipbad: so the page can warn that the compacted image no longer fits
+     * and will stop at the partition end). Equal to restore_skipped once the
+     * restore has run. */
+    uint32_t restore_bad;
+    /* BW_RESTORE_OOB only: spare bytes per page the IMAGE carries. 0 for every
+     * other mode. Pages are (BW_PAGE_SIZE + restore_oob) apart. The chip's own
+     * spare size is a different number: validation only accepts a dump whose
+     * stride matches the part in the socket (see bw_restore_validate). */
     uint32_t restore_oob;
     /* Byte offset inside the partition this upload covers (0 = from its start).
      * A whole-flash dump split in the browser arrives as a series of these
      * chunks; the executor writes and erases exactly [offset, offset+span) and
      * leaves every other block of the partition untouched. */
     uint32_t restore_offset;
+    /* skipbad only: bytes of the compacted image that found no good block
+     * because the partition has MORE bad blocks than when it was dumped. Such
+     * a restore stops at the partition end instead of running past it; this is
+     * the tail that was not written, and restore_truncated_ff says whether all
+     * of it was 0xFF padding (harmless) or real data (the partition is
+     * incomplete). Both 0 for every other mode. */
+    uint32_t restore_truncated, restore_truncated_ff;
 };
 /* Absolute, block-aligned ranges the running image refuses to touch (BTL /
  * U-Boot code, the live bootweb window). Used by the page to decide, per
@@ -356,6 +370,11 @@ struct bw_port {
     int (*verify_boot)(void *, const void *stage2, size_t length);
     void (*watchdog)(void *);
     void (*progress)(void *, const char *phase, uint32_t done, uint32_t total);
+    /* Spare bytes per 2 KiB page of the part in the socket: 64 for parallel
+     * NAND, 128 for the SPI-NAND carrier. Read from the live mtd_info, never
+     * from the image: an OOB backup must match THIS chip's stride. 0 = the
+     * adapter could not report it (host tests); validation then probes both. */
+    uint32_t oob_bytes;
 };
 
 BW_API void bw_sha256(const void *, size_t, char out[65]);
@@ -389,9 +408,16 @@ BW_API int bw_execute(const void *, size_t, const char *base_hash, uint32_t layo
  * the size decides the mode when mode==BW_RESTORE_AUTO:
  *   n == partition size            -> padbad (absolute offsets)
  *   n <  size and block-aligned    -> skipbad (compacted)
- *   n == pages*(page+64|128)       -> oob (spare used as a bad-block map)
+ *   n == pages*(page+spare)        -> oob (spare used as a bad-block map)
  * A manually chosen mode must match its own expected size. The partition must
  * exist in bw_partitions() for the layout. No device is contacted.
+ *
+ * chip_oob is the spare size the NAND part in this unit reports (port
+ * oob_bytes). The spare size belongs to the CHIP, not to the format: 64 B on
+ * parallel NAND, 128 B on SPI-NAND. An OOB dump is only accepted when its
+ * stride matches that part; a dump from a different carrier would put every
+ * page at the wrong offset. chip_oob==0 (unknown geometry) falls back to
+ * probing both sizes.
  *
  * offset/chunked split a whole-flash dump: the page slices it per partition
  * (and, above the upload buffer, per erase-block run) and posts each slice with
@@ -400,14 +426,17 @@ BW_API int bw_execute(const void *, size_t, const char *base_hash, uint32_t layo
  * and leaves every block outside [offset, offset+span) untouched. */
 BW_API int bw_restore_validate(const void *data, size_t length, uint32_t layout,
                                const char *partition, uint32_t mode,
-                               uint32_t offset, int chunked,
+                               uint32_t offset, int chunked, uint32_t chip_oob,
                                struct bw_result *, char error[BW_ERROR_SIZE]);
 /* Executes a validated restore: preflight bad bitmap over the partition, then
  * padbad writes file block i to partition offset + i. Bad blocks are skipped
  * only where the file block is entirely erased (the block was already bad when
  * the backup was taken), and the count lands in result->restore_skipped; a bad
  * block holding real data fails before the first erase. skipbad writes the
- * file compacted into the good blocks. Readback is hashed per written block. */
+ * file compacted into the good blocks; if the partition has grown new bad
+ * blocks the compacted stream runs out of slots, so it STOPS at the partition
+ * end (never crosses into the next partition) and reports the unwritten tail
+ * in restore_truncated. Readback is hashed per written block. */
 BW_API int bw_restore_execute(const void *data, size_t length, uint32_t layout,
                               struct bw_result *, const struct bw_port *,
                               void *scratch, size_t scratch_bytes,
@@ -447,6 +476,9 @@ struct bw_task {
     /* Chunked restore: byte offset inside the partition and whether the URL
      * carried that offset (chunked relaxes the size rules). */
     uint32_t restore_offset, restore_chunked;
+    /* Spare bytes per page of the part in the socket, copied from the port at
+     * init. An OOB upload must use this stride; 0 keeps the 64/128 probe. */
+    uint32_t chip_oob;
     char partition[16];
     uint64_t id;
     size_t expected, received, capacity;

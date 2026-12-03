@@ -17,6 +17,8 @@ import threading
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import page as web_page  # noqa: E402  (same directory, after sys.path)
 from host.core import Core, LAYOUTS, MAX_UPLOAD, ROOT, STATES, Task, ValidationError
 from host.simulator import SparseNand
 
@@ -135,7 +137,14 @@ class Handler(socketserver.StreamRequestHandler):
             path = request.path.decode()
             if request.method == b"GET":
                 if path == "/":
-                    return self.reply(200, (ROOT / "web/index.html").read_bytes(), "text/html; charset=utf-8")
+                    return self.reply(200, web_page.render(), "text/html; charset=utf-8")
+                # Split sources for direct inspection; the device only serves
+                # the single folded document above.
+                for name, kind in (("app.css", "text/css"),
+                                   ("core.js", "text/javascript"),
+                                   ("app.js", "text/javascript")):
+                    if path == "/" + name:
+                        return self.reply(200, (ROOT / "web" / name).read_bytes(), kind)
                 if path == "/api/state":
                     return self.reply(200, server.state())
                 raise ValidationError("GET route not allowed")

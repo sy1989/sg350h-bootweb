@@ -8,7 +8,7 @@ ERASE_SIZE, PAGE_SIZE, FLASH_SIZE = 0x20000, 0x800, 0x10000000
 
 class SparseNand:
     def __init__(self, boot, *, capabilities=0xff, progress=None, layout="d840n",
-                 sg350h_restore=False):
+                 sg350h_restore=False, oob_bytes=64):
         if len(boot) != 0x200000:
             raise ValueError("simulated boot seed must be exactly 2 MiB")
         self.f7005 = layout == "f7005"
@@ -29,7 +29,7 @@ class SparseNand:
         self.callbacks = (BAD(self._bad), READ(self._read), ERASE(self._erase),
                           WRITE(self._write), VERIFY_BOOT(lambda ctx, data, size: 0),
                           WATCH(lambda ctx: None), PROGRESS(self._progress))
-        self.port = Port(None, capabilities, *self.callbacks)
+        self.port = Port(None, capabilities, *self.callbacks, oob_bytes)
 
     def read(self, offset, size):
         if offset < 0 or size < 0 or offset + size > FLASH_SIZE:

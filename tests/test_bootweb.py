@@ -1131,7 +1131,9 @@ class EntryTests(unittest.TestCase):
 
 class SourceTests(unittest.TestCase):
     def test_page_and_native_hard_stop(self):
-        page = (ROOT / "web/index.html").read_bytes()
+        sys.path.insert(0, str(ROOT / "tools"))
+        import page as page_build
+        page = page_build.render()
         self.assertLessEqual(len(page), 32768)
         for bad in (b"cdn.", b"<script src=", b"@import", b"eval(", b"innerHTML", b"/api/cmd", b"/api/exec"):
             self.assertNotIn(bad, page)
@@ -1355,15 +1357,15 @@ class SG350HRestoreTests(EngineHarness, unittest.TestCase):
     sparse NAND model."""
 
     def validate(self, data, partition, *, layout="sg350h-stock", mode=0,
-                 offset=0, chunked=None):
+                 offset=0, chunked=None, oob_bytes=0):
         return self.core.restore_validate(data, partition=partition, layout=layout, mode=mode,
-                                          offset=offset, chunked=chunked)
+                                          offset=offset, chunked=chunked, oob_bytes=oob_bytes)
 
     def reject(self, data, partition, message, *, layout="sg350h-stock", mode=0,
-               offset=0, chunked=None):
+               offset=0, chunked=None, oob_bytes=0):
         with self.assertRaises(ValidationError) as raised:
             self.validate(data, partition, layout=layout, mode=mode, offset=offset,
-                          chunked=chunked)
+                          chunked=chunked, oob_bytes=oob_bytes)
         self.assertIn(message, str(raised.exception))
 
     def execute_restore(self, data, result, nand, layout="sg350h-stock"):
@@ -1460,6 +1462,56 @@ class SG350HRestoreTests(EngineHarness, unittest.TestCase):
                     spare[0] = 0x00          # factory bad-block marker
                 out += spare
         return bytes(out)
+
+    def test_oob_stride_must_match_the_chip(self):
+        """The spare size belongs to the NAND part: a 128-byte dump restored on
+        a 64-byte chip (or the reverse) would mismatch every page."""
+        es = 0x20000
+        image64 = self.oob_image([b"\x11" * es] * 4, oob=0x40)
+        image128 = self.oob_image([b"\x22" * es] * 4, oob=0x80)
+        self.assertEqual(self.validate(image64, "env", oob_bytes=64).restore_oob, 0x40)
+        self.assertEqual(self.validate(image128, "env", oob_bytes=128).restore_oob, 0x80)
+        self.reject(image128, "env", "not a whole-partition OOB dump", oob_bytes=64)
+        self.reject(image64, "env", "not a whole-partition OOB dump", oob_bytes=128)
+        # Without runtime geometry the probe still accepts either (host tools).
+        self.assertEqual(self.validate(image64, "env").restore_oob, 0x40)
+
+    def test_skipbad_stops_at_the_partition_end(self):
+        """env is four blocks. A three-block compacted image assumes one bad
+        block; with two bad blocks only two slots remain, so the third block
+        has nowhere to go. The write must stop at the partition end (never
+        enter the next partition) and report the dropped tail."""
+        es = 0x20000
+        blocks = [bytes([0x40 + i]) * es for i in range(3)]
+        image = b"".join(blocks)
+        result = self.validate(image, "env")
+        self.assertEqual(result.restore_mode, 2)     # skipbad
+        nand = self.nand()
+        nand.bad.add(0x180000)
+        nand.bad.add(0x180000 + es)
+        rc, err = self.execute_restore(image, result, nand)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(result.restore_bad, 2)
+        self.assertEqual(result.restore_truncated, es)
+        self.assertEqual(result.restore_truncated_ff, 0)   # block 2 is real data
+        self.assertEqual(nand.read(0x180000 + 2 * es, es), blocks[0])
+        self.assertEqual(nand.read(0x180000 + 3 * es, es), blocks[1])
+        for kind, off in nand.events:
+            self.assertTrue(0x180000 <= off < 0x200000,
+                            "%s outside env at 0x%x" % (kind, off))
+
+    def test_skipbad_tail_of_all_ff_is_reported_as_padding(self):
+        es = 0x20000
+        image = b"\x51" * es + b"\x52" * es + b"\xff" * es
+        result = self.validate(image, "env")
+        nand = self.nand()
+        nand.bad.add(0x180000)
+        nand.bad.add(0x180000 + es)
+        rc, err = self.execute_restore(image, result, nand)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(result.restore_truncated, es)
+        self.assertEqual(result.restore_truncated_ff, 1)
+        self.assertEqual(nand.read(0x180000 + 2 * es, es), b"\x51" * es)
 
     def test_oob_dump_restores_data_and_reads_the_bad_markers_only(self):
         es = 0x20000
@@ -1698,12 +1750,13 @@ class SG350HRestoreTests(EngineHarness, unittest.TestCase):
 @unittest.skipUnless(shutil.which("node"), "node is required for the page slicer harness")
 class WholeFlashSliceTests(unittest.TestCase):
     """The page cuts a whole-flash dump itself (the device only has a 24 MiB
-    buffer). A wrong offset here is a shifted image, so the plan produced by
-    web/index.html is run under node against the real partition table and
-    checked for alignment, coverage and protected holes."""
+    buffer). A wrong offset here is a shifted image, so web/core.js -- the
+    module the page loads -- is run under node against the real partition table
+    and checked for alignment, coverage and protected holes."""
 
-    def plan(self, upload_capacity=24 * 1024 * 1024):
+    def plan(self, upload_capacity=24 * 1024 * 1024, oob_bytes=64):
         state = {"flash_bytes": 0x10000000, "page_bytes": 0x800, "erase_bytes": 0x20000,
+                 "oob_bytes": oob_bytes,
                  "upload_capacity": upload_capacity,
                  "partitions": Core().partitions("sg350h")}
         with tempfile.TemporaryDirectory() as tmp:
@@ -1746,13 +1799,41 @@ class WholeFlashSliceTests(unittest.TestCase):
     def test_oob_plan_keeps_the_page_stride(self):
         state, out = self.plan()
         self.assertEqual(out["kinds"]["oob64"], {"oob": 0x40, "stride": 0x840})
-        self.assertEqual(out["kinds"]["oob128"], {"oob": 0x80, "stride": 0x880})
         self.assertEqual(out["oob"]["total"], out["pad"]["total"] // 0x800 * 0x840)
         parts = {p["name"]: p for p in state["partitions"]}
         for q in out["oob"]["requests"]:
             self.assertEqual(q["imgLen"], q["len"] // 0x800 * 0x840)
             self.assertEqual(q["imgStart"],
                              (parts[q["name"]]["offset"] + q["offset"]) // 0x800 * 0x840)
+
+    def test_oob_stride_belongs_to_the_chip(self):
+        """The spare size is a property of the NAND part, so a dump taken with
+        the other carrier's stride is not a whole dump here."""
+        _, out64 = self.plan(oob_bytes=64)
+        self.assertEqual(out64["kinds"]["oob64"], {"oob": 0x40, "stride": 0x840})
+        self.assertIsNone(out64["kinds"]["oob128"])
+        self.assertEqual(out64["files"]["oob"]["mode"], "oob")
+        self.assertFalse(out64["files"]["oobOther"]["ok"],
+                         "a 128-byte-spare file must not be planned on a 64-byte chip")
+        _, out128 = self.plan(oob_bytes=128)
+        self.assertIsNone(out128["kinds"]["oob64"])
+        self.assertEqual(out128["kinds"]["oob128"], {"oob": 0x80, "stride": 0x880})
+        self.assertTrue(out128["files"]["oob"]["ok"])
+        self.assertFalse(out128["files"]["oobOther"]["ok"],
+                         "a 64-byte-spare file must not be planned on a 128-byte chip")
+
+    def test_file_size_table_matches_the_firmware(self):
+        _, out = self.plan()
+        files = out["files"]
+        self.assertEqual(files["padbad"]["mode"], "padbad")
+        self.assertTrue(files["padbad"]["ok"])
+        self.assertEqual(files["skipbad"]["mode"], "skipbad")
+        self.assertTrue(files["skipbad"]["ok"])
+        self.assertEqual(files["oob"]["mode"], "oob")
+        self.assertTrue(files["oob"]["ok"])
+        self.assertFalse(files["rawSkipbad"]["ok"],
+                         "a fixed-offset partition cannot take a compacted restore")
+        self.assertFalse(files["short"]["ok"], "an unaligned short file is refused")
 
     def test_single_partition_file_uses_file_relative_offsets(self):
         _, out = self.plan()

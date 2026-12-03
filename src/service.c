@@ -122,6 +122,9 @@ static void state(struct server *s,int fd,int code) {
             append(&o,s->task.result.restore_mode==BW_RESTORE_PADBAD?"padbad":
                      s->task.result.restore_mode==BW_RESTORE_SKIPBAD?"skipbad":"oob");
             append(&o,"\",\"skipped\":");number(&o,s->task.result.restore_skipped);
+            append(&o,",\"bad\":");number(&o,s->task.result.restore_bad);
+            append(&o,",\"truncated\":");number(&o,s->task.result.restore_truncated);
+            append(&o,",\"truncated_ff\":");append(&o,s->task.result.restore_truncated_ff?"true":"false");
             append(&o,"}");
         }
     }
@@ -131,6 +134,9 @@ static void state(struct server *s,int fd,int code) {
      * image refuses to touch. */
     append(&o,",\"flash_bytes\":");number(&o,BW_FLASH_SIZE);
     append(&o,",\"page_bytes\":");number(&o,BW_PAGE_SIZE);
+    /* Spare bytes per page of THIS chip: the page needs it to recognise an OOB
+     * dump and to compute the file offset of every slice. */
+    append(&o,",\"oob_bytes\":");number(&o,s->writer.oob_bytes);
     append(&o,",\"erase_bytes\":");number(&o,BW_ERASE_SIZE);
     {const struct bw_partition *parts;unsigned pc,j;
      parts=bw_partitions(s->task.layout,&pc);
@@ -167,6 +173,25 @@ static void state(struct server *s,int fd,int code) {
 }
 static void reject(struct server *s,int fd,const char *msg) {
     struct output o;bw_zero(&o,sizeof(o));append(&o,"{\"error\":\"");append(&o,msg);append(&o,"\"}");reply(s,fd,409,"application/json",o.data,o.n);
+}
+/* A compacted (skipbad) image assumes the partition still has the good blocks
+ * it had when the dump was taken. Count the bad blocks it has NOW, before the
+ * write, so the page can warn when image + bad blocks exceed the partition and
+ * the restore would stop at the partition end. The executor re-checks. */
+static void count_restore_bad(struct server *s) {
+    const struct bw_partition *parts;unsigned n,i;uint32_t off,bad=0;
+    if(!s->p->nand.is_bad)return;
+    parts=bw_partitions(s->task.layout,&n);
+    if(!parts)return;
+    for(i=0;i<n;i++)if(bw_string(parts[i].name,s->task.partition)) {
+        for(off=parts[i].offset;off<parts[i].offset+parts[i].size;off+=BW_ERASE_SIZE) {
+            int b;s->p->poll(s->p->context);
+            b=s->p->nand.is_bad(s->p->nand.context,off);
+            if(b<0)return; /* leave 0: the executor aborts on its own query */
+            if(b)bad++;
+        }
+        s->task.result.restore_bad=bad;return;
+    }
 }
 /* Body receive loop shared by every upload route. The task MUST already be
  * IDLE with expected length unset: bw_task_begin() arms it.
@@ -282,6 +307,8 @@ static void serve_one(struct server *s,int fast) {
             {int z=receive_task(s,fd,r.length);
              if(z==1)reject(s,fd,s->task.error);
              if(z)goto close;
+             if(s->task.state==BW_READY&&s->task.restore&&
+                s->task.result.restore_mode==BW_RESTORE_SKIPBAD)count_restore_bad(s);
              state(s,fd,s->task.state==BW_READY?200:409);}
             goto close;
         }
@@ -435,6 +462,10 @@ int bw_serve(struct bw_platform *p) {
     if(!s.base_known&&p->layout!=BW_LAYOUT_F7005)return -1;
     if(bw_task_init(&s.task,p->upload,p->upload_capacity,base,p->layout,p->token))return -1;    s.writer.context=&s;s.writer.capabilities=p->nand.capabilities;s.writer.is_bad=bad;s.writer.read=read_nand;
     s.writer.erase=erase;s.writer.write_page=write_page;s.writer.verify_boot=verify_boot;s.writer.watchdog=watchdog;s.writer.progress=report_progress;
+    /* Spare size of the part in the socket: an OOB dump is only valid for the
+     * carrier it came from, so both validation and the page use this, never a
+     * compiled-in 64/128 pair. */
+    s.writer.oob_bytes=p->nand.oob_bytes;s.task.chip_oob=p->nand.oob_bytes;
     bw_zero(&s.env,sizeof(s.env));s.env.needs_repair=1;
     /* The F7005 env is a standard CRC block at 0x280000 without envver. Check
      * it read-only for display; the built-in repair template is D840N-only, so

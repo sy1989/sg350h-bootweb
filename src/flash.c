@@ -359,7 +359,8 @@ int bw_restore_execute(const void *data,size_t n,uint32_t layout,struct bw_resul
     const struct bw_span *s;struct bw_span tgt;
     char before[4][65]={{0}},after[4][65]={{0}},actual[65];
     struct bw_hash hexpect,hflash;unsigned count,i,pb,done;uint32_t off,good_bytes=0,skipped=0;
-    uint32_t oob=r->restore_oob,write_total,span_cap;size_t k=0,hash_bytes=0,img_block=0;
+    uint32_t oob=r->restore_oob,write_total,span_cap,limit,truncated=0,truncated_ff=0;
+    size_t k=0,hash_bytes=0,img_block=0;
     int absolute;
     if(!error)return -1;error[0]=0;
     if(!r||r->count!=1||r->kind!=BW_SYSTEM)return bw_fail(error,"invalid restore result");
@@ -383,9 +384,12 @@ int bw_restore_execute(const void *data,size_t n,uint32_t layout,struct bw_resul
         return bw_fail(error,"restore offset does not match the validated plan");
     if(oob) {
         /* One OOB slice: the image is a whole number of erase blocks of
-         * (page+OOB) bytes, so the data span is derived, not assumed. */
+         * (page+OOB) bytes, so the data span is derived, not assumed. The
+         * spare size is the chip's own (64 B / 128 B, reported by the live
+         * mtd_info and already matched by validation); this is only a
+         * sanity bound, not a second table to keep in sync. */
         img_block=(size_t)(BW_ERASE_SIZE/BW_PAGE_SIZE)*(BW_PAGE_SIZE+oob);
-        if(r->restore_mode!=BW_RESTORE_OOB||n%img_block||(oob!=0x40u&&oob!=0x80u))
+        if(r->restore_mode!=BW_RESTORE_OOB||oob>BW_PAGE_SIZE||n%img_block)
             return bw_fail(error,"OOB image length/stride does not match the validated plan");
         span_cap=(uint32_t)(n/img_block*BW_ERASE_SIZE);
     } else {
@@ -406,6 +410,7 @@ int bw_restore_execute(const void *data,size_t n,uint32_t layout,struct bw_resul
     tgt=*s;tgt.offset=s->offset+r->restore_offset;tgt.capacity=span_cap;
     if(tgt.capacity%BW_ERASE_SIZE)return bw_fail(error,"restore slice is not erase-block sized");
     pb=tgt.capacity/BW_ERASE_SIZE;
+    limit=(uint32_t)n;
     bw_zero(bad,sizeof(bad));bw_zero(hw,sizeof(hw));
     /* Count bad blocks the image still needs a slot for: padbad needs all pb
      * of them (the file covers the partition), skipbad stops consuming file
@@ -442,8 +447,20 @@ int bw_restore_execute(const void *data,size_t n,uint32_t layout,struct bw_resul
          if(bad[bi]) {if(placed<need)skipped++;}
          else {good_bytes+=BW_ERASE_SIZE;placed++;}
      }}
-    if(!absolute&&n>good_bytes)
-        return bw_fail(error,"not enough good NAND blocks in the partition for a compacted restore");
+    if(!absolute&&n>good_bytes) {
+        /* A compacted dump assumes the partition still has the good blocks it
+         * had when it was written. New bad blocks leave the tail of the image
+         * with nowhere to go: stop at the partition end instead of running
+         * into the next partition (which would corrupt unrelated data). The
+         * unwritten tail is reported; when it is all 0xFF it was padding, and
+         * when it holds real data the caller must say the partition is short. */
+        limit=good_bytes;
+        truncated=(uint32_t)n-limit;
+        {size_t z=truncated;const uint8_t *q=d+limit;truncated_ff=1;
+         while(z--)if(*q++!=0xff) {truncated_ff=0;break;}}
+    }
+    if(!absolute&&!limit)
+        return bw_fail(error,"partition has no good NAND block left for a compacted restore");
     progress(p,"preflight",0,pb);
     if(protected_hash(p,layout,scratch,before))return bw_fail(error,"cannot snapshot protected regions with ECC");
     /* Erase every GOOD block of this slice: leftover nodes from the old
@@ -460,7 +477,7 @@ int bw_restore_execute(const void *data,size_t n,uint32_t layout,struct bw_resul
     /* Write. hexpect accumulates exactly the bytes the touched blocks must
      * return (file slice + 0xFF pad to the erase-block boundary); hflash
      * accumulates the readback of the same blocks in the same order. */
-    write_total=oob?tgt.capacity:(uint32_t)n;
+    write_total=oob?tgt.capacity:limit;
     progress(p,"write",0,write_total);
     bw_hash_init(&hexpect);bw_hash_init(&hflash);done=0;
     for(i=0;i<pb;i++) {
@@ -475,9 +492,10 @@ int bw_restore_execute(const void *data,size_t n,uint32_t layout,struct bw_resul
         } else {
             if(!absolute) {
                 /* skipbad: the file is compacted, file block k goes into the
-                 * k-th good block. */
-                if(k*BW_ERASE_SIZE>=n)break;
-                z=n-k*BW_ERASE_SIZE;if(z>BW_ERASE_SIZE)z=BW_ERASE_SIZE;
+                 * k-th good block. limit < n only when new bad blocks ate the
+                 * tail; the loop then ends exactly at the partition end. */
+                if(k*BW_ERASE_SIZE>=limit)break;
+                z=limit-k*BW_ERASE_SIZE;if(z>BW_ERASE_SIZE)z=BW_ERASE_SIZE;
                 slice=d+k*BW_ERASE_SIZE;k++;
             } else {
                 /* padbad: file block i belongs at absolute partition offset i. */
@@ -529,5 +547,8 @@ audit:
         return bw_fail(error,"protected region hash changed/read failed; NOT success");
     if(error[0])return -1;
     r->restore_skipped=skipped;
+    r->restore_bad=skipped;
+    r->restore_truncated=truncated;
+    r->restore_truncated_ff=truncated?truncated_ff:0;
     progress(p,"complete",1,1);return 0;
 }

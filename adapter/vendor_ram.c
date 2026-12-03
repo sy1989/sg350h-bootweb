@@ -1285,6 +1285,7 @@ int bw_vendor_probe(struct bw_platform *p) {
     p->nand.read = bw_no_read;
     p->nand.erase = bw_no_erase;
     p->nand.write_page = bw_no_write_page;
+    p->nand.oob_bytes = 0;
     p->nand.verify_boot = bw_no_verify_boot;
     p->nand.watchdog = 0; /* leave U-Boot's watchdog configuration alone */
     p->nand.progress = bw_progress;
@@ -1381,6 +1382,9 @@ int bw_vendor_probe(struct bw_platform *p) {
 #endif
     p->nand.read = bw_f7005_read;
     p->nand.is_bad = bw_f7005_is_bad;
+    /* The spare size is the chip's, not the board's: 128 B on the SPI-NAND
+     * carrier, 64 B on parallel NAND (a few parts 128 B). */
+    p->nand.oob_bytes = bw_mtd ? bw_mtd->oobsize : 0;
     p->upload = bw_upload;
     p->upload_capacity = sizeof(bw_upload);
 #if BW_VENDOR_WRITE_ENABLE
@@ -1420,6 +1424,7 @@ int bw_vendor_probe(struct bw_platform *p) {
 
     p->nand.read = bw_nand_read;
     p->nand.is_bad = bw_nand_is_bad;
+    p->nand.oob_bytes = bw_mtd ? bw_mtd->oobsize : 0;
     p->upload = bw_upload;
     p->upload_capacity = sizeof(bw_upload);
 #if BW_VENDOR_WRITE_ENABLE

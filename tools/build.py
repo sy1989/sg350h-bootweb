@@ -10,6 +10,8 @@ from pathlib import Path
 import subprocess
 import sys
 
+import page
+
 ROOT = Path(__file__).resolve().parents[1]
 SOURCES = [ROOT / "src" / (name + ".c") for name in
            ("hash", "json", "fdt", "layout", "package", "restore", "ubi", "flash", "env", "task", "http", "entry_gate")]
@@ -131,9 +133,13 @@ def main():
                         '-DBW_TEST_BASE_V13="' + fake + '"', "-o",
                         str(build / ("bootweb-test" + suffix))], check=True)
     if not args.host_only or args.test_service:
-        html = (ROOT / "web/index.html").read_bytes()
-        if len(html) > 32768:
-            parser.error("single-file page exceeds 32 KiB")
+        # web/ is split into markup, CSS and two scripts for review and for
+        # tests/page_slice.js; the device gets ONE document with everything
+        # inlined (no filesystem, CSP allows inline only).
+        try:
+            html = page.render()
+        except ValueError as error:
+            parser.error(str(error))
         (build / "web.inc").write_text(
             "static const unsigned char bw_page[]={" + ",".join(map(str, html)) + "};\n",
             encoding="utf-8", newline="\n")

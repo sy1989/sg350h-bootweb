@@ -29,7 +29,7 @@ int bw_task_finish(struct bw_task *t) {
         /* Raw single-partition restore (SG350H): size-table mode dispatch. */
         if(bw_restore_validate(t->buffer,t->received,t->layout,t->partition,
                                t->restore_mode,t->restore_offset,(int)t->restore_chunked,
-                               &t->result,t->error)) {t->state=BW_FAILED;return -1;}
+                               t->chip_oob,&t->result,t->error)) {t->state=BW_FAILED;return -1;}
         t->state=BW_READY;return 0;
     }
     if(bw_validate_runtime(t->buffer,t->received,t->layout,&t->result,t->error)) {t->state=BW_FAILED;return -1;}

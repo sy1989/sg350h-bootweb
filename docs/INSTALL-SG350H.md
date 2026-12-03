@@ -37,8 +37,11 @@ python tools/mk_sg350h_img.py            # -> out/bootweb-sg350h.img
 
 - **页/块大小 2 KiB/128 KiB 是硬条件**。镜像格式（uImage 数据长度、UBI PEB=128 KiB、
   分区表偏移）都建立在这个粒度上，换了就不是"同一份镜像"了。
-- **OOB 大小不是硬条件**。写路径走 `mtd->_write_oob` 的 `MTD_OPS_PLACE_OOB`，只给
-  数据页、由驱动自己放 ECC，所以 64 B 和 128 B 的料号都能用同一份代码。
+- **写路径与 OOB 大小无关**：走 `mtd->_write_oob` 的 `MTD_OPS_PLACE_OOB`，只给数据页、
+  由驱动自己放 ECC，所以 64 B 和 128 B 的料号都能用同一份代码。**但 OOB 备份的格式
+  与芯片绑定**：`/api/state.oob_bytes` 上报实时 `mtd_info.oobsize`，页面按它识别
+  整片/单分区 OOB 的 stride，校验层也只接受与之相符的备份——把 64 B spare 的 dump
+  恢复进 128 B 的芯片会整体错页，直接拒绝而不是猜。
 - `struct mtd_info` 的字段偏移是 U-Boot 编译出来的**结构布局**，与驱动无关（`spinand`
   和 `nand_base` 填的是同一张表），所以实测的 0x70 `_erase` / 0x98 `_read_oob` /
   0xa0 `_write_oob` 对两种载体同样有效。
@@ -93,11 +96,11 @@ tftpboot 0x93000000 bootweb-sg350h.img
 # 2. 擦除 others 空闲尾部（不要动 0x4200000..0x4300000 的 tag 与 0x4780000 的 VID 块）
 nand erase 0x4300000 0x400000
 
-# 3. 写入（长度用镜像实际值，mk_sg350h_img.py 会打印，页对齐；当前 0x2e000）
-nand write 0x93000000 0x4300000 0x2e000
+# 3. 写入（长度用镜像实际值，mk_sg350h_img.py 会打印，页对齐；当前 0x30000）
+nand write 0x93000000 0x4300000 0x30000
 
 # 4. 试运行（不改动 bootcmd）
-nand read 0x93000000 0x4300000 0x2e000
+nand read 0x93000000 0x4300000 0x30000
 bootm 0x93000000 serve
 ```
 
@@ -137,7 +140,7 @@ setenv bootcmd 'nand read 0x93000000 0x4300000 0x40000; bootm 0x93000000; zxboot
 saveenv
 ```
 
-- 读取长度故意给到 0x40000（镜像当前 0x2e000，188 KiB，占 2 个 128 KiB 块）：留出后续版本增长的余量，bootcmd 不用跟着改；
+- 读取长度故意给到 0x40000（镜像当前 0x30000，192 KiB，仍占 2 个 128 KiB 块）：留出后续版本增长的余量，bootcmd 不用跟着改；
   `nand_read_skip_bad` 是“凑够长度为止”，多读的部分 bootm 不解析。
 - `; zxboot` 兜底：5 秒窗口内无人访问 `/recover` 即返回，原厂系统照常启动。
 - 只想手动进入时不要改 bootcmd，保留 `bootweb` 变量即可：
@@ -171,9 +174,9 @@ saveenv
 | 镜像 | 构建 | 写窗口 | 用途 |
 |---|---|---|---|
 | `out/bootweb-sg350h.img` | `tools/build.py --zig ... --sg350h --vendor-ram` | 无（全只读） | 评估/只读探针 |
-| `out/bootweb-sg350h-upgrade.img` | 同上 + `--vendor-write` | 仅 0x4300000..0x4700000（bootweb 窗口） | 日常使用，支持网页自升级 |
+| `out/bootweb-sg350h-upgrade.img` | 同上 + `--vendor-write` | bootweb 窗口 + 裸分区恢复（受保护表限制） | 日常使用，支持网页自升级与分区恢复 |
 
-`--vendor-write` 在 SG350H 上只开放 bootweb 窗口（与 F7005 语义不同）；系统分区的写入器仍未实现，`bw_execute()` 对两种 SG350H 布局一律拒绝。擦/写入口来自运行时发现的 `mtd->_erase`(0x70)/`_write_oob`(0xa0)，指针只做了映像范围校验——**首次自升级请接好串口**，万一写 ABI 偏移不符，暂存槽会先失败、运行槽不受影响。
+`--vendor-write` 打开擦/写回调后，SG350H 有两条独立的写路径：**自升级**只碰 0x4300000..0x4700000；**裸分区恢复**（`/api/upload/restore/...`）按分区写，但被 `allowed()` 挡在 U-Boot 代码区（0x0..0x180000）和运行中的 bootweb 窗口之外。整包 `bw_execute()` 对两种 SG350H 布局仍然一律拒绝。擦/写入口来自运行时发现的 `mtd->_erase`(0x70)/`_write_oob`(0xa0)，指针只做了映像范围校验——**首次自升级请接好串口**，万一写 ABI 偏移不符，暂存槽会先失败、运行槽不受影响。
 
 自升级流程（POST /api/upgrade，网页「bootweb 自升级」控件）：
 
@@ -189,9 +192,9 @@ saveenv
 若运行槽写坏（bootm 启动失败停提示符），暂存槽 0x4500000 仍有一份完整镜像：
 
 ```
-nand read 0x93000000 0x4500000 0x2e000
+nand read 0x93000000 0x4500000 0x30000
 nand erase 0x4300000 0x400000
-nand write 0x93000000 0x4300000 0x2e000
+nand write 0x93000000 0x4300000 0x30000
 nand read 0x93000000 0x4300000 0x40000; bootm 0x93000000 serve
 ```
 
