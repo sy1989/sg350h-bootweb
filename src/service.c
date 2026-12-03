@@ -74,6 +74,72 @@ static void env_state(struct server *s,struct output *o) {
     append(o,",\"version_ok\":");append(o,s->env.version_ok?"true":"false");
     append(o,",\"ethaddr\":\"");append(o,s->env.ethaddr);append(o,"\"}");
 }
+/* One SG350H table as the page needs it: name, placement, whether the whole
+ * span is writable, and which erase-block holes are protected (the page greys
+ * those partitions out). Shared by /api/state and /api/layouts so both views
+ * can never disagree about a partition. */
+static void partitions(struct output *o,uint32_t layout) {
+    const struct bw_partition *parts;unsigned pc,j;
+    parts=bw_partitions(layout,&pc);
+    if(!parts) {append(o,"[]");return;}
+    append(o,"[");
+    for(j=0;j<pc;j++) {
+        struct bw_range pr[4];unsigned pn=bw_protected_ranges(layout,pr,4),x,first=1;
+        if(j)append(o,",");
+        append(o,"{\"name\":\"");append(o,parts[j].name);
+        append(o,"\",\"offset\":");number(o,parts[j].offset);
+        append(o,",\"size\":");number(o,parts[j].size);
+        append(o,",\"raw\":");append(o,(parts[j].flags&BW_PART_RAW_ADDR)?"true":"false");
+        append(o,",\"writable\":");
+        append(o,bw_span_writable(layout,parts[j].offset,parts[j].size)?"true":"false");
+        append(o,",\"protected\":[");
+        for(x=0;x<pn;x++) {
+            uint32_t a=pr[x].offset,b=a+pr[x].size;
+            if(b<=parts[j].offset||a>=parts[j].offset+parts[j].size)continue;
+            if(a<parts[j].offset)a=parts[j].offset;
+            if(b>parts[j].offset+parts[j].size)b=parts[j].offset+parts[j].size;
+            if(!first)append(o,",");
+            first=0;
+            append(o,"{\"offset\":");number(o,a-parts[j].offset);
+            append(o,",\"size\":");number(o,b-a);append(o,"}");
+        }
+        append(o,"]}");
+    }
+    append(o,"]");
+}
+/* Dotted-quad of the address the service binds. */
+static char ipv4_address[16];
+static const char *ipv4(void) {
+    unsigned v[4]={BW_IPV4_A,BW_IPV4_B,BW_IPV4_C,BW_IPV4_D},i,n=0;
+    for(i=0;i<4;i++) {
+        unsigned p=1000;
+        if(i)ipv4_address[n++]='.';
+        while(p>1&&v[i]<p)p/=10;
+        while(p) {ipv4_address[n++]=(char)('0'+v[i]/p);v[i]%=p;p/=10;}
+    }
+    ipv4_address[n]=0;return ipv4_address;
+}
+/* Both SG350H tables, so the page can switch between "原厂 14 分区" and
+ * "ZWRT 7 分区" without a second request per poll. Empty on other boards. */
+static void layouts(struct server *s,int fd) {
+    static struct output o;uint32_t t[2];unsigned n=0,i;
+    bw_zero(&o,sizeof(o));
+    if(s->task.layout==BW_LAYOUT_SG350H||s->task.layout==BW_LAYOUT_SG350H_STOCK) {
+        t[n++]=BW_LAYOUT_SG350H_STOCK;t[n++]=BW_LAYOUT_SG350H;
+    }
+    append(&o,"{\"running\":\"");
+    append(&o,s->task.layout==BW_LAYOUT_SG350H?"zwrt":
+             s->task.layout==BW_LAYOUT_SG350H_STOCK?"stock":"");
+    append(&o,"\",\"tables\":[");
+    for(i=0;i<n;i++) {
+        if(i)append(&o,",");
+        append(&o,"{\"id\":\"");append(&o,t[i]==BW_LAYOUT_SG350H?"zwrt":"stock");
+        append(&o,"\",\"partitions\":");partitions(&o,t[i]);append(&o,"}");
+    }
+    append(&o,"]}");
+    if(o.overflow) {const char msg[]="{\"error\":\"layout buffer limit\"}";reply(s,fd,409,"application/json",msg,sizeof(msg)-1);}
+    else reply(s,fd,200,"application/json; charset=utf-8",o.data,o.n);
+}
 static void state(struct server *s,int fd,int code) {
     static const char *states[]={"idle","receiving","validating","ready","queued","writing","success","failed","cancelled"};
     static const char *layouts[]={"d840n-ubi","f7005","sg350h","sg350h-stock"};
@@ -93,7 +159,11 @@ static void state(struct server *s,int fd,int code) {
     append(&o,",\"base\":\"");append(&o,s->task.base);append(&o,"\",\"layout\":\"");append(&o,layouts[s->task.layout]);
     append(&o,"\",\"token\":\"");append(&o,s->task.token);append(&o,"\",\"state\":\"");append(&o,states[s->task.state]);
     append(&o,"\",\"id\":\"");number(&o,s->task.id);append(&o,"\",\"error\":\"");append(&o,s->task.error);
-    append(&o,"\",\"phase\":\"");append(&o,s->phase);append(&o,"\",\"done\":");number(&o,s->done);append(&o,",\"total\":");number(&o,s->total);
+    /* Address actually bound by this build: the page used to print a
+     * hard-coded 192.168.9.x and lied on every other subnet. */
+    append(&o,"\",\"device_ip\":\"");append(&o,ipv4());
+    append(&o,"\",\"device_port\":");number(&o,BW_PORT);
+    append(&o,",\"phase\":\"");append(&o,s->phase);append(&o,"\",\"done\":");number(&o,s->done);append(&o,",\"total\":");number(&o,s->total);
     append(&o,",\"upload_capacity\":");number(&o,(uint32_t)s->p->upload_capacity);
     /* The UBI stream is generated PEB by PEB while writing, so the package is
      * only limited by the upload buffer; the 233 MiB root partition is larger. */
@@ -139,34 +209,7 @@ static void state(struct server *s,int fd,int code) {
      * dump and to compute the file offset of every slice. */
     append(&o,",\"oob_bytes\":");number(&o,s->writer.oob_bytes);
     append(&o,",\"erase_bytes\":");number(&o,BW_ERASE_SIZE);
-    {const struct bw_partition *parts;unsigned pc,j;
-     parts=bw_partitions(s->task.layout,&pc);
-     if(parts) {
-         append(&o,",\"partitions\":[");
-         for(j=0;j<pc;j++) {
-             struct bw_range pr[4];unsigned pn=bw_protected_ranges(s->task.layout,pr,4),x,first=1;
-             if(j)append(&o,",");
-             append(&o,"{\"name\":\"");append(&o,parts[j].name);
-             append(&o,"\",\"offset\":");number(&o,parts[j].offset);
-             append(&o,",\"size\":");number(&o,parts[j].size);
-             append(&o,",\"raw\":");append(&o,(parts[j].flags&BW_PART_RAW_ADDR)?"true":"false");
-             append(&o,",\"writable\":");
-             append(&o,bw_span_writable(s->task.layout,parts[j].offset,parts[j].size)?"true":"false");
-             append(&o,",\"protected\":[");
-             for(x=0;x<pn;x++) {
-                 uint32_t a=pr[x].offset,b=a+pr[x].size;
-                 if(b<=parts[j].offset||a>=parts[j].offset+parts[j].size)continue;
-                 if(a<parts[j].offset)a=parts[j].offset;
-                 if(b>parts[j].offset+parts[j].size)b=parts[j].offset+parts[j].size;
-                 if(!first)append(&o,",");
-                 first=0;
-                 append(&o,"{\"offset\":");number(&o,a-parts[j].offset);
-                 append(&o,",\"size\":");number(&o,b-a);append(&o,"}");
-             }
-             append(&o,"]}");
-         }
-         append(&o,"]");
-     }}
+    append(&o,",\"partitions\":");partitions(&o,s->task.layout);
     env_state(s,&o);
     append(&o,"}");
     if(o.overflow) {const char msg[]="{\"error\":\"status buffer limit\"}";reply(s,fd,409,"application/json",msg,sizeof(msg)-1);}
@@ -182,7 +225,7 @@ static void reject(struct server *s,int fd,const char *msg) {
 static void count_restore_bad(struct server *s) {
     const struct bw_partition *parts;unsigned n,i;uint32_t off,bad=0;
     if(!s->p->nand.is_bad)return;
-    parts=bw_partitions(s->task.layout,&n);
+    parts=bw_partitions(s->task.restore_layout?s->task.restore_layout:s->task.layout,&n);
     if(!parts)return;
     for(i=0;i<n;i++)if(bw_string(parts[i].name,s->task.partition)) {
         for(off=parts[i].offset;off<parts[i].offset+parts[i].size;off+=BW_ERASE_SIZE) {
@@ -247,6 +290,7 @@ static void serve_one(struct server *s,int fast) {
     if(bw_string(r.method,"GET")) {
         if(bw_string(r.path,"/")||bw_string(r.path,"/recover"))reply(s,fd,200,"text/html; charset=utf-8",bw_page,sizeof(bw_page));
         else if(bw_string(r.path,"/api/state")||bw_string(r.path,"/api/env"))state(s,fd,200);
+        else if(bw_string(r.path,"/api/layouts"))layouts(s,fd);
         else reject(s,fd,"GET route not allowed");
         goto close;
     }
@@ -260,7 +304,18 @@ static void serve_one(struct server *s,int fast) {
              * file size, but the SIZE TABLE here is authoritative. */
             const char *name=r.path+sizeof("/api/upload/restore/")-1;
             char pname[16];unsigned j;unsigned count;uint32_t mode=BW_RESTORE_AUTO;
-            uint32_t offset=0;int chunked=0,pad_tail=0;const struct bw_partition *parts;
+            uint32_t offset=0,table=s->task.layout;int chunked=0,pad_tail=0;
+            const struct bw_partition *parts;
+            /* Optional table prefix: /restore/stock/<part>/... or
+             * /restore/zwrt/<part>/.... The page lists both SG350H tables and
+             * lets the operator pick, so the write must be validated against
+             * the table they looked at. Any other combination is refused. */
+            if(bw_equal(name,"stock/",6)) {table=BW_LAYOUT_SG350H_STOCK;name+=6;}
+            else if(bw_equal(name,"zwrt/",5)) {table=BW_LAYOUT_SG350H;name+=5;}
+            if(table!=s->task.layout&&
+               !((table==BW_LAYOUT_SG350H_STOCK||table==BW_LAYOUT_SG350H)&&
+                 (s->task.layout==BW_LAYOUT_SG350H_STOCK||s->task.layout==BW_LAYOUT_SG350H))) {
+                reject(s,fd,"partition table override requires the SG350H layouts");goto close;}
             for(j=0;name[j]&&name[j]!='/'&&j<sizeof(pname)-1;j++)pname[j]=name[j];
             pname[j]=0;
             if(name[j]&&name[j]!='/') {reject(s,fd,"partition name too long");goto close;}
@@ -293,7 +348,7 @@ static void serve_one(struct server *s,int fast) {
             for(j=0;pname[j];j++)
                 if(!((pname[j]>='a'&&pname[j]<='z')||(pname[j]>='0'&&pname[j]<='9')||pname[j]=='_'))
                     {reject(s,fd,"invalid partition name");goto close;}
-            parts=bw_partitions(s->task.layout,&count);
+            parts=bw_partitions(table,&count);
             if(!parts) {reject(s,fd,"raw partition restore requires an SG350H layout");goto close;}
             for(j=0;j<count;j++)if(bw_string(pname,parts[j].name))break;
             if(j==count) {reject(s,fd,"unknown partition name");goto close;}
@@ -310,6 +365,7 @@ static void serve_one(struct server *s,int fast) {
              * this path (the task layout stays the running one). */
             bw_copy(s->task.partition,pname,(unsigned)sizeof(pname));
             s->task.restore=1;s->task.restore_mode=mode;
+            s->task.restore_layout=table==s->task.layout?0:table;
             s->task.restore_offset=offset;s->task.restore_chunked=(uint32_t)chunked;
             s->task.restore_pad_tail=(uint32_t)pad_tail;
             {int z=receive_task(s,fd,r.length);
@@ -341,7 +397,7 @@ static void serve_one(struct server *s,int fast) {
         /* Package uploads must never inherit restore dispatch from a
          * previously parsed restore path. */
         s->task.restore=0;s->task.restore_mode=0;s->task.partition[0]=0;
-        s->task.restore_pad_tail=0;
+        s->task.restore_pad_tail=0;s->task.restore_layout=0;
         {int z=receive_task(s,fd,r.length);
          if(z==1)reject(s,fd,s->task.error);
          if(z)goto close;

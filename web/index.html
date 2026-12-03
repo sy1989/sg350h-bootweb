@@ -5,45 +5,46 @@
 <link rel="stylesheet" href="app.css">
 <div class="top"><h1 id="title">设备轻量恢复</h1><button id="theme" type="button" title="切换亮色/暗色">亮色</button></div>
 <section id="notice" class="warning" role="alert" hidden></section>
-<section><h2>设备信息</h2><pre id="device">正在连接…</pre><small>恢复地址 192.168.9.1 · 电脑静态地址 192.168.9.2 · 链路速率自动协商（100M/1G/2.5G）</small></section>
-<section><h2>1. 上传并校验</h2><p>选择系统 sysupgrade.bin 或 uboot-update.tar。完整上传并通过全部检查之前，不擦除 Flash。</p><p>单包上限：<span id="limit">120 MiB</span>（squashfs 根逐 PEB 流式生成 UBI，不再额外占用缓冲）。</p>
-<div id="targetSel" class="hidden"><label for="target">写入目标（决定按哪套分区表校验包）
-<select id="target"><option value="">跟随设备当前布局</option><option value="stock">原厂固件（14 分区表）</option><option value="zwrt">ZWRT（concat UBI 表）</option></select></label>
-<small>切换目标只改变校验用的分区表；写入器落地前，SG350H 的所有写入都会被明确拒绝。U-Boot 代码区默认锁死，仅 env（bootcmd）窗口可写；需要解锁须自行用 --allow-uboot-write 编译。</small></div>
+<div class="shell" id="shell">
+<aside id="side">
+<h2>分区表</h2>
+<label for="ptable">手动切换（左侧决定下方分区与校验目标）
+<select id="ptable"><option value="">跟随设备当前布局</option></select></label>
+<p id="pnote" class="hint"></p>
+<nav id="pnav" aria-label="分区列表"></nav>
+</aside>
+<main>
+<section><h2>设备信息</h2><pre id="device">正在连接…</pre>
+<small>本页地址 <code id="here">…</code> · 设备恢复地址 <code id="addr">…</code> · 电脑请设为同网段静态地址（如 <code id="pcip">…</code>/24），链路自动协商（100M/1G/2.5G）</small></section>
+<section id="restoreSel" class="hidden"><h2>分区刷写</h2>
+<p class="hint">每行一个分区：选择该分区的备份或固件 → 选模式 → 刷写。灰色分区受保护，点一下卡片、确认危险提示后才可写；受保护块（U-Boot 代码区、运行中的 bootweb 窗口）无论是否解锁都始终拒绝。</p>
+<div id="cards"></div>
+<details id="wholeBox"><summary>整片备份（256 MiB，按分区依次恢复）</summary>
+<input id="rfile" type="file" aria-label="整片备份镜像"><p id="wsum" class="warning"></p>
+<div id="wlist"></div><button id="wrun" disabled>按分区依次恢复</button>
+<small>整片备份在本页按分区切开，每 16 MiB 一片上传（设备只有 24 MiB 缓冲）。按偏移从小到大执行，任一分区失败即停止。</small></details>
+<small>单分区文件：大小=分区 → padbad；更小 → skipbad（紧凑写）；等于「页数×(页大小+芯片 OOB)」→ oob。手动模式仍按大小复检。末尾不是整块的固件（如 0x6ea800 的 FIT）上传前确认一次，带 <code>_pad</code> 后缀才接受：擦除按整块，只写文件覆盖的页，其余自然是 0xFF。dump 仍请整块对齐。<br>
+OOB 大小属于 NAND 芯片（并口常见 64 B，SPI-NAND 128 B），本页取设备上报的几何，只接受与当前芯片一致的 stride。OOB 备份里的 spare 只在前两字节非 0xFF 时作坏块标记；原厂备份工具不支持 <code>--bb=dumpall</code>，这类备份的 spare 恒为 0xFF，坏块一律由设备开机扫描的坏块表与擦写失败决定。<br>
+坏块只损失自己那 128 KiB：padbad 遇到镜像为 0xFF 的坏块就原位跳过并计数，有真实数据才在擦除前失败。skipbad 数据顺延到后面的好块，好块用尽就停在分区末尾、绝不写进下一个分区。紧凑备份不能切片。<br>
+恢复 boot 会连 env 一起还原（bootcmd 回到备份时的样子）；bootweb 自身所在的 others 窗口受保护，不会被擦。</small>
+</section>
+<section><h2>1. 上传并校验更新包</h2><p>选择系统 sysupgrade.bin 或 uboot-update.tar。完整上传并通过全部检查之前，不擦除 Flash。</p><p>单包上限：<span id="limit">120 MiB</span>。</p>
 <input id="file" type="file" accept=".bin,.tar,.img,.ubi,.itb" aria-label="更新包"><br>
 <button id="upload" disabled>上传并校验</button><button id="cancel" disabled>清除未执行任务</button>
-<div id="restoreSel" class="hidden">
-<input id="rfile" type="file" aria-label="分区或整片备份镜像"><br>
-<div id="single">
-<label for="part">单分区恢复（分区备份镜像，如 mtd1_boot.bin）<select id="part"></select></label>
-<label for="rmode">恢复模式（按文件大小自动判别，可手动改）
-<select id="rmode"><option value="">自动判别</option><option value="padbad">padbad（坏块原位补齐，绝对偏移写入）</option><option value="skipbad">skipbad（坏块跳过，紧凑写入）</option><option value="oob">oob（带 OOB 的整片备份，逐页 2K+OOB）</option></select></label>
-<div id="rdetect"></div>
-<button id="rupload" disabled>上传恢复镜像</button>
-</div>
-<div id="whole" class="hidden">
-<p id="wsum" class="warning"></p>
-<div id="wlist"></div>
-<button id="wrun" disabled>按分区依次恢复</button>
-</div>
-<small>整片备份（256 MiB pad dump，或页数×(2 KiB+OOB) 的 pad+OOB dump）在本页按分区切开，每 16 MiB 一片上传（设备只有 24 MiB 缓冲）。每个分区单独恢复，受保护的分区（U-Boot 代码区、运行中的 bootweb 窗口）自动跳过；按偏移从小到大执行，任一分区失败即停止。<br>
-OOB 大小属于 NAND 芯片（并口常见 64 字节，SPI-NAND 128 字节），本页从设备上报的 mtd 几何读取，只接受与当前芯片一致的 stride。<br>
-单分区文件：大小=分区 → padbad；更小且按 128 KiB 对齐 → skipbad；等于「页数×(页大小+芯片 OOB)」→ oob（只取 spare 开头两字节的坏块标记，不回写；<code>--bb=padbad</code> 的备份这里是 0xFF，全靠设备坏块表）。手动模式仍按大小复检。格式必须一致：padbad 当 skipbad 写会多插一个 0xFF 空块，后面全错位。末尾不是整块的固件（如 0x6ea800 的 FIT）不会直接拒绝：擦除按整块，只写文件覆盖的页，其余自然是 0xFF。上传前确认一次，带 <code>_pad</code> 后缀才接受；dump 仍请整块对齐——非对齐的 dump 多半被截断，补 0xFF 会抹掉最后一块。标「固定偏移」的分区（boot/others/tags/vid）只接受 padbad；kernel0/kernel1 由 U-Boot <code>nand read</code> 按好块顺序读（实测：原厂 kernel1 的 FIT 比容器长 128 KiB，就是跳过一个坏块），skipbad 正好拼回来。<br>
-坏块只损失自己那 128 KiB：padbad 遇到镜像为 0xFF 的坏块就原位跳过并计数，有真实数据才在擦除前失败。skipbad 是紧凑写：分区又出现新坏块时数据顺延到后面的好块，好块用尽就停在分区末尾、绝不写进下一个分区，未写入的尾部记入日志（原本 0xFF 填充则无影响）。紧凑备份不能切片，超过单包上限时请用整片或 padbad。<br>
-恢复 boot 会连 env 一起还原：bootcmd 回到备份时的样子（原厂 dump 是指向 kernel0 的，bootweb 不再自动启动；它自己在 others 的窗口受保护，不会被擦）。</small>
-</div>
-<div id="upgSel" class="hidden"><label for="upgfile">bootweb 自升级（.img）</label><input id="upgfile" type="file" accept=".img,.bin"><br>
-<button id="upgrade" disabled>升级 bootweb</button>
-<small>流程：校验 uImage 头/数据 CRC → 新镜像写入 0x4500000 暂存槽并回读校验 → 通过后才重写运行槽 0x4300000 → 暂存副本保留作为 TTL 救砖回退。失败请按 docs/INSTALL-SG350H.md 恢复。</small></div>
 <label for="up">上传进度</label><progress id="up" max="100" value="0"></progress><div id="uploadText"></div></section>
 <section><h2>2. 校验结果与确认</h2><pre id="summary">尚未上传</pre>
 <div id="confirmation" class="hidden"><p class="warning">U-Boot 更新中断电可能无法开机，需要前级串口救援。本工具不承诺自动回滚。请保持供电和网线连接。</p>
 <label>输入 <span id="boardName">设备型号</span> 确认板型 <input id="board" type="text" autocomplete="off" spellcheck="false"></label>
 <label><input id="agree" type="checkbox">我已阅读校验结果，确认本次更新，并已准备串口救援。</label>
 <button id="confirm" class="danger" disabled>确认写入</button></div></section>
-<section><h2>3. 进度与日志</h2><p id="status">等待设备</p><progress id="progress" max="100" value="0"></progress><pre id="logs" aria-live="polite"></pre>
+<section id="upgSec" class="hidden"><h2>3. bootweb 自升级</h2><div id="upgSel"><label for="upgfile">bootweb 镜像（.img）</label><input id="upgfile" type="file" accept=".img,.bin"><br>
+<button id="upgrade" disabled>升级 bootweb</button>
+<small>校验 uImage 头/数据 CRC → 写 0x4500000 暂存槽并回读 → 通过后才重写 0x4300000，暂存副本留作 TTL 回退。失败请按 docs/INSTALL-SG350H.md 恢复。</small></div></section>
+<section><h2>4. 进度与日志</h2><p id="status">等待设备</p><progress id="progress" max="100" value="0"></progress><pre id="logs" aria-live="polite"></pre>
 <small>浏览器断连不会自动重试刷写。重新打开本页只查询现有任务；写入后仍需重启验证。</small><br>
 <button id="boot" disabled>启动已安装系统</button><button id="reboot" disabled>重启</button></section>
+</main>
+</div>
 <script src="core.js"></script>
 <script src="app.js"></script>
 </html>

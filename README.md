@@ -10,7 +10,7 @@
 
 | 部分 | 当前状态 |
 | --- | --- |
-| 单文件 HTML | 构建时把 `web/` 的 HTML/CSS/JS 折成一个文档，小于 32 KiB，无框架、CDN、外部字体或外部资源 |
+| 单文件 HTML | 构建时把 `web/` 的 HTML/CSS/JS 折成一个文档，小于 40 KiB（原 32 KiB 预算在分区卡片 UI 后放宽），无框架、CDN、外部字体或外部资源 |
 | 校验核心、任务状态机、擦写引擎 | 可编译；仅在电脑内存 NAND 模型上验证 |
 | 原生 HTTP 服务 | 已用同一份 C 代码测试上传、确认、断连与写入期间的状态查询 |
 | TCP 网络栈 | 实际 lwIP 代码通过内存以太网测试；没有测试设备 DMA/网口 |
@@ -100,7 +100,7 @@ SG350H 的入口分两种（`--probe-ms`，默认 5000）：
 
 现在有四张分区表：`d840n-ubi`（D840N V13 现役：boot 2M、bootweb 1M、kernel 16M、dtb 1M、ubi 236M，无 factory；5 个业务分区 + 只读 env 节点）、`f7005`（F7005MV3：u-boot 3M、others 2M（尾部 256K 放 bootweb）、parameter tags 2M、kernel 16M、ubi 233M；5 个业务分区，whole flash 视图可选，DTB 由 FIT 携带、仅校验）和 `sg350h`（SG350H/ZWRT：boot 2M、ubiconcat0 32M、kernel1 32M、others 6M、parameter tags 4M、ubiconcat1 179M、GN25L95_datas 1M；7 个分区，无 mtd alias、`/chosen` 不带 bootargs，ubi0 是 ubiconcat0+ubiconcat1 的 concat 共 211 MiB）、`sg350h-stock`（SG350H 原厂 14 分区：boot 2M、kernel0 32M、kernel1 32M、others 6M、parameter tags 4M、usercfg 8M、middleware 4M、wlan 4M、phoneapp0/1 各 2M、osgi0/osgi1 各 30M、plugin_data 99M、GN25L95_datas 1M；表值取自原厂 env 的 mtdparts 并与 kernel0 DTB 的 `/part@256` 逐项对齐，根 compatible 为 `zte,133`，128 MiB SKU 的 `/part@128` 兄弟表不校验）。F7005 的 bootweb 链接在 `0x93000000`，上传缓冲 120 MiB；UBI 改为逐 PEB 流式生成，整包上限约 120 MiB。两边 root 镜像成员统一为 `rootfs.ubi`，同时接受官方 `sysupgrade.bin` 里的 `root` 成员（无需重打包）：root 是裸 squashfs 时，设备端按 libubigen 格式现场生成 UBI（`rootfs` 静态卷 + 空 `rootfs_data` 动态卷，首启格式化）；root 已是 `UBI#` 时原样写入。D840N 的 `current240`/`native241`/`recovery237`/`factory217` 历史表已删除；仍在使用旧表的设备必须先用当前表整机重刷。真实设备布局由 NAND 内容决定，不能通过网页或 `--layout` 开关改变。
 
-`sg350h` 与 `sg350h-stock` 的**整包写入**目前只做识别与校验（裸分区恢复是独立路径，见下节）：`sg350h-stock` 的 FDT 门禁按 `whole` reg 大小在 256 MiB 表上选择并逐项核对 15 个节点，`bw_validate()` 在门禁通过后明确拒绝（14 分区恢复写入器未实现）、`bw_execute()` 直接返回 `SG350H vendor layout is validation-only`。两套表物理上互为覆盖（原厂 kernel0 正是 ubiconcat0，原厂 usercfg..plugin_data 正是 ubiconcat1），写入策略（两套 SG350H 布局统一，2026-12-03 修订）：U-Boot 代码区 0x0..0x180000 默认**锁定**（env 0x180000..0x200000 保持可写，改 bootcmd 是写 boot 分区的主要用途），others 内 bootweb 自身所在的 0x4300000..0x4700000 恒为保护窗口；其余分区可由写版固件的裸分区恢复写入。确需重写引导链的人可用 `--allow-uboot-write` 自行编译解锁。已用本机 kernel0 备份中全部 6 个原厂 DTB 实测：6 个均通过 `sg350h-stock` 门禁并被拒绝在写入器，ZWRT 的 `sg350h-inner.dtb` 在 `sg350h` 下通过、在 `sg350h-stock` 下报 `wrong FDT board`。注意原厂 kernel0 的 FIT 内嵌 6 个 flat_dt，而包级 DTB 提取只接受单个 flat_dt，原厂整机 FIT 尚不能直接作为包成员（后续恢复包格式会显式携带选定 DTB）。`sg350h` 的 7 分区 FDT 门禁（两套控制器视图与 `/ubi-concat` 都会逐项核对）、包结构与容量（kernel1 ≤ 32 MiB、root ≤ 211 MiB）均生效，root 要跨 ubiconcat0/ubiconcat1 两段物理区按 PEB 重放，写入器尚未实现，任何包都不可能走到擦除。该布局的 env 是 0x180000 起 512 KiB 单副本（CRC 覆盖整块、无 envver），既不是 D840N 的 128 KiB 块也不能用它的模板修复，service 只报"未知"。构建：`tools/build.py --sg350h --vendor-ram` 产出真实设备镜像（运行时发现路线 + BTL 指纹门禁 + 运行时 stock/ZWRT 布局识别，全部写入 fail-closed），`tools/mk_sg350h_img.py` 打包 uImage，首次刷入经原厂 U-Boot 控制台完成，步骤见 `docs/INSTALL-SG350H.md`。页面提供「写入目标」切换（`/api/upload/stock`、`/api/upload/zwrt`），同一份包可分别按两套分区表校验；加 `--vendor-write` 构建（`out/bootweb-sg350h-upgrade.img`）即开放写路径——bootweb 自升级窗口与裸分区恢复（受同一张保护区表限制，整包 `bw_execute()` 仍拒绝）：`/api/upgrade` 校验 uImage → 写 0x4500000 暂存槽回读校验 → 重写运行槽 0x4300000，暂存副本保留作 TTL 救砖回退；`--sg350h-base <SHA256>` 覆盖 0x0..0x20000 BTL 指纹（默认取本机实测值）。
+`sg350h` 与 `sg350h-stock` 的**整包写入**目前只做识别与校验（裸分区恢复是独立路径，见下节）：`sg350h-stock` 的 FDT 门禁按 `whole` reg 大小在 256 MiB 表上选择并逐项核对 15 个节点，`bw_validate()` 在门禁通过后明确拒绝（14 分区恢复写入器未实现）、`bw_execute()` 直接返回 `SG350H vendor layout is validation-only`。两套表物理上互为覆盖（原厂 kernel0 正是 ubiconcat0，原厂 usercfg..plugin_data 正是 ubiconcat1），写入策略（两套 SG350H 布局统一，2026-12-03 修订）：U-Boot 代码区 0x0..0x180000 默认**锁定**（env 0x180000..0x200000 保持可写，改 bootcmd 是写 boot 分区的主要用途），others 内 bootweb 自身所在的 0x4300000..0x4700000 恒为保护窗口；其余分区可由写版固件的裸分区恢复写入。确需重写引导链的人可用 `--allow-uboot-write` 自行编译解锁。已用本机 kernel0 备份中全部 6 个原厂 DTB 实测：6 个均通过 `sg350h-stock` 门禁并被拒绝在写入器，ZWRT 的 `sg350h-inner.dtb` 在 `sg350h` 下通过、在 `sg350h-stock` 下报 `wrong FDT board`。注意原厂 kernel0 的 FIT 内嵌 6 个 flat_dt，而包级 DTB 提取只接受单个 flat_dt，原厂整机 FIT 尚不能直接作为包成员（后续恢复包格式会显式携带选定 DTB）。`sg350h` 的 7 分区 FDT 门禁（两套控制器视图与 `/ubi-concat` 都会逐项核对）、包结构与容量（kernel1 ≤ 32 MiB、root ≤ 211 MiB）均生效，root 要跨 ubiconcat0/ubiconcat1 两段物理区按 PEB 重放，写入器尚未实现，任何包都不可能走到擦除。该布局的 env 是 0x180000 起 512 KiB 单副本（CRC 覆盖整块、无 envver），既不是 D840N 的 128 KiB 块也不能用它的模板修复，service 只报"未知"。构建：`tools/build.py --sg350h --vendor-ram` 产出真实设备镜像（运行时发现路线 + BTL 指纹门禁 + 运行时 stock/ZWRT 布局识别，全部写入 fail-closed），`tools/mk_sg350h_img.py` 打包 uImage，首次刷入经原厂 U-Boot 控制台完成，步骤见 `docs/INSTALL-SG350H.md`。页面左栏可在原厂 14 分区表与 ZWRT 7 分区表之间手动切换（`GET /api/layouts` 一次取回两张表），同一份包也可分别按两套表校验（`/api/upload/stock`、`/api/upload/zwrt`）；加 `--vendor-write` 构建（`out/bootweb-sg350h-upgrade.img`）即开放写路径——bootweb 自升级窗口与裸分区恢复（受同一张保护区表限制，整包 `bw_execute()` 仍拒绝）：`/api/upgrade` 校验 uImage → 写 0x4500000 暂存槽回读校验 → 重写运行槽 0x4300000，暂存副本保留作 TTL 救砖回退；`--sg350h-base <SHA256>` 覆盖 0x0..0x20000 BTL 指纹（默认取本机实测值）。
 
 NAND 载体有两种（2026-12-03）：SPI-NAND（`spi-nand0`，2 KiB 页 / 128 KiB 块，128 B OOB）
 与并行 NAND（`nand0`，同页块粒度，64 B 或 128 B OOB）。运行时发现按"页/块 = 2 KiB/128 KiB +
@@ -201,11 +201,17 @@ boot / others / tags / vid 一个坏块都没有，「固定偏移读的分区�
 
 **内核槽是紧凑写的**——这次有实测证据，不再只是推断：dump 里的 kernel1 是「480 B ZTE 头 + FIT」，FIT 头 `totalsize=0x1635ba7`、容器 0x1635d87，而内容一直写到 0x1655d87 才结束，差值正好 `0x20000`：写的时候跳过了 446 号块、后面的内容前移 128 KiB。读的时候也必须跳（否则 FIT 中间会多出 128 KiB 空洞、hash 必然过不了），这正是 skipbad 的语义，也是 kernel0/kernel1 两种模式都收的依据。
 
-**`--bb=padbad` 的 OOB 备份里没有坏块名册**：`full_flash_mtd0_oob_padbad.bin` 由 `nanddump --oob --bb=padbad` 生成，padbad 遇到坏块直接吐 0xFF，连 spare 都不读——逐页扫 131072 页，spare[0] 与 spare[1] 的非 0xFF 计数都是 **0**（好块坏块一样）。更直接的证据：坏块 446 与一块擦干净的好块（1538）**64 页 × 2112 字节逐字节完全相同**。所以「整块全 0xFF 就是坏块」在这份 dump 上不成立——它和「从没写过的空块」无法区分，真正拦住 446/1536/1537 的只能是设备开机时自己扫出来的坏块表（两者取并集）。要拿到真名册得用 `MODE=dumpbad`（`--bb=dumpall`）重 dump：那时坏块首页的 spare[0..1] 会是 `0000`，而不是 FF。用这份 OOB 备份恢复 kernel1 实测结果与 padbad dump 逐字节相同、同样跳过 1 个块。
+**`--bb=padbad` 的 OOB 备份里没有坏块名册**：`full_flash_mtd0_oob_padbad.bin` 由 `nanddump --oob --bb=padbad` 生成，padbad 遇到坏块直接吐 0xFF，连 spare 都不读——逐页扫 131072 页，spare[0] 与 spare[1] 的非 0xFF 计数都是 **0**（好块坏块一样）。更直接的证据：坏块 446 与一块擦干净的好块（1538）**64 页 × 2112 字节逐字节完全相同**。所以「整块全 0xFF 就是坏块」在这份 dump 上不成立——它和「从没写过的空块」无法区分，真正拦住 446/1536/1537 的只能是设备开机时自己扫出来的坏块表（两者取并集）。原厂备份工具**不支持 dumpall**（现场确认），所以拿不到真名册：这份 OOB 备份的 spare[0..1] 只能按好块读，坏块由设备开机扫描的坏块表决定；遇到真坏块时擦/写失败会计入 `restore.skipped`，只损失该块，不波及相邻块。用这份 OOB 备份恢复 kernel1 实测结果与 padbad dump 逐字节相同、同样跳过 1 个块。
 
 **spare 布局**（同一次测量，判坏块用）：`0..1` 出厂坏块标记（好块 0xFFFF）、`2..33` 32 B ECC（4×8，step=512/strength=4）、`34..63` 空闲。所以看前两个字节，任一非 0xFF 即按坏块跳过。
 
 **恢复 `boot` 会连 `env` 一起还原**：boot 唯一可写的尾巴 512 KiB 就是 env。原厂 dump 的 bootcmd 指向 `kernel0`，恢复后 bootweb 不再自动启动（它自己在 `others` 的窗口是受保护的，不会被擦掉），要重新写入 bootcmd 或从串口进入。
+
+#### 分区卡片：逐分区上传、模式、刷写与解锁（2026-12-03）
+
+页面左栏是分区表切换（跟随设备 / 原厂 14 分区 / ZWRT 7 分区）和分区索引，右栏每个分区一张卡片：名称、容量、物理偏移、是否固定偏移、该分区的镜像选择、恢复模式与刷写按钮。镜像大小判别在卡片内即时显示（`fileKind()`），上传前先确认补齐，再按同一套 URL 提交；`/api/state.partitions` 仍用于整片备份的切片，卡片数据来自 `/api/layouts`。
+
+受保护分区（`boot` 含 U-Boot 代码区、`others` 含运行中的 bootweb 窗口、`tags`/`vid` 为按固定偏移读的每机数据）默认灰显，点击卡片弹出危险提示，确认后才在本页会话内解锁；解锁只放行“其余块”，保护区内的块仍由设备端 `allowed()` 拒绝。跨表写入用表名前缀：`/api/upload/restore/<stock|zwrt>/<分区>/<模式>[/<偏移>]`，服务端按该表校验并按该表的偏移执行（两张表物理重叠、保护区相同，只允许这两种组合）。
 
 #### 整片 dump：页面切片、逐分区恢复（2026-12-03）
 

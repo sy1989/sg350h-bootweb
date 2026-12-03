@@ -10,7 +10,11 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 WEB = ROOT / "web"
-LIMIT = 32768
+# The page ships as a byte array inside the recovery image, so this is an image
+# budget, not an HTTP limit. It was 32 KiB until the per-partition restore UI
+# (cards, table switch, unlock gate) needed room; 40 KiB still leaves the
+# SG350H image in its two erase blocks (0x40000) with headroom.
+LIMIT = 40960
 
 LINK = '<link rel="stylesheet" href="app.css">'
 SCRIPTS = ('<script src="core.js"></script>', '<script src="app.js"></script>')

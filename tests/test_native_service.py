@@ -520,6 +520,10 @@ class SG350HRestoreServiceTests(unittest.TestCase):
         self.assertEqual(body["page_bytes"], 0x800)
         self.assertEqual(body["erase_bytes"], 0x20000)
         self.assertEqual(body["oob_bytes"], 64, "the page needs the chip's spare size")
+        # The page prints the address it was actually reached at, not a
+        # hard-coded 192.168.9.x that was wrong for every other build.
+        self.assertEqual(body["device_ip"], "192.168.1.2")
+        self.assertEqual(body["device_port"], 80)
         env = next(p for p in body["partitions"] if p["name"] == "env")
         self.assertEqual((env["offset"], env["size"], env["writable"]), (0x180000, 0x80000, True))
         boot = next(p for p in body["partitions"] if p["name"] == "boot")
@@ -527,6 +531,82 @@ class SG350HRestoreServiceTests(unittest.TestCase):
         self.assertEqual(boot["protected"], [{"offset": 0, "size": 0x180000}])
         others = next(p for p in body["partitions"] if p["name"] == "others")
         self.assertEqual(others["protected"], [{"offset": 0x100000, "size": 0x400000}])
+
+    def test_layouts_lists_both_sg350h_tables(self):
+        """The left column switches 原厂 / ZWRT without a page reload, so the
+        device must publish both tables and say which one it is running."""
+        transport = self.transport()
+        transport.add("GET", "/api/layouts")
+        self.assertEqual(transport.run(), 0)
+        body = transport.responses[0]["body"]
+        self.assertEqual(body["running"], "zwrt")
+        ids = [t["id"] for t in body["tables"]]
+        self.assertEqual(ids, ["stock", "zwrt"])
+        stock, zwrt = body["tables"]
+        self.assertEqual(len(stock["partitions"]), 15)
+        self.assertEqual(len(zwrt["partitions"]), 8)
+        self.assertEqual(stock["partitions"][2]["name"], "kernel0")
+        self.assertEqual(zwrt["partitions"][2]["name"], "ubiconcat0")
+        # Both views must agree about what is protected.
+        for table in body["tables"]:
+            boot = next(p for p in table["partitions"] if p["name"] == "boot")
+            self.assertFalse(boot["writable"])
+            self.assertEqual(boot["protected"], [{"offset": 0, "size": 0x180000}])
+        # A non-SG350H build has nothing to switch.
+        main = C.CDLL(str(ROOT / ".build" / ("bootweb-service-test" + (
+            ".dll" if sys.platform == "win32" else ".so"))))
+        main.bw_test_build.restype = C.c_int
+        main.bw_test_build()
+        main.bw_serve.argtypes, main.bw_serve.restype = [C.POINTER(Platform)], C.c_int
+        transport = MemoryHTTP(main)
+        transport.add("GET", "/api/layouts")
+        self.assertEqual(transport.run(), 0)
+        self.assertEqual(transport.responses[0]["body"]["tables"], [])
+
+    def test_restore_table_prefix_uses_the_selected_table(self):
+        """A ZWRT unit may still restore a stock-named partition: the URL names
+        the table, validation and the write both follow it."""
+        image = b"\x5a" * 0x200000          # stock phoneapp0 is exactly 2 MiB
+        digest = hashlib.sha256(image).hexdigest()
+        transport = self.transport()
+        # "complete" is reported while the task still reads WRITING; queue a
+        # second poll so one is served after bw_task_run() returns.
+        seen = []
+        transport.on_progress = lambda phase, done, total: (
+            seen.append(1) or (transport.add("GET", "/api/state"),
+                               transport.add("GET", "/api/state"))
+            if phase == "complete" and not seen else None)
+        transport.add("POST", "/api/upload/restore/stock/phoneapp0/padbad", image)
+        transport.add("GET", "/api/state")
+        transport.add("POST", "/api/confirm", "1\n" + digest + "\n")
+        self.assertEqual(transport.run(), 0)
+        r = transport.responses
+        self.assertEqual(r[0]["status"], 200)
+        self.assertEqual(r[1]["body"]["restore"]["partition"], "phoneapp0")
+        self.assertEqual(r[2]["status"], 202)
+        self.assertEqual(r[-1]["body"]["state"], "success")
+        self.assertEqual(transport.nand.read(0x5c00000, 0x200000), image,
+                         "phoneapp0 must land at its stock offset")
+        # The same name does not exist in the ZWRT table.
+        transport = self.transport()
+        transport.add("POST", "/api/upload/restore/zwrt/phoneapp0/padbad", image)
+        self.assertEqual(transport.run(), 0)
+        self.assertEqual(transport.responses[0]["status"], 409)
+        self.assertIn("unknown partition name", transport.responses[0]["body"]["error"])
+        self.assertEqual(transport.nand.events, [])
+
+    def test_restore_table_prefix_refused_on_other_boards(self):
+        main = C.CDLL(str(ROOT / ".build" / ("bootweb-service-test" + (
+            ".dll" if sys.platform == "win32" else ".so"))))
+        main.bw_test_build.restype = C.c_int
+        main.bw_test_build()
+        main.bw_serve.argtypes, main.bw_serve.restype = [C.POINTER(Platform)], C.c_int
+        transport = MemoryHTTP(main)
+        transport.add("POST", "/api/upload/restore/stock/boot/padbad", b"\x11" * 0x20000)
+        self.assertEqual(transport.run(), 0)
+        self.assertEqual(transport.responses[0]["status"], 409)
+        self.assertIn("partition table override requires the SG350H layouts",
+                      transport.responses[0]["body"]["error"])
 
     def test_env_restore_roundtrip_with_confirm_flow(self):
         es = 0x20000

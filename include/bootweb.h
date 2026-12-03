@@ -492,6 +492,11 @@ struct bw_task {
      * from the "_pad" mode suffix; validation refuses an unaligned image
      * without it. */
     uint32_t restore_offset, restore_chunked, restore_pad_tail;
+    /* Partition table this restore was posted against. 0 = the running layout.
+     * The two SG350H tables overlap physically and share the same protected
+     * ranges, so an operator may restore a stock-named partition on a ZWRT
+     * unit (or the reverse); only those two ids are accepted as an override. */
+    uint32_t restore_layout;
     /* Spare bytes per page of the part in the socket, copied from the port at
      * init. An OOB upload must use this stride; 0 keeps the 64/128 probe. */
     uint32_t chip_oob;
@@ -519,10 +524,12 @@ BW_API int bw_task_run(struct bw_task *, const struct bw_port *, void *, size_t)
 /* Header-only HTTP parser. Body bytes are fed separately, never interpreted as
  * headers. No chunked bodies, multipart, pipelining or keep-alive are accepted. */
 struct bw_request {
-    /* path holds "/api/upload/restore/<partition>/<mode>/<offset>", the longest
-     * route (47 chars today): keep real headroom so a longer partition name
-     * cannot silently truncate into a path-level reject. */
-    char method[8], path[64], token[65];
+    /* path holds "/api/upload/restore/[<table>/]<partition>/<mode>/<offset>",
+     * the longest route: with an optional table prefix, a 15-byte name, the
+     * "_pad" mode suffix and a 9-digit offset it reaches 62 characters. 96
+     * keeps headroom so a longer name cannot silently truncate into a
+     * path-level reject. */
+    char method[8], path[96], token[65];
     char host[64], origin[96];
     uint64_t length;
 };

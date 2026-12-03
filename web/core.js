@@ -130,7 +130,7 @@
     for (const oob of spares(g))
       if (size === pages * (page + oob))
         return {ok: true, mode: 'oob', oob: oob, stride: page + oob, pad: 0,
-                note: head + '逐页 ' + page + '+' + oob + '：oob（OOB 只作坏块名册，超过单包上限自动切片）'};
+                note: head + '逐页 ' + page + '+' + oob + '：oob（spare 仅前两字节作坏块标记；原厂备份不支持 dumpall，通常全 0xFF，超过单包上限自动切片）'};
     return {ok: false, mode: '', pad: 0,
             note: head + '更大但不是本芯片的整片 OOB（页数×(' + page + '+' +
                   spares(g).join('/') + ')），也不是整片 dump：服务端会拒绝'};

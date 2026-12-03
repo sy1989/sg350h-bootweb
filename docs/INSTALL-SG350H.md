@@ -20,7 +20,10 @@ python tools/mk_sg350h_img.py            # -> out/bootweb-sg350h.img
   BTL 块 0x0..0x20000 的 SHA256 必须等于实测指纹
   `2ddcc300c1116a019e66a3cff88c836002dd6c26ed37f11cd2b26607c3656b39`，不匹配则拒绝启动服务。
 - 运行时自动识别当前布局：读 0x200000 首页，`UBI#` → ZWRT（layout 2），否则原厂（layout 3）。
-  页面上也可以用「写入目标」切换校验表（/api/upload/stock、/api/upload/zwrt）。
+  页面左栏可手动切换原厂 14 分区表与 ZWRT 7 分区表（`GET /api/layouts` 返回两张表，
+  卡片按所选表列出每个分区的信息、镜像、模式与刷写按钮）；受保护的 boot/others/tags/vid
+  默认灰显，点卡片确认危险提示后才解锁。跨表恢复的 URL 带表名：
+  `/api/upload/restore/<stock|zwrt>/<分区>/<模式>[/<偏移>]`。
 - **所有写入 fail-closed**：本版没有 SG350H 写入器，erase/write 恒 -1；
   保护区策略见下。
 

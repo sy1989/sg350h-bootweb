@@ -1002,7 +1002,7 @@ class HttpTests(unittest.TestCase):
             try:
                 code, page = request("GET", "/")
                 self.assertEqual(code, 200)
-                self.assertLessEqual(len(page), 32768)
+                self.assertLessEqual(len(page), 40960)
                 code, data = request("GET", "/api/state")
                 state = json.loads(data)
                 self.assertFalse(state["can_confirm"])
@@ -1134,7 +1134,7 @@ class SourceTests(unittest.TestCase):
         sys.path.insert(0, str(ROOT / "tools"))
         import page as page_build
         page = page_build.render()
-        self.assertLessEqual(len(page), 32768)
+        self.assertLessEqual(len(page), page_build.LIMIT)
         for bad in (b"cdn.", b"<script src=", b"@import", b"eval(", b"innerHTML", b"/api/cmd", b"/api/exec"):
             self.assertNotIn(bad, page)
         self.assertIn("return -1;", (ROOT / "adapter/vendor_unverified.c").read_text())

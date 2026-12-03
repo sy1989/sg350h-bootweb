@@ -53,7 +53,7 @@ class Task(C.Structure):
     _fields_ = [("state", C.c_uint32), ("layout", C.c_uint32),
                 ("restore", C.c_uint32), ("restore_mode", C.c_uint32),
                 ("restore_offset", C.c_uint32), ("restore_chunked", C.c_uint32),
-                ("restore_pad_tail", C.c_uint32),
+                ("restore_pad_tail", C.c_uint32), ("restore_layout", C.c_uint32),
                 ("chip_oob", C.c_uint32), ("partition", C.c_char * 16),
                 ("id", C.c_uint64),
                 ("expected", C.c_size_t), ("received", C.c_size_t), ("capacity", C.c_size_t),
@@ -62,7 +62,7 @@ class Task(C.Structure):
 
 
 class Request(C.Structure):
-    _fields_ = [("method", C.c_char * 8), ("path", C.c_char * 64),
+    _fields_ = [("method", C.c_char * 8), ("path", C.c_char * 96),
                 ("token", C.c_char * 65), ("host", C.c_char * 64),
                 ("origin", C.c_char * 96), ("length", C.c_uint64)]
 
