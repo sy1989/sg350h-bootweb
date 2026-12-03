@@ -345,7 +345,7 @@ if(changed&&v.restore){
  warnTruncated(r.partition,r);}
 buttons();
 /* Last, so it wins over the availability hint buttons() just wrote. */
-if(/^upgrade/.test(v.phase))$('upgNote').textContent=v.phase==='upgrade'?'写入中 '+pctOf(v)+'%（请勿断电）':v.phase==='upgrade-done'?'已写入并回读校验':'写入失败';
+if(/^upgrade/.test(v.phase))$('upgNote').textContent=v.phase==='upgrade'?'写入中 '+pctOf(v)+'%（请勿断电）':v.phase==='upgrade-done'?'已写入并回读校验':/good blocks/.test(v.error||'')?'好块不够：换一个更靠前的地址，或换更小的镜像':'写入失败';
 if(/^ubi/.test(v.phase))$('ubiNote').textContent=v.phase==='ubi'?'重建中 '+pctOf(v)+'%（请勿断电）':v.phase==='ubi-done'?'重建完成':'重建失败';}
 async function refresh(){if(polling)return;polling=true;try{const r=await fetch('/api/state',{cache:'no-store'});if(!r.ok)throw Error('HTTP '+r.status);render(await r.json());}catch(e){const writing=state&&state.state==='writing';$('notice').textContent=writing?'擦写进行中，连接暂时不可用（请勿断电，页面会自动重连）':'连接中断：'+e.message+'。不会自动重试写入';$('notice').hidden=false;$('upload').disabled=$('confirm').disabled=$('reboot').disabled=true;}finally{polling=false;}}
 /* Advanced upgrade target: 128 KiB aligned, whole image must fit inside the
@@ -365,12 +365,16 @@ function upgradeTarget(){
  const max=upgMaxAddr();if(max===null)return {error:'请先选择 bootweb 镜像，才能确定可写地址上限'};
  const text=($('upgAddr').value||'').trim();
  if(!/^0x[0-9a-fA-F]+$/.test(text))return {error:'地址要写成 0x 开头的十六进制'};
- const addr=Number.parseInt(text,16);
- if(!Number.isFinite(addr)||addr<UPG_START||addr>max)return {error:'地址须在 '+hex(UPG_START)+'~'+hex(max)+' 之间（按所选镜像大小计算）'};
- if(addr%UPG_BLOCK)return {error:'地址须按 128 KiB（0x20000）对齐'};
+ let addr=Number.parseInt(text,16);
+ if(!Number.isFinite(addr))return {error:'地址要写成 0x 开头的十六进制'};
+ addr-=addr%UPG_BLOCK;   /* 未对齐时向下贴到 128 KiB 块首，擦除单位就是块 */
+ if(addr<UPG_START||addr>max)return {error:'地址须在 '+hex(UPG_START)+'~'+hex(max)+' 之间（按所选镜像大小计算）'};
  return {path:'/api/upgrade/'+addr,addr:addr};}
-function upgAddrRefresh(){const max=upgMaxAddr();
- $('upgAddrHint').textContent=max===null?'上限选好文件后计算':'上限 '+hex(max);}
+function upgAddrRefresh(){const max=upgMaxAddr();let t=max===null?'上限选好文件后计算':'上限 '+hex(max);
+ const s=($('upgAddr').value||'').trim();
+ if($('upgAdv').checked&&/^0x[0-9a-fA-F]+$/.test(s)){
+  const a=Number.parseInt(s,16);if(a%UPG_BLOCK)t+='；未对齐，按 '+hex(a-a%UPG_BLOCK)+' 写入';}
+ $('upgAddrHint').textContent=t;}
 $('board').oninput=buttons;$('agree').onchange=buttons;
 $('upgfile').onchange=()=>{upgAddrRefresh();buttons();};
 /* The field is always on screen; only the advanced switch makes it editable
@@ -378,7 +382,7 @@ $('upgfile').onchange=()=>{upgAddrRefresh();buttons();};
 $('upgAdv').onchange=()=>{const on=$('upgAdv').checked;
  if(!on)$('upgAddr').value='0x4300000';   /* the non-advanced target is always 0x4300000 */
  $('upgAddrLbl').hidden=!on;$('upgAddr').disabled=!on;$('envBox').hidden=!on;upgAddrRefresh();buttons();};
-$('upgAddr').oninput=buttons;
+$('upgAddr').oninput=()=>{upgAddrRefresh();buttons();};
 $('ptable').onchange=()=>{tableId=$('ptable').value;showView(view);drawParts(true);detectWhole();buttons();};
 $('rpick').onclick=()=>$('rfile').click();
 $('rfile').onchange=()=>{$('wbw').checked=false;$('wbwLine').hidden=true;detectWhole();};
@@ -614,7 +618,7 @@ sending=false;buttons();refresh();};
 $('confirm').onclick=async()=>{if(!state||state.state!=='ready')return;const id=state.id,digest=state.result.sha256;const ok=confirm('确认写入 '+state.result.kind+'？\nSHA256 '+digest+'\n请勿断电。');if(!ok)return;$('confirm').disabled=true;try{render(await post('/api/confirm',id+'\n'+digest+'\n'));}catch(e){log(e.message);refresh();}};
 $('upgrade').onclick=async()=>{const f=$('upgfile').files[0];if(!f)return log('请先选择 bootweb 镜像（.img）');if(f.size>1024*1024+64)return log('镜像超过 1 MiB 上限');
 const tgt=upgradeTarget();if(tgt.error)return log('写入地址无效：'+tgt.error);
-if(tgt.addr!==UPG_START&&!confirm('高级模式：镜像将写到 '+hex(tgt.addr)+'，不是 bootcmd 加载的 0x4300000。\n本次启动不受影响，下次启动仍加载 0x4300000 的旧镜像。\n确认继续？'))return;
+if(tgt.addr!==UPG_START&&!confirm('高级模式：镜像将写到 '+hex(tgt.addr)+'，不是 bootcmd 加载的 0x4300000。\n窗口内坏块会自动跳过（紧凑写，与 nand_read_skip_bad 一致）。\n本次启动不受影响，下次启动仍加载 0x4300000 的旧镜像。\n确认继续？'))return;
 sending=true;buttons();try{const v=await post(tgt.path,await f.arrayBuffer());log('镜像校验通过（sha256='+v.sha256+'，目标 '+(v.target||hex(tgt.addr))+'），正在写入并回读校验；写坏需 TTL + tftp 恢复，请留意 phase 进度');}catch(e){log('升级失败：'+e.message);}sending=false;buttons();refresh();};
 $('cancel').onclick=async()=>{try{$('board').value='';$('agree').checked=false;render(await post('/api/cancel'));}catch(e){log(e.message);}};
 $('boot').onclick=async()=>{if(!confirm('确认退出恢复模式，继续启动设备上已安装的系统？'))return;try{await post('/api/boot');log('已请求启动系统：本页将失去连接');}catch(e){log(e.message);}};

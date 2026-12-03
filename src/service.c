@@ -580,6 +580,10 @@ static void serve_one(struct server *s,int fast) {
             while(num[q]>='0'&&num[q]<='9'&&q<10) {v=v*10+(uint64_t)(num[q]-'0');q++;}
             if(!q||num[q]||v>0xffffffffu) {reject(s,fd,"invalid upgrade target");goto close;}
             target=(uint32_t)v;
+            /* Snap to the erase block before echoing it back: the accepted
+             * response must name the address that is actually written, and
+             * bw_self_upgrade() repeats the same floor (idempotent). */
+            target-=target%BW_ERASE_SIZE;
         }
         if(s->task.state==BW_RECEIVING||s->task.state==BW_VALIDATING||
            s->task.state==BW_READY||s->task.state==BW_QUEUED||s->task.state==BW_WRITING) {

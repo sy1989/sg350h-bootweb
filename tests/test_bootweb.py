@@ -1408,17 +1408,22 @@ class SG350HUpgradeTests(unittest.TestCase):
         erases = [off for kind, off in nand.events if kind == "erase"]
         self.assertEqual(erases, [0x4500000, 0x4520000])
 
-    def test_target_must_be_aligned_and_inside_4m_window(self):
+    def test_target_auto_aligns_and_stays_inside_4m_window(self):
+        """An address inside a block is snapped DOWN to the block start; only
+        the window edges are hard limits."""
+        image = bootweb_uimage(payload=b"\x31" * 0x1000)
         nand = self.nand()
-        image = bootweb_uimage()
-        for label, target in [
-            ("unaligned", 0x4300001),
-            ("below window", 0x4200000),
-            ("above window", 0x4700000),
-        ]:
-            rc, err = self.upgrade(nand, image, target=target)
+        rc, err = self.upgrade(nand, image, target=0x4300001)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self.slot(nand, 0x4300000, 1),
+                         image[64:].ljust(0x20000, b"\xff"))
+        for label, target in [("below window", 0x4200000),
+                              ("above window", 0x4700000)]:
+            other = self.nand()
+            rc, err = self.upgrade(other, image, target=target)
             self.assertEqual(rc, -1, label)
-            self.assertIn("target", err, label)
+            self.assertIn("window", err, label)
+            self.assertEqual(other.events, [], label)
         # Last legal 128 KiB block: one block of image still fits.
         rc, err = self.upgrade(nand, bootweb_uimage(payload=b"\x31" * 0x1000),
                                target=0x46e0000)
@@ -1452,12 +1457,31 @@ class SG350HUpgradeTests(unittest.TestCase):
         self.assertEqual(rc, -1)
         self.assertEqual(nand.events, [])
 
-    def test_bad_block_in_window_refuses_without_touching_flash(self):
+    def test_bad_block_in_window_is_skipped_compactly(self):
+        """A bad block at the target does not refuse the upgrade: the image
+        starts at the next good block and bootcmd's nand_read_skip_bad walks
+        the same order, so the slot still boots."""
         nand = self.nand()
         nand.bad.add(0x4300000)  # target block 0
-        rc, err = self.upgrade(nand, bootweb_uimage())
+        payload = b"\x13" * 0x23000
+        image = bootweb_uimage(payload=payload)
+        rc, err = self.upgrade(nand, image)
+        self.assertEqual(rc, 0, err)
+        blocks = (len(payload) + 0x1FFFF) // 0x20000
+        self.assertEqual(self.slot(nand, 0x4320000, blocks),
+                         payload.ljust(blocks * 0x20000, b"\xff"))
+        # The bad block itself is never erased or written.
+        self.assertEqual(self.slot(nand, 0x4300000, 1), b"\xff" * 0x20000)
+        erases = [off for kind, off in nand.events if kind == "erase"]
+        self.assertEqual(erases, [0x4320000, 0x4340000])
+
+    def test_not_enough_good_blocks_suggests_another_address(self):
+        nand = self.nand()
+        nand.bad.update(range(0x4300000, 0x46e0000, 0x20000))
+        rc, err = self.upgrade(nand, bootweb_uimage(payload=b"\x22" * 0x30000))
         self.assertEqual(rc, -1)
-        self.assertIn("bad block", err)
+        self.assertIn("good blocks", err)
+        self.assertIn("address", err)
         self.assertEqual(nand.events, [])
 
     def test_erase_failure_reports_tftp_recovery(self):

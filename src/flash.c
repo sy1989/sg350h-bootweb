@@ -119,40 +119,58 @@ static void upgrade_expect_sha(const uint8_t *d,size_t n,unsigned blocks,uint8_t
     }
     bw_hash_end(&h,sha);
 }
+/* Readback walks the SAME good-block order the write used, so a bad block
+ * inside the window is skipped on both sides. That is exactly what U-Boot's
+ * nand_read_skip_bad does for the bootcmd `nand read`, which is why a compact
+ * slot survives factory bad blocks. The guard bound is the window's block
+ * count: if a block turned bad mid-flight the loop must not run off the end. */
 static int upgrade_slot_sha(const struct bw_port *p,uint32_t base,unsigned blocks,uint8_t *scratch,char sha[65]) {
-    struct bw_hash h;unsigned b;
+    struct bw_hash h;unsigned placed=0,guard=0;uint32_t off=base;
     bw_hash_init(&h);
-    for(b=0;b<blocks;b++) {
-        if(p->read(p->context,base+b*BW_ERASE_SIZE,scratch,BW_ERASE_SIZE))return -1;
+    while(placed<blocks&&guard++<BW_SG350H_BOOTWEB_SIZE/BW_ERASE_SIZE) {
+        int b=p->is_bad(p->context,off);
+        if(b<0)return -1;
+        if(b){off+=BW_ERASE_SIZE;continue;}
+        if(p->read(p->context,off,scratch,BW_ERASE_SIZE))return -1;
         bw_hash_add(&h,scratch,BW_ERASE_SIZE);
+        placed++;off+=BW_ERASE_SIZE;
     }
+    if(placed<blocks)return -1;
     bw_hash_end(&h,sha);return 0;
 }
+/* Compact (skipbad) write: image block k goes into the k-th GOOD block from
+ * `base`, bad blocks are skipped rather than refused. bootcmd loads the slot
+ * with a plain `nand read`, which also walks good blocks in order, so both
+ * sides agree and the image is reassembled even with holes in the window. */
 static int upgrade_slot_write(const struct bw_port *p,uint32_t base,const char *phase,
                               const uint8_t *d,size_t n,unsigned blocks,uint8_t *scratch) {
-    unsigned b,page;size_t done=0;
-    for(b=0;b<blocks;b++) {
-        uint32_t baseb=base+b*BW_ERASE_SIZE;
-        progress(p,phase,(uint32_t)done,(uint32_t)n);
-        if(p->erase(p->context,baseb))return -1;
+    unsigned placed=0,guard=0,page;uint32_t off=base;
+    while(placed<blocks&&guard++<BW_SG350H_BOOTWEB_SIZE/BW_ERASE_SIZE) {
+        size_t at;int b;
+        kick(p);b=p->is_bad(p->context,off);
+        if(b<0)return -1;
+        if(b){off+=BW_ERASE_SIZE;continue;}
+        at=(size_t)placed*BW_ERASE_SIZE;
+        progress(p,phase,(uint32_t)at,(uint32_t)n);
+        if(p->erase(p->context,off))return -1;
         for(page=0;page<BW_ERASE_SIZE;page+=BW_PAGE_SIZE) {
-            size_t off=done,z=n-done;
+            size_t o=at+page,z=o<n?n-o:0;
             if(z>BW_PAGE_SIZE)z=BW_PAGE_SIZE;
             /* Full pages go straight from the RAM image; the partial tail
              * page of the last block is padded with 0xFF, exactly like the
              * erase fill, so the readback hash matches the expectation. */
             if(z==BW_PAGE_SIZE) {
-                if(p->write_page(p->context,baseb+page,d+off))return -1;
+                if(p->write_page(p->context,off+page,d+o))return -1;
             } else {
                 unsigned j;for(j=0;j<BW_PAGE_SIZE;j++)scratch[j]=0xff;
-                bw_copy(scratch,d+off,z);
-                if(p->write_page(p->context,baseb+page,scratch))return -1;
+                bw_copy(scratch,d+o,z);
+                if(p->write_page(p->context,off+page,scratch))return -1;
             }
-            done+=z;
         }
-        progress(p,phase,(uint32_t)done,(uint32_t)n);
+        placed++;off+=BW_ERASE_SIZE;
+        progress(p,phase,(uint32_t)(placed*BW_ERASE_SIZE),(uint32_t)n);
     }
-    return 0;
+    return placed==blocks?0:-1;
 }
 int bw_upgrade_validate(const void *image,size_t n,char error[BW_ERROR_SIZE]) {
     const uint8_t *d=image;
@@ -176,7 +194,7 @@ int bw_self_upgrade(const void *image,size_t n,uint32_t layout,uint32_t target,
                     const struct bw_port *p,void *scratch,size_t scratch_bytes,
                     char error[BW_ERROR_SIZE]) {
     const uint8_t *d=image;
-    unsigned blocks,bad;
+    unsigned blocks;
     uint8_t *s8=scratch;char expect[65],installed[65];
     uint32_t window_end=BW_SG350H_BOOTWEB_OFFSET+BW_SG350H_BOOTWEB_SIZE;
     if(!error)return -1;error[0]=0;
@@ -188,27 +206,29 @@ int bw_self_upgrade(const void *image,size_t n,uint32_t layout,uint32_t target,
     if((p->capabilities&BW_REQUIRED)!=BW_REQUIRED)
         return bw_fail(error,"RAM/network/ECC/backup evidence gates are locked");
     if(bw_upgrade_validate(image,n,error))return -1;
-    /* Advanced-mode target: 128 KiB aligned, inside the 4 MiB bootweb window.
-     * Check the whole image footprint (target + blocks*BW_ERASE_SIZE), not
-     * just the first block, so a write can never run past the window end
-     * (0x4700000 is still inside `others`; `tags` starts at 0x4800000).
-     * Arithmetic is done in 64-bit then range-checked. */
-    if(target%BW_ERASE_SIZE)
-        return bw_fail(error,"upgrade target must be 128 KiB aligned");
+    /* Target: the erase unit is the block, so an address inside a block is
+     * snapped DOWN to that block's start instead of being rejected -- only the
+     * window edges are hard limits. `0x4700000` is still inside `others`
+     * (`tags` starts at 0x4800000), and arithmetic is done in 64-bit then
+     * range-checked. */
+    target-=target%BW_ERASE_SIZE;
     if(target<BW_SG350H_BOOTWEB_OFFSET||(uint64_t)target+BW_ERASE_SIZE>window_end)
         return bw_fail(error,"upgrade target outside the 4 MiB bootweb window");
     blocks=(unsigned)((n-BW_UPGRADE_HDR+BW_ERASE_SIZE-1)/BW_ERASE_SIZE);
     if((uint64_t)target+(uint64_t)blocks*BW_ERASE_SIZE>window_end)
         return bw_fail(error,"bootweb image exceeds the 4 MiB window from this target");
-    /* Every block that will be erased/rewritten must be GOOD: the bootcmd
-     * `nand read` uses raw addresses, so skipping a bad block would silently
-     * shift the image. */
-    for(bad=0;bad<blocks;bad++) {
-        uint32_t off=target+bad*BW_ERASE_SIZE;int b;
-        kick(p);b=p->is_bad(p->context,off);
-        if(b<0)return bw_fail(error,"bad-block query failed");
-        if(b)return bw_fail(error,"bad block inside the bootweb window; use TTL + tftp recovery");
-    }
+    /* Compact placement needs `blocks` good blocks between target and the
+     * window end; bad blocks are skipped, not refused. When the window runs
+     * out of good blocks the fix is another address (or a smaller image), so
+     * say that instead of pointing at TTL + tftp. */
+    {unsigned good=0;uint32_t off=target;
+     for(; (uint64_t)off+BW_ERASE_SIZE<=window_end; off+=BW_ERASE_SIZE) {
+         int b;kick(p);b=p->is_bad(p->context,off);
+         if(b<0)return bw_fail(error,"bad-block query failed");
+         if(!b)good++;
+     }
+     if(good<blocks)
+         return bw_fail(error,"not enough good blocks for this image in the bootweb window; choose a lower 128 KiB aligned address");}
     upgrade_expect_sha(d+BW_UPGRADE_HDR,n-BW_UPGRADE_HDR,blocks,s8,expect);
     if(upgrade_slot_write(p,target,"upgrade-install",d+BW_UPGRADE_HDR,
                           n-BW_UPGRADE_HDR,blocks,s8)||
