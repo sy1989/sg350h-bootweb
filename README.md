@@ -173,7 +173,7 @@ SPI-NAND（`spi-nand0`，2 KiB 页 / 128 KiB 块 / 256 MiB / OOB 128 B）与并�
 - 只有 `boot` 默认灰显，点击卡片或「一键解锁」并确认危险提示后才在本页会话内解锁；解锁只放行这段里的非保护块（即 env），`0x0..0x180000` 仍由设备端拒绝，且**解锁不会自动打勾**；
 - 「一键恢复（勾选的分区）」按偏移升序串行恢复，任一失败即停止，已完成保持、后面的不动（设备端没有批量事务）。
 
-原厂表十五张卡片常显（原厂机就是靠逐个分区救回来的），没有高级模式；ZWRT 表默认只给 `kernel1` 一张卡 + 「重建 UBI」，其余收在右上角「高级模式」（`localStorage` 记住）。
+原厂表十五张卡片常显（原厂机就是靠逐个分区救回来的），没有高级模式；ZWRT 表默认只给 `kernel1` 一张卡，外加下面一张不带文件选择器的「重建 UBI」卡（它写的是设备自己生成的空 UBI），其余收在右上角「高级模式」（`localStorage` 记住）。
 
 ### 实测：本机的坏块与 OOB 布局
 
@@ -208,9 +208,9 @@ env 是 `0x180000` 起的 512 KiB 单副本（CRC 覆盖整块、无 envver、�
 
 写 `others` 就等于写 bootweb：很多人手上的 `others` 备份来自没装 bootweb 的机器，那 4 MiB 要么全 0xFF、要么全 0x00。选文件时页面从文件里精确取出将要落到 `0x4300000` 的 4 MiB（`blankBytes()` 跳过 OOB spare），全 0xFF 或全 0x00 就出警告：会刷掉 bootweb，但本页不受影响（服务从 RAM 运行），重启后回不到本页，需到「bootweb 与 env」页重刷；可选「同时恢复 bootcmd」——从当前值里剪掉 `nand read … 0x4300000` 与紧随的 `bootm 0x93000000`（两句必须一起剪），剪空了用该表默认命令（原厂 `zxboot`；ZWRT `mtd read kernel1 …; bootm …`）。判定只看将要落盘的字节，不读设备现有 flash。
 
-### 重建 UBI（仅 ZWRT 表）
+### 重建 UBI（ZWRT 表下的一张卡）
 
-确认后 `POST /api/ubi-reset`，设备先回 `202 {"ubi":"accepted"}` 再在服务循环里执行，阶段 `ubi` → `ubi-done`/`ubi-failed`。按 `ubiconcat0`（32 MiB @`0x200000`）+ `ubiconcat1`（179 MiB @`0x4c00000`）逐 PEB 重放：每个好 PEB 写 `UBI#` EC 头，layout volume 只放拼接区头两个好块，坏 PEB 跳过并计数（`/api/state.ubi_skipped`），回读两段头部 `UBI#` 才算成功。`kernel1` 不碰；重建后必须重启，首启的 `ubimkvol` 会新建 `rootfs_data`，此时系统是空的。原厂 14 分区表下没有这个入口。
+卡片在 ZWRT 表里始终列出（`kernel1` 下面），设备不是 ZWRT 布局或只读构建时按钮禁用并在旁边写明原因，而不是整块消失。确认后 `POST /api/ubi-reset`，设备先回 `202 {"ubi":"accepted"}` 再在服务循环里执行，阶段 `ubi` → `ubi-done`/`ubi-failed`。按 `ubiconcat0`（32 MiB @`0x200000`）+ `ubiconcat1`（179 MiB @`0x4c00000`）逐 PEB 重放：每个好 PEB 写 `UBI#` EC 头，layout volume 只放拼接区头两个好块，坏 PEB 跳过并计数（`/api/state.ubi_skipped`），回读两段头部 `UBI#` 才算成功。`kernel1` 不碰；重建后必须重启，首启的 `ubimkvol` 会新建 `rootfs_data`，此时系统是空的。原厂 14 分区表下没有这张卡：那里的 `0x200000` 是 `kernel0`、`0x4c00000` 起是活着的系统，重建等于擦掉系统。
 
 ### bootweb 自升级
 

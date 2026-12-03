@@ -33,7 +33,6 @@ aside select{width:100%;padding:8px 10px;background:var(--panel-2);color:inherit
 #ubiBox .row{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-top:8px}
 #ubiBox button{margin:0}
 #ubiBox{margin-top:16px;padding:12px 14px;border:1px dashed var(--warn-border);border-radius:12px}
-#ubiBox.hidden{display:none}
 /* Advanced-mode switch in the top bar (opt-in per browser). */
 .adv{display:flex;align-items:center;gap:7px;margin:0 0 0 auto;padding:6px 13px;border:1px solid var(--border);border-radius:999px;font-size:.82rem;color:var(--muted);cursor:pointer;user-select:none}
 .adv input{margin:0;accent-color:var(--accent)}

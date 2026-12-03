@@ -177,7 +177,7 @@ bootm 0x93000000; <原命令>`，确认后写入——否则下次开机跑的�
 
 - others 分区没有任何校验，重新 `nand erase 0x4300000 0x400000` 即可移除 bootweb。
 - bootcmd 改坏进不了系统：TTL 打断后 `setenv bootcmd zxboot; saveenv` 即还原。
-- ZWRT 系统起不来又不想动 kernel1：页面（ZWRT 表）的「重建 UBI（重置）」把 ubiconcat0/ubiconcat1
+- ZWRT 系统起不来又不想动 kernel1：页面（ZWRT 表）`kernel1` 下面那张「重建 UBI」卡把 ubiconcat0/ubiconcat1
   重新格式化成空 UBI（1688 个好块、跳过坏块、卷表只在拼接区头部），重启后由首启 `ubimkvol` 建
   `rootfs_data`，得到一个干净的空系统。它**不碰** kernel1，也不碰 `others`/`tags`/`vid`。
 - 本安装流程完全不触碰 boot/kernel/others 头部/parameter tags/GN25L95 之外的分区。

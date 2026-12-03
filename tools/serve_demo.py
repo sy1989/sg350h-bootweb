@@ -97,7 +97,10 @@ class Demo(socketserver.ThreadingTCPServer):
                     "error": self.task.error.decode(), "phase": self.phase,
                     "done": self.done, "total": self.total,
                     "can_confirm": self.nand is not None, "can_reboot": False,
-                    "can_upgrade": True, "can_env": True, "can_ubi": True,
+                    "can_upgrade": True, "can_env": True,
+                    # Rebuilding ubi0 is only legal on a unit already running
+                    # ZWRT (the device refuses otherwise); the preview says so too.
+                    "can_ubi": self.layout == "sg350h",
                     # Demo builds are RAM-only and never lift the U-Boot lock,
                     # so the whole-flash U-Boot checkbox stays greyed out.
                     "can_uboot_write": False,

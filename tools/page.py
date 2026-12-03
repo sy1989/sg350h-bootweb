@@ -70,6 +70,11 @@ def render():
     html = _read("index.html")
     if LINK not in html:
         raise ValueError("web/index.html lost its app.css link")
+    # The file is written one element per line; every one of those newlines is
+    # a byte inside the image. Only whitespace BETWEEN tags goes (<br> still
+    # separates the paragraphs that need a break), and it happens before the
+    # CSS/JS are injected so no script body is touched.
+    html = re.sub(r">\n<", "><", html)
     # CSS comments are review notes, not content: the embedded copy pays for
     # every byte, so they are dropped here instead of in app.css.
     css = re.sub(r"/\*.*?\*/", "", _read("app.css"), flags=re.S)

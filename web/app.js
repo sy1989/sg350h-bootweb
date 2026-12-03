@@ -183,6 +183,7 @@ if(p.name==='others'&&!lock){
 box.appendChild(el);cards.push(c);
 const a=document.createElement('a');a.href='#pc-'+p.name;a.textContent=partLabel(id,p);
 if(lock)a.className='off';const n=document.createElement('i');n.textContent=(lock?'锁 · ':'')+(p.size/1048576)+' MiB';a.appendChild(n);nav.appendChild(a);}
+if(ubiAvail()){$('ubiCard').classList.remove('hidden');$('ubiSz').textContent=tableParts().filter(p=>p.name.startsWith('ubiconcat')).map(p=>(p.size/1048576).toFixed(1)+' MiB @ '+hex(p.offset)).join(' + ');}else $('ubiCard').classList.add('hidden');
 buttons();}
 /* Whole-flash restore now lives on its own page and is fixed to the VENDOR
  * table; it no longer ticks the per-partition cards. Those cards take their
@@ -202,7 +203,14 @@ if(r==='blank'){$('wsum').textContent=head+'bootweb 窗口（0x4300000–0x47000
  log('检查整片备份：bootweb 窗口无内容，写完会清掉 bootweb');}
 else $('wsum').textContent=head+'点「一键刷写整片」按原厂表顺序写回。';
 buttons();}
-const ubiVisible=()=>state&&state.layout==='sg350h'&&(tableId||runningTable())==='zwrt';
+/* The UBI rebuild is a card on the ZWRT page, not a separate block: ubi0 is
+ * concat(ubiconcat0,ubiconcat1) and holds only the overlay, so it is one more
+ * target next to kernel1 -- except it takes no image, it lays down a fresh
+ * empty UBI. It stays on screen even when the device cannot run it, so the
+ * reason (wrong layout / RAM build) is visible instead of the card vanishing. */
+const NO_WRITE='当前构建不能写（RAM 版），请用 --vendor-write 版本';
+const ubiAvail=()=>tableNow()==='zwrt';
+
 /* A whole-flash dump is a picture of the VENDOR 14-partition table (that is
  * what the factory tool dumps, and what the offsets in the file mean). On the
  * ZWRT table the same bytes land on ubiconcat0/kernel1/ubiconcat1, so offer it
@@ -290,7 +298,7 @@ $('bulkNote').textContent=picked.length?'已勾选 '+picked.length+' 个分区':
 $('pkg1').hidden=$('pkg2').hidden=!!isSG();
 $('upload').disabled=sending||!state||state.state!=='idle';$('cancel').disabled=sending||!state||!['ready','failed','receiving'].includes(state.state);$('confirmation').classList.toggle('hidden',!ready);$('confirm').disabled=!ready||!state.can_confirm||$('board').value.trim().toLowerCase()!==model().trim().toLowerCase()||!$('agree').checked;$('reboot').disabled=sending||!state||!state.can_reboot;$('boot').disabled=sending||!state||['receiving','queued','writing'].includes(state.state);
 $('upgrade').disabled=sending||!canUpg||!$('upgfile').files[0]||!!upgradeTarget().error;
-$('upgNote').textContent=!isSG()?'':(!state||!state.can_upgrade?'当前构建不能写（RAM 版），请用 --vendor-write 版本':'');
+$('upgNote').textContent=!isSG()?'':(!state||!state.can_upgrade?NO_WRITE:'');
 $('advBox').hidden=!(isSG()&&tableNow()==='zwrt');
 $('restoreSel').classList.toggle('hidden',!isSG()||view!=='parts');$('viewWhole').classList.toggle('hidden',!isSG()||view!=='whole');$('viewTools').classList.toggle('hidden',!isSG()||view!=='tools');
 /* The device layout can change under us (a restore reboots into another
@@ -304,9 +312,8 @@ $('ubootLine').classList.toggle('dim',!canUboot);
 $('side').classList.toggle('hidden',!isSG());$('shell').classList.toggle('single',!isSG());
 $('bootcmdWrite').disabled=sending||!state||!state.can_env;
 const ef=$('envfile').files[0];$('envWrite').disabled=sending||!state||!state.can_env||!ef||ef.size!==ENV_SIZE;
-$('ubiBox').classList.toggle('hidden',!ubiVisible());$('ubiReset').disabled=sending||!state||!state.can_ubi||!rIdle;
-if(!all&&ubiVisible())$('ubiBox').open=true;
-$('ubiNote').textContent=ubiVisible()&&state&&!state.can_ubi?'当前构建不能写（RAM 版），请用 --vendor-write 版本':(state&&state.ubi_skipped?'上次跳过 '+state.ubi_skipped+' 个坏块':'');
+$('ubiReset').disabled=sending||!state||!state.can_ubi||!rIdle;
+ $('ubiNote').textContent=!state?'':state.can_ubi?(state.ubi_skipped?'上次跳过 '+state.ubi_skipped+' 个坏块':''):(state.layout!=='sg350h'?'设备不是 ZWRT 布局，不能重建':NO_WRITE);
 for(const c of cards){const lock=c.el.classList.contains('locked');
  c.btn.disabled=sending||!rIdle||(!lock&&!c.file.files[0]);}}
 function render(v){const changed=!state||state.state!==v.state;state=v;token=v.token;if(v.upload_capacity)maxUpload=v.upload_capacity;document.title=model()+' 恢复';$('title').textContent=model()+' 轻量恢复';$('boardName').textContent=model();$('notice').textContent=v.notice;$('notice').hidden=!v.notice;
@@ -599,7 +606,7 @@ sending=true;buttons();
 try{await post('/api/bootcmd',t);log('bootcmd 已自动写入并回读校验');await loadBootcmd();}
 catch(e){log('自动写入失败：'+e.message);}
 sending=false;buttons();refresh();}
-$('ubiReset').onclick=async()=>{if(!confirm('重建 UBI：擦除 ubiconcat0（32 MiB）与 ubiconcat1（179 MiB），写入空 UBI。\n\nZWRT 系统在 kernel1，不会被擦；但 overlay、配置和插件全部丢失，不可恢复。\n\n确认继续？'))return;
+$('ubiReset').onclick=async()=>{if(!confirm('重建 UBI：擦除 ubiconcat0 与 ubiconcat1 并写入空 UBI。\n\nZWRT 系统在 kernel1 不受影响；overlay、配置、插件全部丢失且不可恢复。\n\n确认继续？'))return;
 sending=true;buttons();
 try{await post('/api/ubi-reset');log('已开始重建 UBI（共 211 MiB），进度见下方；完成前请勿断电');}
 catch(e){log('重建失败：'+e.message);}
