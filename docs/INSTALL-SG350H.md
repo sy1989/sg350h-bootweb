@@ -12,7 +12,7 @@ bootweb 的 SG350H 镜像落在 **others 分区空闲尾部 0x4300000..0x4700000
 ```
 python tools/build.py --zig .build/toolchain/zig-x86_64-windows-0.14.1/zig.exe \
     --sg350h --vendor-ram
-python tools/mk_sg350h_img.py            # -> ../out/bootweb-sg350h.img
+python tools/mk_sg350h_img.py            # -> out/bootweb-sg350h.img
 ```
 
 - 链接/加载地址 0x93000000，legacy uImage，type standalone。

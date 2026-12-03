@@ -35,7 +35,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--bin", default=os.path.join(ROOT, ".build", "bootweb-ram-sg350h.bin"))
     ap.add_argument("--elf", default=os.path.join(ROOT, ".build", "bootweb-ram-sg350h.elf"))
-    ap.add_argument("--out", default=os.path.join(ROOT, os.pardir, "out", "bootweb-sg350h.img"))
+    ap.add_argument("--out", default=os.path.join(ROOT, "out", "bootweb-sg350h.img"))
     ap.add_argument("--load", type=lambda s: int(s, 0), default=LOAD_ADDR)
     ap.add_argument("--entry", type=lambda s: int(s, 0), default=None)
     ap.add_argument("--timestamp", type=int, default=0,
