@@ -84,6 +84,9 @@ python tools/mk_sg350h_img.py            # -> out/bootweb-sg350h.img
 只解除界面门闩、**不会**把分区勾上；「一键恢复（勾选的分区）」按偏移从小到大依次恢复勾选的分区，
 逐个走相同的 token/切片/确认流程，任一分区失败即停止，已完成的分区保持、后面的不动。
 
+「整片备份」这一段只在左栏选中**原厂 14 分区表**时出现：整片 dump 的偏移只有按这张表解释才对得上；
+ZWRT 表下同样的字节会落到 `ubiconcat0`/`kernel1`/`ubiconcat1`，那里请逐个分区恢复，overlay 用「重建 UBI」。
+
 需要真正解锁 U-Boot 代码区的人自行编译：
 
 ```
@@ -161,6 +164,11 @@ CRC 结论；改完点「写入 bootcmd」。设备只替换 `bootcmd` 一个变
 保留，整块 CRC 重算后回读校验。**CRC 本来就不对的块会拒绝写入**——先整块恢复 `env`，不要在坏块上叠写。
 串口 `setenv` 仍然是最后的兜底。
 
+这一步**不要靠记忆**：装好 bootweb（首次刷入或页面上自升级）后，设备会在开机、写入 bootcmd 后、升级完成后
+各读一次 bootcmd，判断里面是否同时含 `0x4300000` 与 `0x93000000`。缺命令时页面在分区卡片上方直接出黄色
+横幅和「补上启动命令」按钮，点一下会读回设备上的当前值、拼成 `nand read 0x93000000 0x4300000 0x40000;
+bootm 0x93000000; <原命令>`，确认后写入——否则下次开机跑的是原厂 `zxboot`，页面再也回不来。
+
 ## 回退
 
 - others 分区没有任何校验，重新 `nand erase 0x4300000 0x400000` 即可移除 bootweb。
@@ -217,4 +225,8 @@ nand read 0x93000000 0x4300000 0x40000; bootm 0x93000000 serve
 
 ## 环境变量（bootcmd）写入
 
-env（512 KiB @0x180000）在 flash.c 策略中保持可写，但 SG350H 的 env 写入器（整块 CRC 重建）尚未实现，`/api/env-repair` 对 SG350H 不生效。改 bootcmd 暂时仍走 TTL `setenv bootcmd ...; saveenv`。
+env（512 KiB @0x180000）是单副本、CRC 覆盖整块、没有 `envver`，所以 D840N 的 128 KiB 模板修复对它无效——
+`/api/env-repair` 在两套 SG350H 布局上都直接拒绝，即使写版固件为 bootcmd 编辑器打开了 `BW_CAP_ENV_REPAIR`。
+
+写 bootcmd 有两条路：页面（写版固件，见上一节）或 TTL `setenv bootcmd ...; saveenv`。两条路都只改这一个
+变量、保留其余厂商变量；页面这条路会重算整块 CRC 并回读校验，串口那条由 U-Boot 自己存。

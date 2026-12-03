@@ -27,6 +27,9 @@ struct server {
     /* ZWRT reset: set by /api/ubi-reset, executed after the reply so progress
      * can be polled. ubi_skipped survives for the page's completion log. */
     uint32_t ubi_pending, ubi_skipped;
+    /* bootcmd probe result (SG350H): checked=0 means "not read yet/read
+     * failed", so the page shows nothing instead of a false warning. */
+    uint32_t bootcmd_checked, bootcmd_has_bootweb;
     uint64_t window_end;
 };
 struct output {char data[6144];size_t n;int overflow;};
@@ -76,6 +79,13 @@ static void env_state(struct server *s,struct output *o) {
     append(o,",\"crc_ok\":");append(o,s->env.crc_ok?"true":"false");
     append(o,",\"version_ok\":");append(o,s->env.version_ok?"true":"false");
     append(o,",\"ethaddr\":\"");append(o,s->env.ethaddr);append(o,"\"}");
+    /* Does bootcmd still chain-load this recovery image? Checked once at boot
+     * and again after /api/bootcmd and /api/upgrade, never on every poll (each
+     * probe is a 64 KiB read). A bootcmd without the 0x4300000/0x93000000 pair
+     * means the next power-on boots straight past the page. */
+    append(o,",\"bootcmd\":{\"checked\":");append(o,s->bootcmd_checked?"true":"false");
+    append(o,",\"has_bootweb\":");append(o,s->bootcmd_has_bootweb?"true":"false");
+    append(o,"}");
 }
 /* One SG350H table as the page needs it: name, placement, whether the whole
  * span is writable, and which erase-block holes are protected (the page greys
@@ -241,6 +251,34 @@ static void json_text(struct output *o,const char *s) {
         else if((unsigned char)*s>=0x20&&(unsigned char)*s<0x7f) {one[0]=*s;append(o,one);}
     }
     append(o,"\"");
+}
+static int text_has(const char *hay,const char *needle) {
+    size_t n=0,i;
+    while(needle[n])n++;
+    if(!n)return 1;
+    for(;*hay;hay++) {
+        for(i=0;i<n&&hay[i];i++) if(hay[i]!=needle[i]) break;
+        if(i==n)return 1;
+    }
+    return 0;
+}
+/* "Does bootcmd still reach this image?" Both halves matter: the read address
+ * (0x4300000, the bootweb slot) and the entry (0x93000000). A vendor bootcmd
+ * such as "zxboot" has neither, which is exactly where a fresh install starts:
+ * bootweb runs once, and the next power-on boots the system and never comes
+ * back. Read-only and cheap (64 KiB), so it runs at boot and after every
+ * bootcmd write and self-upgrade -- not on every /api/state poll. */
+static void bootcmd_probe(struct server *s) {
+    char value[BW_ENV_VALUE_MAX+1],e[BW_ERROR_SIZE];
+    s->bootcmd_checked=0;s->bootcmd_has_bootweb=0;
+    if(s->task.layout!=BW_LAYOUT_SG350H&&s->task.layout!=BW_LAYOUT_SG350H_STOCK)return;
+    e[0]=0;
+    if(bw_env_get(&s->writer,BW_ENV_SG350H_BLOCK_OFFSET,BW_ENV_SG350H_BLOCK_SIZE,
+                  "bootcmd",value,sizeof(value),s->p->scratch,
+                  s->p->scratch_capacity,e))
+        return;                          /* unreadable: report "unknown", not a warning */
+    s->bootcmd_checked=1;
+    s->bootcmd_has_bootweb=text_has(value,"4300000")&&text_has(value,"93000000");
 }
 /* Read the current bootcmd for the editor. check_block streams the CRC over
  * the whole 512 KiB block, get reads only the variable area, so neither needs
@@ -480,6 +518,7 @@ static void serve_one(struct server *s,int fast) {
                       BW_ENV_SG350H_BLOCK_SIZE,"bootcmd",text,
                       s->p->scratch,s->p->scratch_capacity,error)) {
             reject(s,fd,error);goto close;}
+        bootcmd_probe(s);
         state(s,fd,200);
     } else if(bw_string(r.path,"/api/ubi-reset")&&r.length==0) {
         /* Reset the ZWRT overlay: erase ubiconcat0+ubiconcat1 and lay down a
@@ -653,6 +692,7 @@ int bw_serve(struct bw_platform *p) {
         char env_error[BW_ERROR_SIZE];env_error[0]=0;
         s.env_known=!bw_env_check_block(&s.writer,BW_ENV_SG350H_OFFSET,BW_ENV_SG350H_SIZE,
                                         p->scratch,p->scratch_capacity,&s.env,env_error);
+        bootcmd_probe(&s);
     } else {
         {char env_error[BW_ERROR_SIZE];env_error[0]=0;
          s.env_known=!bw_env_check(&s.writer,p->scratch,p->scratch_capacity,&s.env,env_error);}
@@ -690,6 +730,10 @@ int bw_serve(struct bw_platform *p) {
                 {unsigned j;for(j=0;j<sizeof(s.task.error)-1&&uerr[j];j++)s.task.error[j]=uerr[j];
                  s.task.error[j]=0;}
             } else s.phase="upgrade-done";
+            /* The image at 0x4300000 is now this one: re-ask whether bootcmd
+             * actually loads it, so the page can offer the missing chain
+             * immediately instead of after the next reboot. */
+            if(bw_string(s.phase,"upgrade-done"))bootcmd_probe(&s);
         }
         if(s.ubi_pending) {
             char uerr[BW_ERROR_SIZE];uint32_t skipped=0;

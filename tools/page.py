@@ -13,9 +13,10 @@ WEB = ROOT / "web"
 # The page ships as a byte array inside the recovery image, so this is an image
 # budget, not an HTTP limit. It was 32 KiB until the per-partition restore UI
 # (cards, table switch, unlock gate) needed room; 40 KiB still leaves the
-# SG350H image in its two erase blocks (0x40000) with headroom. The per-card
-# restore UI (checkboxes, unlock-all, bootcmd editor, UBI reset) pushed it to
-# ~43 KiB; 48 KiB still leaves >50 KiB of the 256 KiB image free.
+# SG350H image in its two erase blocks (0x40000). The per-card restore UI
+# (checkboxes, unlock-all, bootcmd editor, UBI reset, the missing-bootcmd
+# banner) put it at ~46 KiB; 48 KiB still leaves ~55 KiB of the 256 KiB image
+# free, but the next feature has to start paying for itself.
 LIMIT = 49152
 
 LINK = '<link rel="stylesheet" href="app.css">'

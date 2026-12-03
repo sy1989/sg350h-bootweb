@@ -90,6 +90,8 @@ PAYLOAD_BYTES=1441792
 - **重建 UBI 只在 ZWRT 表且写版固件下存在**。`POST /api/ubi-reset` 先回 `202 {"ubi":"accepted"}`，真正的擦写发生在回复之后的服务循环里：因此浏览器断开不影响它，同时也**没有取消**入口。跨度是 `ubiconcat0` 32 MiB + `ubiconcat1` 179 MiB（1688 个好块），跳过坏 PEB 并计数（`state.ubi_skipped`），`kernel1`、`others`、`tags`、`vid` 都不在跨度内。每个好 PEB 写 `UBI#` EC 头，卷表只落在拼接区头两个好块，回读两段头部 `UBI#` 后才算成功。重建后系统是空的，必须重启由首启 `ubimkvol` 建立 `rootfs_data`；中途掉电等于该系统暂时不可启动（可再次重建或整片恢复）。
 - **一个窗口管三条写路径**。写版固件的 adapter 窗口是 `0x180000` 以上整片（`BW_WRITE_START=BW_ENV_SG350H_OFFSET`、`BW_WRITE_END=BW_FLASH_SIZE`），自升级、裸分区恢复、bootcmd 编辑、重建 UBI 共用它；`0x0..0x180000` 的 BTL 与 `u-boot.bin` 在任何窗口之外，任何请求都擦写不到。分区级的保护区（含运行中的 bootweb 窗口 `0x4300000..0x4700000`）仍由 `allowed()`/`protected_regions()` 在每次擦除前逐块检查。
 - **页面动作不是设备事务**。一键解锁只改页面勾选状态、不下发任何设备指令；一键恢复是页面侧的串行循环，每个分区仍是独立的一次「token + 上传 + 确认 + 回读」，任一分区失败即停止，已完成的分区保持。
+- **整片备份只对原厂 14 分区表开放**。整片 dump 的字节偏移是按原厂表拍的，ZWRT 表下同一份文件会落到 `ubiconcat0`/`kernel1`/`ubiconcat1` 上，等于用别人的分区表覆盖自己的系统。页面用 `wholeVisible()`（`isSG() && 当前表 === 'stock'`）把这一段整体隐藏，ZWRT 只能逐个分区恢复或用「重建 UBI」；选中整片文件时若当前不是原厂表，页面明确提示原因而不是静默忽略。
+- **bootcmd 自检只读，不改任何东西**。开机、`POST /api/bootcmd` 之后、`/api/upgrade` 完成之后各读一次变量区（64 KiB），判据是值里同时含 `0x4300000`（读地址）与 `0x93000000`（入口）。读不到就报 `checked=false`（未知），不会误报成"缺失"。真正写入只有一条路：「补上启动命令」→ 重新读设备当前值 → 拼成 `nand read …; bootm …; <原命令>` → 确认完整文本 → `POST /api/bootcmd`（与手写走同一个接口、同一套拒绝条件）。新命令在前、原命令兜底：bootweb 镜像坏了仍会回到系统。
 
 ## HTTP 边界
 

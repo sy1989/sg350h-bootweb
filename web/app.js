@@ -30,7 +30,7 @@ const buildPlan=(parts,kind,whole,fileBytes)=>BWCore.plan(parts,kind,whole,geom(
 /* Both SG350H tables, fetched once: the left column switches between the
  * vendor 14-partition table and the ZWRT concat table without a page reload. */
 let tables=null,tableTried=false,tableId='',drawnSig='',cards=[],opened={},checked={},whole=null;
-let envTried=false,autoKey='',lastPhase='';
+let envTried=false,autoKey='',lastPhase='',missLogged=false;
 const tableParts=()=>{const id=tableId||runningTable();const t=tables&&tables.find(x=>x.id===id);
 return t?t.partitions:((state&&state.partitions)||[]);};
 function fillTableSel(){const s=$('ptable'),cur=tableId;while(s.firstChild)s.removeChild(s.firstChild);
@@ -101,18 +101,29 @@ buttons();}
 /* A whole-flash dump ticks every writable partition of the CURRENT table.
  * It is a convenience, never a write: the operator still presses one button,
  * and a protected partition stays unticked until it is unlocked by hand. */
-function autoCheck(force){const f=$('rfile').files[0];if(!whole||!f)return;
+function autoCheck(force){const f=$('rfile').files[0];if(!whole||!f||!wholeVisible())return;
 const key=f.name+':'+f.size;if(!force&&key===autoKey)return;autoKey=key;
 let n=0;for(const c of cards){if(c.el.classList.contains('locked'))continue;
 checked[c.p.name]=true;if(c.pick)c.pick.checked=true;n++;}
 $('bulkNote').textContent='整片备份已自动勾选 '+n+' 个可写分区';buttons();}
-function detectWhole(){const f=$('rfile').files[0];whole=f?wholeKind(f.size):null;
-$('wholeBox').open=!!whole;
+function detectWhole(){const f=$('rfile').files[0];whole=f&&wholeVisible()?wholeKind(f.size):null;
+$('wholeBox').open=!!(f&&wholeVisible());
 if(!f){$('wsum').textContent='';autoKey='';buttons();return;}
+if(!wholeVisible()){$('wsum').textContent='整片备份是原厂 14 分区表的照片，当前表不是原厂表：先在上面切到「原厂 14 分区表」，或改用分区卡片逐个恢复（ZWRT 还可以用下面的「重建 UBI」）。';autoKey='';buttons();return;}
 if(!whole){$('wsum').textContent='不是整片备份（'+f.size+' 字节）：单分区文件请在上方对应分区卡片里上传。';autoKey='';buttons();return;}
 $('wsum').textContent='识别为整片备份（'+(whole.oob?'带 OOB，每页 '+whole.stride+' 字节':'不带 OOB')+'）：'+((state&&state.partitions)||[]).length+' 个分区。可写分区已自动打钩，点「一键恢复」执行。';
 autoCheck(true);}
 const ubiVisible=()=>state&&state.layout==='sg350h'&&(tableId||runningTable())==='zwrt';
+/* A whole-flash dump is a picture of the VENDOR 14-partition table (that is
+ * what the factory tool dumps, and what the offsets in the file mean). On the
+ * ZWRT table the same bytes land on ubiconcat0/kernel1/ubiconcat1, so offer it
+ * only under the stock table: ZWRT restores per partition or rebuilds UBI. */
+const tableNow=()=>tableId||runningTable();
+const wholeVisible=()=>!!state&&isSG()&&tableNow()==='stock';
+/* The one thing that makes bootweb come back after a power cut. */
+const BOOTWEB_CHAIN='nand read 0x93000000 0x4300000 0x40000; bootm 0x93000000';
+const hasChain=t=>/4300000/.test(t||'')&&/93000000/.test(t||'');
+const bootcmdMissing=()=>!!(state&&state.bootcmd&&state.bootcmd.checked&&!state.bootcmd.has_bootweb);
 function buttons(){const ready=state&&state.state==='ready';const canUpg=state&&state.can_upgrade&&isSG();
 const rIdle=state&&['idle','success','failed'].includes(state.state);
 const picked=cards.filter(c=>c.pick&&c.pick.checked&&!c.pick.disabled);
@@ -121,14 +132,22 @@ $('restoreAll').disabled=sending||!rIdle||!picked.length;
 $('bulkNote').textContent=picked.length?'已勾选 '+picked.length+' 个分区':'勾选分区后可一键恢复';
 $('upload').disabled=sending||!state||state.state!=='idle';$('cancel').disabled=sending||!state||!['ready','failed','receiving'].includes(state.state);$('confirmation').classList.toggle('hidden',!ready);$('confirm').disabled=!ready||!state.can_confirm||$('board').value.trim().toLowerCase()!==model().trim().toLowerCase()||!$('agree').checked;$('reboot').disabled=sending||!state||!state.can_reboot;$('boot').disabled=sending||!state||['receiving','queued','writing'].includes(state.state);$('upgrade').disabled=sending||!canUpg||!$('upgfile').files[0];$('upgSec').classList.toggle('hidden',!isSG());$('restoreSel').classList.toggle('hidden',!isSG());$('side').classList.toggle('hidden',!isSG());$('shell').classList.toggle('single',!isSG());
 $('bootcmdWrite').disabled=sending||!state||!state.can_env;
+$('wholeBox').classList.toggle('hidden',!wholeVisible());
+if(!wholeVisible()&&whole){whole=null;autoKey='';$('wsum').textContent='';}
 $('ubiBox').classList.toggle('hidden',!ubiVisible());$('ubiReset').disabled=sending||!state||!state.can_ubi||!rIdle;
 $('ubiNote').textContent=ubiVisible()&&state&&!state.can_ubi?'当前构建不能写（RAM 版），请用 --vendor-write 版本':(state&&state.ubi_skipped?'上次跳过 '+state.ubi_skipped+' 个坏块':'');
 for(const c of cards){const lock=c.el.classList.contains('locked');
  if(c.p.name==='env'){c.btn.disabled=sending||!state||!state.can_env;continue;}
  c.btn.disabled=sending||!rIdle||(!lock&&!c.file.files[0]);}}
 function render(v){const changed=!state||state.state!==v.state;state=v;token=v.token;if(v.upload_capacity)maxUpload=v.upload_capacity;document.title=model()+' 恢复';$('title').textContent=model()+' 轻量恢复';$('boardName').textContent=model();$('notice').textContent=v.notice;$('notice').hidden=!v.notice;
-if(isSG()&&!tables&&!tableTried)loadTables().then(()=>drawParts(true));
+if(isSG()&&!tables&&!tableTried)loadTables().then(()=>{drawParts(true);detectWhole();});
 if(isSG()&&!envTried){envTried=true;loadBootcmd();}
+/* Device-side check (boot + after every bootcmd write and upgrade): a bootcmd
+ * without the 0x4300000/0x93000000 pair means the next power-on skips this
+ * page entirely. Offer the one-click fix, and say it once in the log. */
+{const miss=bootcmdMissing();
+ $('bootcmdWarn').hidden=!miss;
+ if(miss&&!missLogged){missLogged=true;log('bootcmd 缺少启动本页的命令：点「补上启动命令」自动把 '+BOOTWEB_CHAIN+' 接到原命令前面');}}
 const ip=v.device_ip||'',pc=ip?ip.replace(/\.(\d+)$/,(m,o)=>'.'+(+o===2?3:2)):'192.168.1.3';
 $('addr').textContent=ip?ip+(v.device_port&&v.device_port!==80?':'+v.device_port:''):'未知';
 $('here').textContent=location.host;$('pcip').textContent=pc;
@@ -140,7 +159,10 @@ if(v.result){$('summary').textContent='类型：'+v.result.kind+'\n包 SHA256：
 if(v.phase)$('status').textContent+=' · '+v.phase;if(changed)log($('status').textContent);
 if(v.phase&&v.phase!==lastPhase){lastPhase=v.phase;
  if(v.phase==='ubi-done')log('UBI 重建完成'+(v.ubi_skipped?'，跳过 '+v.ubi_skipped+' 个坏块':'')+'：重启后 overlay 会重新创建');
- else if(v.phase==='ubi-failed')log('UBI 重建失败：'+(v.error||'见状态'));}
+ else if(v.phase==='ubi-failed')log('UBI 重建失败：'+(v.error||'见状态'));
+ else if(v.phase==='upgrade-done'){log('bootweb 已写入 0x4300000 并回读校验');
+  if(bootcmdMissing())log('注意：bootcmd 里还没有加载它的命令，当前这次能进本页只是因为它还在运行——重启前请点「补上启动命令」');
+  else if(v.bootcmd&&v.bootcmd.checked)log('bootcmd 已包含启动命令：重启后仍会进入本页');}}
 if(changed&&v.restore){
  const r=v.restore;
  if(r.skipped)log('本分区有 '+r.skipped+' 个坏块：不擦不写，'+(r.mode==='skipbad'?'紧凑写自动跳过，数据顺延到后面的好块':'镜像在该处为 0xFF，原位跳过、其余块按原偏移写入'));
@@ -148,7 +170,7 @@ if(changed&&v.restore){
 buttons();}
 async function refresh(){if(polling)return;polling=true;try{const r=await fetch('/api/state',{cache:'no-store'});if(!r.ok)throw Error('HTTP '+r.status);render(await r.json());}catch(e){const writing=state&&state.state==='writing';$('status').textContent=writing?'擦写进行中，连接暂时不可用（请勿断电，页面会自动重连）':'连接中断：'+e.message+'。不会自动重试写入。';$('status').className=writing?'':'bad';$('upload').disabled=$('confirm').disabled=$('reboot').disabled=true;}finally{polling=false;}}
 $('board').oninput=buttons;$('agree').onchange=buttons;$('upgfile').onchange=buttons;
-$('ptable').onchange=()=>{tableId=$('ptable').value;drawParts(true);buttons();};
+$('ptable').onchange=()=>{tableId=$('ptable').value;drawParts(true);detectWhole();buttons();};
 $('rfile').onchange=detectWhole;
 function showFile(){const f=$('file').files[0];if(!f){$('uploadText').textContent='';$('uploadText').className='';return;}const bad=f.size<1536||f.size>maxUpload;$('uploadText').textContent=f.name+' · '+(f.size/1048576).toFixed(1)+' MiB'+(bad?'（超出上限 '+mb(maxUpload)+' MiB）':'');$('uploadText').className=bad?'bad':'good';buttons();}
 $('file').onchange=showFile;
@@ -182,6 +204,7 @@ if(doneState&&doneState.state!=='success')throw Error(q.name+'：'+(doneState.er
 $('uploadText').textContent=(sent/1048576).toFixed(1)+' / '+(total/1048576).toFixed(1)+' MiB · 完成';
 log('恢复结束：共写入 '+(sent/1048576).toFixed(1)+' MiB');}
 async function restoreWhole(c){const file=$('rfile').files[0];
+if(!wholeVisible())throw Error('整片备份只按原厂 14 分区表切片：请先切表，或在该分区卡片里单独选文件');
 if(!file||!whole)throw Error(c.p.name+' 没有镜像：请选择该分区文件或先选整片备份');
 const p=c.p,prefix=(tableId&&tableId!==runningTable())?tableId+'/':'';
 const plan=buildPlan([p],whole,true,file.size);
@@ -253,14 +276,31 @@ try{const r=await fetch('/api/bootcmd',{cache:'no-store'});const v=await r.json(
 catch(e){$('bootcmdNote').textContent='读取失败：'+e.message;$('bootcmdNote').className='hint bad';}}
 function openEnv(){$('envBox').open=true;loadBootcmd();$('envBox').scrollIntoView({block:'center'});}
 $('bootcmdRead').onclick=loadBootcmd;
-$('bootcmdWrite').onclick=async()=>{const text=$('bootcmd').value.trim();
-if(!text)return log('bootcmd 不能为空');
-if(!/^[\x20-\x7e]+$/.test(text))return log('bootcmd 只能是可见 ASCII 单行（不能换行）');
-if(!confirm('写入 bootcmd？\n'+text+'\n\n会擦写 512 KiB env 块，保留其他变量；写错可能无法启动，需要整片备份或串口救援。'))return;
+/* One write path for both buttons: validate, confirm with the exact text, then
+ * let the device rewrite the single variable and read the block back. */
+async function writeBootcmd(text){const t=(text||'').trim();
+if(!t)return log('bootcmd 不能为空');
+if(!/^[\x20-\x7e]+$/.test(t))return log('bootcmd 只能是可见 ASCII 单行（不能换行）');
+if(!confirm('写入 bootcmd？\n'+t+'\n\n会擦写 512 KiB env 块，保留其他变量；写错可能无法启动，需要整片备份或串口救援。'))return;
 sending=true;buttons();
-try{await post('/api/bootcmd',text);log('bootcmd 已写入并回读校验');await loadBootcmd();}
+try{await post('/api/bootcmd',t);log('bootcmd 已写入并回读校验');await loadBootcmd();}
 catch(e){log('写入失败：'+e.message);}
-sending=false;buttons();refresh();};
+sending=false;buttons();refresh();}
+$('bootcmdWrite').onclick=()=>writeBootcmd($('bootcmd').value);
+/* The chain goes FIRST and the existing command stays as the fallback: that is
+ * the same shape docs/INSTALL-SG350H.md uses for the serial procedure, so a
+ * wrong/absent bootweb image still ends up booting the system. The current
+ * value is re-read from the device, not taken from the textarea: the operator
+ * may never have opened the editor, and a stale box would drop the vendor
+ * command (zxboot) that the fallback depends on. */
+$('bootcmdFix').onclick=async()=>{let cur='';
+try{const r=await fetch('/api/bootcmd',{cache:'no-store'});const v=await r.json();
+ if(!r.ok)throw Error(v.error||('HTTP '+r.status));
+ cur=(v.bootcmd||'').trim();$('bootcmd').value=cur;}
+catch(e){return log('读取当前 bootcmd 失败，未写入：'+e.message);}
+if(hasChain(cur))return log('当前 bootcmd 已经包含启动本页的命令');
+const text=BOOTWEB_CHAIN+(cur?'; '+cur:'');
+$('bootcmd').value=text;writeBootcmd(text);};
 $('ubiReset').onclick=async()=>{if(!confirm('重建 UBI：擦除 ubiconcat0（32 MiB）与 ubiconcat1（179 MiB），写入空 UBI。\n\nZWRT 系统在 kernel1，不会被擦；但 overlay、配置和插件全部丢失，不可恢复。\n\n确认继续？'))return;
 sending=true;buttons();
 try{await post('/api/ubi-reset');log('已开始重建 UBI（共 211 MiB），进度见下方；完成前请勿断电');}

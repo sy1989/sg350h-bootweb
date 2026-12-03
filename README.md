@@ -217,6 +217,8 @@ boot / others / tags / vid 一个坏块都没有，「固定偏移读的分区�
 
 256 MiB 的整片 pad dump（`full_flash_mtd0.bin`）和页数×(2048+OOB) 的 pad+OOB dump（64 B 时 264 MiB、128 B 时 272 MiB）不用先手动切：页面按文件长度认出整片，用 `/api/state` 里的 `flash_bytes`/`page_bytes`/`erase_bytes`/`oob_bytes` 加分区表把它切成每片 ≤16 MiB 的请求，按分区偏移从小到大依次上传并确认。设备只有 24 MiB 上传缓冲，整片是一次性传不进去的；单片入口就是 `<分区名>/<模式>/<分区内字节偏移>`，偏移必须 128 KiB 对齐，执行器只擦写这一段；最后一片若比整块短（自定义固件），模式加 `_pad` 后缀即可补齐。
 
+**整片只对原厂 14 分区表有意义**：整片 dump 是原厂工具按那张表拍下来的，文件里的偏移只有在这张表下才指对东西。所以「整片备份」这一段只在左栏选「原厂 14 分区表」时出现（`wholeVisible()`），ZWRT 表下同样的字节会落到 `ubiconcat0`/`kernel1`/`ubiconcat1` 上——那等于用别人的分区表覆盖自己的系统，页面干脆不提供：ZWRT 逐个分区恢复，overlay 用「重建 UBI」重置。选错表时页面会明说，而不是把按钮藏起来不解释。
+
 可写性按分区单独算（`partitions[].writable`/`protected`，来自和 `allowed()` 同一份保护区表）：
 
 | 分区 | 可写范围 | 说明 |
@@ -255,6 +257,25 @@ boot / others / tags / vid 一个坏块都没有，「固定偏移读的分区�
 `env` 卡片的按钮是**编辑器**，不是刷写：点「编辑 bootcmd」→ `GET /api/bootcmd` → 文本框 + 本块 CRC 结论 → 改完点「写入 bootcmd」→ `POST /api/bootcmd`（纯文本请求体，≤1024 字节，只接受可打印 ASCII，不允许换行）。
 
 设备端（`bw_env_set()`）的做法是「改一个值、其余原样」：读前 64 KiB 解析出变量表，就地替换/追加 `bootcmd=`，其余变量（`ethaddr`、`mtdparts`、厂商项）逐字节保留，页尾全部写 0，再按 4 字节 CRC 覆盖整块写回并回读校验。拒绝的情况：块 CRC 本来就不对（先修块再编辑，绝不在坏块上叠写）、值超长或含非可打印字符、写闸未开（`can_env` 为 false 的非写版固件）。这是唯一会写 `env` 的日常操作；恢复 `boot` 才会整块替换，见上一节的提醒。
+
+**这一块长什么样**（对着十六进制看就不会误判成"乱码"）：
+
+| 偏移 | 内容 |
+|---|---|
+| `0x00` | CRC32，小端 4 字节，覆盖 `0x04` 到块尾的全部 512 KiB |
+| `0x04` | `k=v\0` 逐条变量，没有 `envver`、没有副本序号、没有结束标记，读到一个空字节就停 |
+| 变量表末尾 | 到 `0x7FFFF` 全是 `0x00` |
+
+原厂 15 条按顺序是 `baudrate`、`bootargs`、`bootcmd=zxboot`、`bootdelay`、`ethact`、`ethaddr`、`ext_args`、`fdtcontroladdr`、`ipaddr`、`mtdids`、`mtdparts`、`serverip`、`stderr`、`stdin`、`stdout`。所以用编辑器打开 `0x180000` 会先看到 4 个不可打印字节（原机是 `cb 32 12 8f`，即 CRC `0x8f1232cb`，改完任何一个变量都会变），紧接着是 `baudrate=115200`；`bootcmd` 前面还隔着一条 `bootargs`，它的值尾部粘着厂商固件串（`U-Boot SGUV2.0.0B07 20241014120551 0x200000 0x0 0x83 0x83  UpModeInfo=0x00000040`）——这些都是原厂写进去的，不是损坏，也不该"顺手清理"：`bw_env_set()` 会把它原样保留。
+
+#### bootcmd 自检与「补上启动命令」（2026-12-03）
+
+装好 bootweb 不等于下次还能进这一页：本页是 U-Boot 用 `nand read … 0x4300000; bootm 0x93000000` 拉起来的，而原厂 `bootcmd=zxboot` 会直接启动系统——于是"升级成功、重启后再也见不到页面"，只能靠串口。所以设备自己检查：
+
+- 时机：开机一次、`POST /api/bootcmd` 写入后、`/api/upgrade` 写完全新区块并回读校验后。每次只是 64 KiB 的变量区读取，**不进 `/api/state` 轮询**；
+- 判据：值里同时出现 `0x4300000`（读地址）与 `0x93000000`（入口），结果放 `/api/state.bootcmd.{checked,has_bootweb}`；读不到就报 `checked=false`（"未知"），不误报；
+- 呈现：缺命令时分区卡片上方直接出黄色横幅和「补上启动命令」按钮，不必先展开 env 编辑器。按钮**重新读设备上的当前值**（不是文本框里的旧值，避免把 `zxboot` 弄丢），拼成 `nand read 0x93000000 0x4300000 0x40000; bootm 0x93000000; <原命令>` 再让你确认完整内容后才写入——新命令在前、原命令兜底，bootweb 镜像坏了仍会回到系统。
+
 
 #### 重建 UBI（仅 ZWRT 表，2026-12-03）
 

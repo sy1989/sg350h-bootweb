@@ -941,6 +941,30 @@ class SG350HEnvUbiServiceTests(unittest.TestCase):
         self.assertFalse(env["crc_ok"])
         self.assertTrue(env["needs_repair"])
 
+    def test_state_flags_a_bootcmd_that_skips_the_page(self):
+        """The vendor bootcmd ('zxboot') never loads 0x4300000, so after a
+        fresh install the next power-on boots the system and the page is gone.
+        The device reports that (read-only, cached) and re-checks right after a
+        write, which is what lets the page offer the missing chain."""
+        transport = self.transport()
+        transport.nand.place(0x180000, self.env_block([
+            (b"bootcmd", b"zxboot"),
+            (b"ethaddr", b"00:29:47:00:00:32"),
+        ]))
+        chain = "nand read 0x93000000 0x4300000 0x40000; bootm 0x93000000; zxboot"
+        transport.add("GET", "/api/state")
+        transport.add("POST", "/api/bootcmd", chain)
+        self.assertEqual(transport.run(), 0)
+        before, written = transport.responses
+        self.assertTrue(before["body"]["bootcmd"]["checked"])
+        self.assertFalse(before["body"]["bootcmd"]["has_bootweb"])
+        self.assertEqual(written["status"], 200)
+        self.assertTrue(written["body"]["bootcmd"]["checked"],
+                        "a write re-probes, so the answer is never stale")
+        self.assertTrue(written["body"]["bootcmd"]["has_bootweb"])
+        self.assertEqual(transport.nand.read(0x180000, 0x80000)[4:4 + len(chain) + 9],
+                         b"bootcmd=" + chain.encode() + b"\0")
+
     def test_env_repair_is_refused_on_the_512k_block(self):
         """The template is 128 KiB with envver; laying it over the head of the
         512 KiB block would erase the vendor variables and leave the block CRC
