@@ -4,6 +4,9 @@ bootweb 的 SG350H 镜像落在 **others 分区空闲尾部 0x4300000..0x4700000
 原厂只在 others 开头写 120 字节 tag、在 0x580000 写 ZXICVID 块，这段窗口两套布局
 （原厂 14 分区 / ZWRT 7 分区）都不使用，写入它不会影响系统启动。
 
+分区排布、bootweb 两个槽的位置见 `docs/bootweb-layout-sg350h.svg`
+（README 的「SG350H 分区与 bootweb 占位」一节）。
+
 ## 构建镜像
 
 ```

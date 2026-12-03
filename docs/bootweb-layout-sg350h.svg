@@ -1,0 +1,140 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="1180" height="700" viewBox="0 0 1180 700" role="img" aria-labelledby="t d">
+  <title id="t">SG350H 分区与 bootweb 占位</title>
+  <desc id="d">256 MiB NAND 上原厂 layout 3 与 ZWRT layout 2 的分区排布，以及 others 分区内 0x4300000..0x4700000 的 bootweb 4 MiB 窗口。</desc>
+  <defs>
+    <pattern id="hatch" width="8" height="8" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
+      <line x1="0" y1="0" x2="0" y2="8" stroke="#e2e8f0" stroke-width="2"/>
+    </pattern>
+  </defs>
+
+  <rect x="0" y="0" width="1180" height="700" fill="#ffffff"/>
+  <rect x="0.5" y="0.5" width="1179" height="699" fill="none" stroke="#e2e8f0"/>
+
+  <g font-family="ui-sans-serif, -apple-system, 'Segoe UI', 'Microsoft YaHei', sans-serif">
+    <text x="48" y="44" font-size="21" font-weight="700" fill="#0f172a">SG350H 分区与 bootweb 占位</text>
+    <text x="48" y="68" font-size="12.5" fill="#64748b">256 MiB NAND · 2 KiB 页 / 128 KiB 块 · 原厂（layout 3）与 ZWRT（layout 2）共用同一份镜像</text>
+
+    <!-- ============ layout 3 ============ -->
+    <text x="56" y="104" font-size="12.5" font-weight="700" fill="#334155">原厂固件 layout 3 · 14 个分区 + env</text>
+
+    <g stroke="#ffffff" stroke-width="1">
+      <rect x="56"   y="118" width="16.5" height="54" fill="#fecaca"/>
+      <rect x="72.5" y="118" width="5.5"  height="54" fill="#bbf7d0"/>
+      <rect x="78"   y="118" width="352"  height="54" fill="#e2e8f0"/>
+      <rect x="430"  y="118" width="352"  height="54" fill="#e2e8f0"/>
+      <rect x="782"  y="118" width="66"   height="54" fill="#fde68a"/>
+      <rect x="848"  y="118" width="44"   height="54" fill="#f1f5f9"/>
+      <rect x="892"  y="118" width="180"  height="54" fill="#fbfdff"/>
+      <rect x="892"  y="118" width="180"  height="54" fill="url(#hatch)" stroke="none"/>
+      <rect x="1072" y="118" width="18"   height="54" fill="#f1f5f9"/>
+    </g>
+    <g text-anchor="middle" fill="#334155" font-size="11">
+      <text x="254" y="150">kernel0 32 MiB</text>
+      <text x="606" y="150">kernel1 32 MiB</text>
+      <text x="815" y="150" font-size="10.5">others</text>
+      <text x="870" y="150" font-size="10.5">tags</text>
+      <text x="1081" y="150" font-size="8.5" fill="#475569">vid</text>
+    </g>
+    <g text-anchor="middle" fill="#94a3b8" font-size="9">
+      <text x="982" y="132" font-size="8.6">usercfg 8 · middleware 4</text>
+      <text x="982" y="143" font-size="8.6">wlan 4 · phoneapp 1+1</text>
+      <text x="982" y="154" font-size="8.6">osgi 30+30 · plugin 99</text>
+      <text x="982" y="165" font-size="9" font-weight="700" fill="#64748b">179 MiB</text>
+    </g>
+
+    <!-- boot + env bracket -->
+    <path d="M56 176 L56 172 M56 176 L78 176 L78 172" stroke="#94a3b8" stroke-width="1" fill="none"/>
+    <text x="56" y="194" font-size="10" fill="#64748b">0x0 boot 2 MiB ／ 0x180000 env 512 KiB（env 划自 boot 尾部）</text>
+
+    <!-- ============ layout 2 ============ -->
+    <text x="56" y="230" font-size="12.5" font-weight="700" fill="#334155">ZWRT layout 2 · 7 个分区 + env</text>
+
+    <g stroke="#ffffff" stroke-width="1">
+      <rect x="56"   y="244" width="16.5" height="54" fill="#fecaca"/>
+      <rect x="72.5" y="244" width="5.5"  height="54" fill="#bbf7d0"/>
+      <rect x="78"   y="244" width="352"  height="54" fill="#e2e8f0"/>
+      <rect x="430"  y="244" width="352"  height="54" fill="#e2e8f0"/>
+      <rect x="782"  y="244" width="66"   height="54" fill="#fde68a"/>
+      <rect x="848"  y="244" width="44"   height="54" fill="#f1f5f9"/>
+      <rect x="892"  y="244" width="180"  height="54" fill="#fbfdff"/>
+      <rect x="892"  y="244" width="180"  height="54" fill="url(#hatch)" stroke="none"/>
+      <rect x="1072" y="244" width="18"   height="54" fill="#f1f5f9"/>
+    </g>
+    <g text-anchor="middle" fill="#334155" font-size="11">
+      <text x="254" y="276">ubiconcat0 32 MiB</text>
+      <text x="606" y="276">kernel1 32 MiB</text>
+      <text x="815" y="276" font-size="10.5">others</text>
+      <text x="870" y="276" font-size="10.5">tags</text>
+      <text x="1081" y="276" font-size="8.5" fill="#475569">vid</text>
+    </g>
+    <g text-anchor="middle" fill="#94a3b8" font-size="9">
+      <text x="982" y="264">ubiconcat1</text>
+      <text x="982" y="278">rootfs 第二段</text>
+      <text x="982" y="292" font-size="9.8" font-weight="700" fill="#64748b">179 MiB</text>
+    </g>
+
+    <text x="56" y="316" font-size="10" fill="#64748b">0x0..0x4C00000 两套布局完全同址：kernel0 ≡ ubiconcat0，usercfg..plugin ≡ ubiconcat1</text>
+
+    <!-- ============ zoom: others ============ -->
+    <text x="120" y="358" font-size="12.5" font-weight="700" fill="#334155">others 放大 6 MiB @0x4200000 — bootweb 就住在这段空闲尾部</text>
+
+    <g stroke="#ffffff" stroke-width="1">
+      <rect x="120" y="378" width="150" height="72" fill="#f8fafc"/>
+      <rect x="120" y="378" width="6"   height="72" fill="#94a3b8"/>
+      <rect x="270" y="378" width="600" height="72" fill="#2563eb"/>
+      <rect x="870" y="378" width="150" height="72" fill="#eef2f7"/>
+      <rect x="945" y="378" width="75"  height="72" fill="#cbd5e1"/>
+    </g>
+    <g text-anchor="middle">
+      <text x="570" y="406" font-size="12.5" font-weight="700" fill="#ffffff">bootweb 4 MiB 窗口</text>
+      <text x="570" y="426" font-size="10.5" fill="#dbeafe">0x4300000 – 0x4700000（恒保护）</text>
+      <text x="982" y="418" font-size="9.5" fill="#475569">ZXICVID</text>
+    </g>
+    <g stroke="#bfdbfe" stroke-width="1" stroke-dasharray="3 3">
+      <path d="M270 428 L270 450 M307.5 428 L307.5 450"/>
+      <path d="M570 428 L570 450 M607.5 428 L607.5 450"/>
+    </g>
+
+    <g stroke="#cbd5e1" stroke-width="1">
+      <path d="M123 450 L123 460"/>
+      <path d="M289 450 L289 460"/>
+      <path d="M589 450 L589 460"/>
+      <path d="M982 450 L982 460"/>
+    </g>
+    <g font-size="10" fill="#64748b">
+      <text x="120" y="474">tag 120 B</text>
+      <text x="196" y="474">空闲 1 MiB</text>
+      <text x="982" y="474" text-anchor="middle">@+0x580000</text>
+      <text x="289" y="498" text-anchor="middle" fill="#1e40af">运行槽 0x4300000</text>
+      <text x="589" y="498" text-anchor="middle" fill="#1e40af">暂存槽 0x4500000 · TTL 救砖回退</text>
+    </g>
+
+    <!-- ============ legend ============ -->
+    <g>
+      <rect x="56" y="530" width="14" height="14" fill="#fecaca"/>
+      <text x="78" y="542" font-size="10.5" fill="#334155">锁定：BTL + U-Boot 代码 0x0..0x180000</text>
+
+      <rect x="352" y="530" width="14" height="14" fill="#bbf7d0"/>
+      <text x="374" y="542" font-size="10.5" fill="#334155">可写：env（改 bootcmd）</text>
+
+      <rect x="590" y="530" width="14" height="14" fill="#2563eb"/>
+      <text x="612" y="542" font-size="10.5" fill="#334155">bootweb 窗口（恒保护）</text>
+
+      <rect x="808" y="530" width="14" height="14" fill="#e2e8f0"/>
+      <text x="830" y="542" font-size="10.5" fill="#334155">分区数据</text>
+
+      <rect x="940" y="530" width="14" height="14" fill="#fbfdff" stroke="#e2e8f0"/>
+      <rect x="940" y="530" width="14" height="14" fill="url(#hatch)"/>
+      <text x="962" y="542" font-size="10.5" fill="#334155">压缩显示（非等比）</text>
+    </g>
+
+    <!-- ============ notes ============ -->
+    <g font-size="10.3" fill="#64748b">
+      <text x="56" y="596">· 非等比：0x4C00000..0xFF00000（179 MiB）压缩显示，其余按 11 px/MiB 等比。</text>
+      <text x="56" y="618">· 两套表物理互为覆盖，选错表只会被校验拒绝；运行时按 0x200000 首页内容自动识别（UBI# → ZWRT）。</text>
+      <text x="56" y="640">· 恢复 others 时必须跳过 bootweb 窗口，否则运行中的恢复镜像会把自己擦掉；该窗口只经 /api/upgrade 两阶段写入。</text>
+      <text x="56" y="668" font-size="9.5" fill="#94a3b8">数据源：src/layout.c bw_partitions() ／ include/bootweb.h BW_SG350H_*；改表请同步本图。</text>
+    </g>
+  </g>
+</svg>

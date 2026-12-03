@@ -110,6 +110,56 @@ OOB 64/128 B + 256 MiB"放行两种组合，并把命中的 `mtd geo=… name=�
 由驱动放 ECC）。未接受 4 KiB 页/256 KiB 块与 128 MiB SKU（分区表是 DTB 的 `/part@128`）。
 并行 NAND 的写路径待真机复验 ECC 放置。
 
+### SG350H 分区与 bootweb 占位
+
+![SG350H 分区与 bootweb 占位](docs/bootweb-layout-sg350h.svg)
+
+bootweb 住在 **others 分区尾部的 4 MiB 窗口 0x4300000..0x4700000**（others 起址 0x4200000 的 +1 MiB 处）。
+原厂在这段只写 others 开头的 120 字节 tag 和 +0x580000 的 ZXICVID 块，中间 4 MiB 两套布局都不用，
+所以刷它不影响系统启动；反过来，恢复 others 时必须跳过这个窗口，否则运行中的恢复镜像会把自己擦掉。
+
+#### 两套分区表（同一份镜像，运行时按 0x200000 首页内容识别）
+
+| 起始 | 大小 | 原厂 `sg350h-stock`（layout 3） | ZWRT `sg350h`（layout 2） | 写入策略 |
+|---|---|---|---|---|
+| 0x00000000 | 2 MiB | `boot`（含 `env` 512 KiB @0x180000） | 同左 | 0x0..0x180000 **锁定**；env 可写（改 bootcmd） |
+| 0x00200000 | 32 MiB | `kernel0` | `ubiconcat0` | 可写，raw 地址：仅 padbad + 全区无坏块 |
+| 0x02200000 | 32 MiB | `kernel1` | `kernel1` | 同上 |
+| 0x04200000 | 6 MiB | `others` | `others` | 可写，但 bootweb 窗口除外 |
+| 0x04800000 | 4 MiB | `tags`（parameter tags） | 同左 | 可写 |
+| 0x04C00000 | 179 MiB | `usercfg` … `plugin`（8 个分区） | `ubiconcat1` | 可写，MTD 后备：padbad/skipbad 均可 |
+| 0x0FF00000 | 1 MiB | `vid`（ZTE 名为 `GN25L95_datas`） | 同左 | 可写，raw 地址 |
+
+两套表**物理上互为覆盖**：原厂 `kernel0` 就是 ZWRT `ubiconcat0`，原厂 `usercfg..plugin` 就是
+ZWRT `ubiconcat1`；`0x0..0x4C00000` 段完全同址，差别只在名字和语义（原厂按分区直读，ZWRT 把两段拼成
+211 MiB 的 `ubi0`）。运行时读 0x200000 首页：`UBI#` → layout 2，ZTE 头 `99999999 44444444 55555555 aaaaaaaa`
+→ layout 3。选错表只会被校验拒绝，不会写错位置。
+
+原厂 179 MiB 段内的 8 个分区：
+
+| 起始 | 大小 | 名称 |
+|---|---|---|
+| 0x04C00000 | 8 MiB | `usercfg` |
+| 0x05400000 | 4 MiB | `middleware` |
+| 0x05800000 | 4 MiB | `wlan` |
+| 0x05C00000 | 2 MiB | `phoneapp0` |
+| 0x05E00000 | 2 MiB | `phoneapp1` |
+| 0x06000000 | 30 MiB | `osgi0` |
+| 0x07E00000 | 30 MiB | `osgi1` |
+| 0x09C00000 | 99 MiB | `plugin` |
+
+#### bootweb 自身的两个槽
+
+| 地址 | 用途 | 说明 |
+|---|---|---|
+| 0x04300000 | 运行槽 | `bootcmd` 里 `nand read 0x93000000 0x4300000 0x40000; bootm 0x93000000` 读的就是这里 |
+| 0x04500000 | 暂存槽 | 自升级先写这里并回读校验，通过后才重写运行槽；保留作 TTL 救砖副本 |
+
+镜像当前 0x2a000（168 KiB），每个槽只占 2 个 128 KiB 块；擦除和好块门禁都按**镜像实际覆盖的块**算，
+不是整个 4 MiB 窗口。`/api/upgrade` 要求这两块在两个槽里都是好块，否则 fail-closed 拒写——U-Boot 的
+`nand read` 遇坏块是紧凑跳过（数据整体前移、不补 0xFF），`bootm` 只会报 CRC 错。`bootcmd` 里的读取长度给到
+0x40000，是给后续版本增长留的余量（多读的部分 `bootm` 不解析）。
+
 ### 裸分区恢复（SG350H，2026-12-03）
 
 `/api/upload/restore/<分区名>[/<模式>]` 接受**单分区备份镜像**（如 `mtd7.bin`、`sg350h_backup_oob.sh` 产出的 padbad 备份）。模式判别以文件大小为主判据，服务端的大小表是权威：
