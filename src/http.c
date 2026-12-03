@@ -23,6 +23,7 @@ int bw_http_parse(const void *v,size_t n,struct bw_request *r,char error[BW_ERRO
     if(!(bw_string(r->path,"/")||bw_string(r->path,"/recover")||bw_string(r->path,"/api/state")||bw_string(r->path,"/api/upload")||
          bw_string(r->path,"/api/upload/stock")||bw_string(r->path,"/api/upload/zwrt")||
          bw_string(r->path,"/api/layouts")||bw_string(r->path,"/api/bootcmd")||
+         bw_string(r->path,"/api/diag")||
          bw_string(r->path,"/api/ubi-reset")||
          bw_string(r->path,"/api/upgrade")||
          bw_string(r->path,"/api/confirm")||bw_string(r->path,"/api/cancel")||bw_string(r->path,"/api/boot")||bw_string(r->path,"/api/reboot")||

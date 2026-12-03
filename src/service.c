@@ -244,6 +244,87 @@ static void state(struct server *s,int fd,int code) {
     if(o.overflow) {const char msg[]="{\"error\":\"status buffer limit\"}";reply(s,fd,409,"application/json",msg,sizeof(msg)-1);}
     else reply(s,fd,code,"application/json; charset=utf-8",o.data,o.n);
 }
+/* ---- read-only self test ------------------------------------------------
+ * Everything here runs inside the service loop: no erase, no write, no env
+ * change, so the page may call it even on a unit whose bootcmd is already
+ * broken. level is 2=pass, 1=warn, 0=fail; the page colours rows from this
+ * number and never from the prose, so rewording a message cannot turn a
+ * failure green. */
+static void diag_item(struct output *o,unsigned *count,const char *id,int level,const char *detail) {
+    if((*count)++)append(o,",");
+    append(o,"{\"id\":\"");append(o,id);append(o,"\",\"level\":");number(o,level);
+    append(o,",\"detail\":\"");append(o,detail);append(o,"\"}");
+}
+static void diag_run(struct server *s,int fd) {
+    struct output o;uint32_t off,good=0;uint64_t t0,t1;const struct bw_partition *ps;unsigned pc,i,items=0;
+    bw_zero(&o,sizeof(o));
+    t0=s->p->milliseconds?s->p->milliseconds(s->p->context):0;
+    append(&o,"{\"items\":[");
+    if(!s->p->nand.read||!s->p->nand.is_bad)
+        diag_item(&o,&items,"mtd",0,"未发现 mtd 读写入口");
+    else if(s->writer.oob_bytes==128)
+        diag_item(&o,&items,"mtd",2,"OOB 128 B，SPI-NAND 几何");
+    else if(s->writer.oob_bytes==64)
+        diag_item(&o,&items,"mtd",2,"OOB 64 B，并行 NAND 几何");
+    else
+        diag_item(&o,&items,"mtd",1,"OOB 不是 64/128 B");
+    ps=bw_partitions(s->task.layout,&pc);
+    if(!ps||!pc)diag_item(&o,&items,"layout",0,"分区表为空");
+    else {
+        int bad=0;
+        /* A sub-span is intentional: the SG350H tables list boot 0..0x200000
+         * and then env 0x180000..0x200000 inside it. Only a PARTIAL overlap
+         * (starts inside the previous span but ends past it) means the two
+         * write targets really do collide. */
+        for(i=1;i<pc;i++) {
+            uint64_t prev_end=(uint64_t)ps[i-1].offset+ps[i-1].size;
+            uint64_t end=(uint64_t)ps[i].offset+ps[i].size;
+            if(ps[i].offset<prev_end&&end>prev_end)bad=1;
+        }
+        if((uint64_t)ps[pc-1].offset+ps[pc-1].size>BW_FLASH_SIZE)bad=1;
+        diag_item(&o,&items,"layout",bad?0:2,bad?"分区部分重叠或越过 flash 末尾":"分区地址连续，未越过 flash");
+    }
+    diag_item(&o,&items,"base",s->base_known?2:0,s->base_known?"BTL 指纹在已知白名单":"BTL 指纹不在白名单");
+    if(!s->env_known)diag_item(&o,&items,"env",0,"env 块读取失败");
+    else if(!s->env.crc_ok)diag_item(&o,&items,"env",0,"env CRC 异常");
+    else diag_item(&o,&items,"env",2,"env CRC 正常");
+    if(!s->bootcmd_checked)diag_item(&o,&items,"bootcmd",1,"尚未探测 bootcmd");
+    else diag_item(&o,&items,"bootcmd",s->bootcmd_has_bootweb?2:0,
+                   s->bootcmd_has_bootweb?"bootcmd 已加载本页":"bootcmd 缺启动链，重启不会进本页");
+    /* The self-upgrade writes 512 KiB from the window start; four good blocks
+     * are what it needs, so report the count the executor will re-check. */
+    if(s->p->nand.is_bad)
+        for(off=BW_SG350H_BOOTWEB_OFFSET;off<BW_SG350H_BOOTWEB_OFFSET+BW_ERASE_SIZE*4;off+=BW_ERASE_SIZE)
+            if(!s->p->nand.is_bad(s->p->nand.context,off))good++;
+    if(!s->p->nand.is_bad)diag_item(&o,&items,"window",0,"没有坏块查询入口，无法确认窗口");
+    else diag_item(&o,&items,"window",good>=4?2:0,good>=4?"升级窗口 4 块全好":"升级窗口好块不足 4 个");
+    t1=s->p->milliseconds?s->p->milliseconds(s->p->context):0;
+    diag_item(&o,&items,"clock",(t1&&t1>=t0)?2:0,(t1&&t1>=t0)?"计时器单调":"计时器异常");
+    /* Same 32 bytes twice: catches a driver that returns stale or shifted data
+     * without touching the protected fingerprint region. */
+    {uint8_t first[32],*sc=(uint8_t *)s->p->scratch;int bad=0;
+     if(!sc||!s->p->nand.read)bad=1;
+     else if(s->p->nand.read(s->p->nand.context,BW_SG350H_BOOTWEB_OFFSET,sc,32))bad=1;
+     else {
+         for(i=0;i<32;i++)first[i]=sc[i];
+         if(s->p->nand.read(s->p->nand.context,BW_SG350H_BOOTWEB_OFFSET,sc,32))bad=1;
+         else for(i=0;i<32;i++)if(first[i]!=sc[i])bad=1;
+     }
+     diag_item(&o,&items,"read",bad?0:2,
+               (!sc||!s->p->nand.read)?"缺少 scratch 缓冲或读入口":(bad?"同一块两次读取不一致":"同一块两次读取一致"));}
+#if defined(__aarch64__)
+    {extern char __bss_end[];uintptr_t sp;__asm__ volatile("mov %0, sp":"=r"(sp));
+     diag_item(&o,&items,"stack",(sp>(uintptr_t)__bss_end+0x2000)?2:0,
+               (sp>(uintptr_t)__bss_end+0x2000)?"栈与 bss 不重叠":"栈余量不足");}
+#else
+    diag_item(&o,&items,"stack",1,"仅真机检查");
+#endif
+    {uintptr_t end=(uintptr_t)s->p->upload+(uintptr_t)s->p->upload_capacity;
+     diag_item(&o,&items,"buffer",end<=0xa0000000u?2:0,end<=0xa0000000u?"上传缓冲在 DRAM 内":"上传缓冲越界");}
+    t1=s->p->milliseconds?s->p->milliseconds(s->p->context):0;
+    append(&o,"],\"ms\":");number(&o,(uint32_t)(t1-t0));append(&o,"}");
+    reply(s,fd,200,"application/json; charset=utf-8",o.data,o.n);
+}
 static void reject(struct server *s,int fd,const char *msg) {
     struct output o;bw_zero(&o,sizeof(o));append(&o,"{\"error\":\"");append(&o,msg);append(&o,"\"}");reply(s,fd,409,"application/json",o.data,o.n);
 }
@@ -388,6 +469,7 @@ static void serve_one(struct server *s,int fast) {
         else if(bw_string(r.path,"/api/state")||bw_string(r.path,"/api/env"))state(s,fd,200);
         else if(bw_string(r.path,"/api/layouts"))layouts(s,fd);
         else if(bw_string(r.path,"/api/bootcmd"))bootcmd_get(s,fd);
+        else if(bw_string(r.path,"/api/diag"))diag_run(s,fd);
         else reject(s,fd,"GET route not allowed");
         goto close;
     }

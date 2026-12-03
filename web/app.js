@@ -40,11 +40,31 @@ view=v;
 $('restoreSel').classList.toggle('hidden',!isSG()||v!=='parts');
 $('viewWhole').classList.toggle('hidden',!isSG()||v!=='whole');
 $('viewTools').classList.toggle('hidden',!isSG()||v!=='tools');
+$('viewDiag').classList.toggle('hidden',!isSG()||v!=='diag');
 $('pnav').hidden=v!=='parts';
 $('vWhole').classList.toggle('hidden',!wholeAvail());
-$('vParts').classList.toggle('on',v==='parts');$('vWhole').classList.toggle('on',v==='whole');$('vTools').classList.toggle('on',v==='tools');
-if(v==='tools')loadBootcmd();}
-$('vParts').onclick=()=>showView('parts');$('vWhole').onclick=()=>showView('whole');$('vTools').onclick=()=>showView('tools');
+$('vParts').classList.toggle('on',v==='parts');$('vWhole').classList.toggle('on',v==='whole');$('vTools').classList.toggle('on',v==='tools');$('vDiag').classList.toggle('on',v==='diag');
+if(v==='tools')loadBootcmd();
+if(v==='diag'&&$('diagAuto').checked&&!diagRan)runDiag();}
+$('vParts').onclick=()=>showView('parts');$('vWhole').onclick=()=>showView('whole');$('vTools').onclick=()=>showView('tools');$('vDiag').onclick=()=>showView('diag');
+/* Read-only self test. The device returns level 2/1/0 per item; this function
+ * only paints them, so a message change can never turn a red row green. */
+let diagRan=false;
+async function runDiag(){
+const box=$('diagList'),ms=$('diagMs');box.textContent='';ms.textContent='运行中…';
+try{
+const r=await fetch('/api/diag',{cache:'no-store'});const v=await r.json();
+if(!r.ok)throw Error(v.error||('HTTP '+r.status));
+(v.items||[]).forEach(it=>{
+const row=document.createElement('div');row.className='dg l'+it.level;
+const dot=document.createElement('i');
+const name=document.createElement('b');name.textContent=it.id;
+const det=document.createElement('span');det.textContent=it.detail;
+row.append(dot,name,det);box.append(row);});
+ms.textContent=(v.ms||0)+' ms';diagRan=true;
+}catch(e){box.textContent='自检失败：'+e.message;ms.textContent='';}
+}
+$('diagRun').onclick=()=>{diagRan=false;runDiag();};
 const layoutNote=v=>v.layout==='f7005'?'（u-boot/others/parameter tags/kernel/ubi）':v.layout==='d840n-ubi'?'（boot/bootweb/kernel/dtb/ubi）':v.layout==='sg350h'||v.layout==='sg350h-stock'?'（左侧可切原厂/ZWRT 两张表）':'';
 const mb=n=>Math.round(n/1048576);
 const isSG=()=>state&&(state.layout==='sg350h'||state.layout==='sg350h-stock');
@@ -318,7 +338,7 @@ $('upload').disabled=sending||!state||state.state!=='idle';$('cancel').disabled=
 $('upgrade').disabled=sending||!canUpg||!$('upgfile').files[0]||!!upgradeTarget().error;
 $('upgNote').textContent=!isSG()?'':(!state||!state.can_upgrade?NO_WRITE:'');
 $('advBox').hidden=!(isSG()&&tableNow()==='zwrt');
-$('restoreSel').classList.toggle('hidden',!isSG()||view!=='parts');$('viewWhole').classList.toggle('hidden',!isSG()||view!=='whole');$('viewTools').classList.toggle('hidden',!isSG()||view!=='tools');
+$('restoreSel').classList.toggle('hidden',!isSG()||view!=='parts');$('viewWhole').classList.toggle('hidden',!isSG()||view!=='whole');$('viewTools').classList.toggle('hidden',!isSG()||view!=='tools');$('viewDiag').classList.toggle('hidden',!isSG()||view!=='diag');
 /* The device layout can change under us (a restore reboots into another
  * table), so re-check the whole-flash page here too. */
 $('vWhole').classList.toggle('hidden',!wholeAvail());if(view==='whole'&&!wholeAvail())showView('parts');

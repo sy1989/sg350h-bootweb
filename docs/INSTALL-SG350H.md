@@ -89,7 +89,7 @@ python tools/mk_sg350h_img.py            # -> out/bootweb-sg350h.img
 「整片写」是左栏独立的一页，固定按**原厂分区表**切片，与当前选中的表无关：分区按原厂 DTB 顺序列出，名称后标 mtd 编号（`whole（mtd0）` 整片视图 … `GN25L95_datas（mtd14）`），
 编号取自 `src/fdt.c:366` 的校验表，不是内部表行号；
 env 是 boot 尾部子区、不单独占 mtd，也不随整片写：整块读写在「bootweb 与 env」页的「高级模式」里。
-选中 ZWRT 表时这一页不出现（它固定按原厂表切片），左栏只剩「分区刷写」与「bootweb 与 env」。默认跳过整个 boot 分区（0x0..0x200000，含 BTL、U-Boot 代码与 env）；
+选中 ZWRT 表时这一页不出现（它固定按原厂表切片），左栏只剩「分区刷写」「bootweb 与 env」与「自检」。默认跳过整个 boot 分区（0x0..0x200000，含 BTL、U-Boot 代码与 env）；
 「同时写入 boot 分区」勾选框仅在固件报 `can_uboot_write=true` 时可用，否则灰色禁用——勾选才把这段一起写。
 
 需要真正解锁 U-Boot 代码区的人自行编译（放开后才会在 `/api/state` 报告 `can_uboot_write`）：

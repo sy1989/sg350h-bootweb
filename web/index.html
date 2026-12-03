@@ -12,7 +12,7 @@
 <select id="ptable"><option value="">跟随设备当前布局</option></select></label>
 <p id="pnote" class="hint"></p>
 </div>
-<nav id="vnav" aria-label="页面切换"><button id="vWhole" type="button">整片写</button><button id="vParts" type="button" class="on">分区刷写</button><button id="vTools" type="button">bootweb 与 env</button></nav>
+<nav id="vnav" aria-label="页面切换"><button id="vWhole" type="button">整片写</button><button id="vParts" type="button" class="on">分区刷写</button><button id="vTools" type="button">bootweb 与 env</button><button id="vDiag" type="button">自检</button></nav>
 <nav id="pnav" aria-label="分区列表"></nav>
 </aside>
 <main>
@@ -59,6 +59,11 @@ env 不在分区刷写里：改 bootcmd、整块备份/刷写 env 在「bootweb 
 <div class="row"><button id="envRead" type="button">读取</button><button id="envWrite" type="button" disabled>写入 env 块</button><span id="envNote" class="hint"></span></div>
 <small>整块覆盖：bootcmd、MAC、mtdparts 都变成镜像里的值，别机备份会连 MAC 一起改；只改启动命令用上面的编辑器。</small></details>
 </section>
+<section id="viewDiag" class="hidden"><h2>设备自检 <label class="adv"><input id="diagAuto" type="checkbox" checked>进入本页自动运行</label></h2>
+<p class="hint">只读检查：不擦除、不写入、不改 env。bootcmd 缺链、页面还没接上启动命令时也能跑。</p>
+<div class="row"><button id="diagRun" type="button">运行自检</button><span id="diagMs" class="hint"></span></div>
+<div id="diagList"></div>
+<small>判据：mtd 入口与 OOB、分区表连续性、BTL 指纹、env CRC、bootcmd 链、升级窗口好块、计时器单调、同块两次读取、栈与 bss、上传缓冲边界。任何一项红都先别刷写。</small></section>
 <section id="pkg1" class="pkg hidden"><h2>上传并校验更新包</h2><p>选择系统 sysupgrade.bin 或 uboot-update.tar。完整上传并通过全部检查之前，不擦除 Flash。</p><p>单包上限：<span id="limit">120 MiB</span>。</p>
 <input id="file" type="file" accept=".bin,.tar,.img,.ubi,.itb" aria-label="更新包"><br>
 <button id="upload" disabled>上传并校验</button><button id="cancel" disabled>清除未执行任务</button>

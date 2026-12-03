@@ -314,8 +314,6 @@ class NativeServiceTests(unittest.TestCase):
         self.assertEqual(transport.nand.events, [])
 
 
-if __name__ == "__main__":
-    unittest.main(verbosity=2)
 
 
 
@@ -354,6 +352,25 @@ class SG350HServiceTests(unittest.TestCase):
         self.assertEqual(first["body"]["board"], "star_sg350h")
         self.assertEqual(second["status"], 409)
         self.assertIn("writer is not implemented", second["body"]["error"])
+        self.assertEqual(transport.nand.events, [])
+
+    def test_diag_is_read_only_and_covers_every_item(self):
+        transport = MemoryHTTP(self.lib, layout="sg350h")
+        transport.add("GET", "/api/diag")
+        self.assertEqual(transport.run(), 0)
+        body = transport.responses[0]["body"]
+        self.assertEqual(transport.responses[0]["status"], 200)
+        items = {i["id"]: i for i in body["items"]}
+        self.assertEqual(set(items), {"mtd", "layout", "base", "env", "bootcmd",
+                                      "window", "clock", "read", "stack", "buffer"})
+        for item in items.values():
+            self.assertIn(item["level"], (0, 1, 2))
+            self.assertTrue(item["detail"])
+        self.assertEqual(items["layout"]["level"], 2)
+        self.assertEqual(items["base"]["level"], 2)
+        self.assertEqual(items["read"]["level"], 2)
+        self.assertIn("ms", body)
+        # The whole point: no erase and no write may be queued by a self test.
         self.assertEqual(transport.nand.events, [])
 
     def test_cross_target_switches_validation_table_both_ways(self):
@@ -1089,3 +1106,6 @@ class SG350HProbeWindowTests(unittest.TestCase):
         self.assertIn("invalid request token", transport.responses[-2]["body"]["error"])
         self.assertEqual(transport.responses[-1]["status"], 202)
 
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

@@ -68,3 +68,9 @@ details summary{cursor:pointer;color:var(--muted);font-size:.86rem}
 #viewTools .row{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-top:10px}
 #viewTools .row button{margin:0}
 #viewTools input[type=file]{margin-top:8px;font-size:.82rem}
+#diagList{display:flex;flex-direction:column;gap:6px;margin:12px 0}
+.dg{display:flex;align-items:baseline;gap:10px;padding:8px 12px;border:1px solid var(--border);border-radius:10px;background:var(--panel-2);font-size:.88rem}
+.dg i{width:8px;height:8px;border-radius:50%;flex:none;background:var(--muted)}
+.dg.l2 i{background:var(--good)}.dg.l1 i{background:var(--warn-fg)}.dg.l0 i{background:var(--bad)}
+.dg b{font:12px ui-monospace,monospace;min-width:5.5em;color:var(--muted);font-weight:400}
+.dg span{flex:1;line-height:1.45}
