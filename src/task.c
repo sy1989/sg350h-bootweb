@@ -1,9 +1,15 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 #include "internal.h"
 int bw_task_init(struct bw_task *t,void *buffer,size_t cap,const char *base,uint32_t layout,const char *token) {
+    uint32_t chip_oob;
     if(!t||!buffer||cap<1536||cap>BW_MAX_UPLOAD||!bw_hex64(base)||!bw_hex64(token)||
        layout>=BW_LAYOUT_COUNT)return -1;
+    /* The spare size belongs to the device, not to the task: keep it across a
+     * cross-target re-init so a later OOB restore is still checked against
+     * THIS chip instead of falling back to the 64/128 probe. */
+    chip_oob=t->chip_oob;
     bw_zero(t,sizeof(*t));t->buffer=buffer;t->capacity=cap;t->layout=layout;
+    t->chip_oob=chip_oob;
     bw_copy(t->base,base,65);bw_copy(t->token,token,65);return 0;
 }
 int bw_task_begin(struct bw_task *t,size_t n,uint64_t id) {

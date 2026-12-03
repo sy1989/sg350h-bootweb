@@ -1463,6 +1463,19 @@ class SG350HRestoreTests(EngineHarness, unittest.TestCase):
                 out += spare
         return bytes(out)
 
+    def test_task_reinit_keeps_the_chip_spare(self):
+        """A cross-target package upload calls bw_task_init() again; the spare
+        size is a device property and must survive that re-init, or the next
+        OOB restore would silently fall back to probing 64/128."""
+        task = Task()
+        buffer = C.create_string_buffer(0x20000)
+        args = (C.byref(task), C.cast(buffer, C.c_void_p), 0x20000,
+                self.core.base_for("sg350h").encode(), LAYOUTS["sg350h"], b"a" * 64)
+        self.assertEqual(self.core.lib.bw_task_init(*args), 0)
+        task.chip_oob = 128
+        self.assertEqual(self.core.lib.bw_task_init(*args), 0)
+        self.assertEqual(task.chip_oob, 128)
+
     def test_oob_stride_must_match_the_chip(self):
         """The spare size belongs to the NAND part: a 128-byte dump restored on
         a 64-byte chip (or the reverse) would mismatch every page."""
