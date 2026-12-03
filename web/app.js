@@ -44,12 +44,13 @@ $('viewDiag').classList.toggle('hidden',!isSG()||v!=='diag');
 $('pnav').hidden=v!=='parts';
 $('vWhole').classList.toggle('hidden',!wholeAvail());
 $('vParts').classList.toggle('on',v==='parts');$('vWhole').classList.toggle('on',v==='whole');$('vTools').classList.toggle('on',v==='tools');$('vDiag').classList.toggle('on',v==='diag');
-if(v==='tools')loadBootcmd();
-if(v==='diag'&&$('diagAuto').checked&&!diagRan)runDiag();}
+if(v==='tools')loadBootcmd();}
+/* The self test never runs by itself. It reads the NAND twice and it is the
+ * only page that talks to hardware without the operator having asked, so the
+ * run always comes from the button. */
 $('vParts').onclick=()=>showView('parts');$('vWhole').onclick=()=>showView('whole');$('vTools').onclick=()=>showView('tools');$('vDiag').onclick=()=>showView('diag');
 /* Read-only self test. The device returns level 2/1/0 per item; this function
  * only paints them, so a message change can never turn a red row green. */
-let diagRan=false;
 async function runDiag(){
 const box=$('diagList'),ms=$('diagMs');box.textContent='';ms.textContent='运行中…';
 try{
@@ -61,10 +62,10 @@ const dot=document.createElement('i');
 const name=document.createElement('b');name.textContent=it.id;
 const det=document.createElement('span');det.textContent=it.detail;
 row.append(dot,name,det);box.append(row);});
-ms.textContent=(v.ms||0)+' ms';diagRan=true;
+ms.textContent=(v.ms||0)+' ms';
 }catch(e){box.textContent='自检失败：'+e.message;ms.textContent='';}
 }
-$('diagRun').onclick=()=>{diagRan=false;runDiag();};
+$('diagRun').onclick=runDiag;
 /* Same row renderer, but the device decides valid/pressed and the text; this
  * only paints. Kept out of runDiag() on purpose: the read touches two MMIO
  * apertures the vendor U-Boot may not map, and a fault there would kill the

@@ -59,7 +59,7 @@ env 不在分区刷写里：改 bootcmd、整块备份/刷写 env 在「bootweb 
 <div class="row"><button id="envRead" type="button">读取</button><button id="envWrite" type="button" disabled>写入 env 块</button><span id="envNote" class="hint"></span></div>
 <small>整块覆盖：bootcmd、MAC、mtdparts 都变成镜像里的值，别机备份会连 MAC 一起改；只改启动命令用上面的编辑器。</small></details>
 </section>
-<section id="viewDiag" class="hidden"><h2>设备自检 <label class="adv"><input id="diagAuto" type="checkbox" checked>进入本页自动运行</label></h2>
+<section id="viewDiag" class="hidden"><h2>设备自检</h2>
 <p class="hint">只读检查：不擦除、不写入、不改 env。bootcmd 缺链、页面还没接上启动命令时也能跑。</p>
 <div class="row"><button id="diagRun" type="button">运行自检</button><span id="diagMs" class="hint"></span></div>
 <div id="diagList"></div>
