@@ -98,7 +98,9 @@
               note: head + '相等：padbad（绝对偏移写，超过单包上限自动切片）'};
     if (size < part.size) {
       if (size % es)
-        return {ok: false, mode: '', note: head + '更小但未按 ' + (es / 1024) + ' KiB 对齐：服务端会拒绝'};
+        return {ok: false, mode: '',
+                note: head + '更小且未按 ' + (es / 1024) + ' KiB 对齐（差 ' +
+                      (es - size % es) + ' 字节到整块边界）：备份必须整块对齐，请重新 dump 整个分区'};
       if (size > cap)
         return {ok: false, mode: 'skipbad',
                 note: head + '紧凑（skipbad）备份超过单包上限，紧凑写不能切片：请改用 padbad 或整片备份'};

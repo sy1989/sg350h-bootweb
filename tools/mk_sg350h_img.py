@@ -45,7 +45,16 @@ def main():
 
     with open(a.bin, "rb") as f:
         data = f.read()
-    if len(data) > SLOT_LIMIT:
+    raw = len(data)
+    # Pad the uImage PAYLOAD so the whole file (64-byte header included) ends on
+    # an erase-block boundary. Everything downstream works in 128 KiB blocks:
+    # `nand write`, the web self-upgrade, and `nand read ... 0x40000` in the
+    # bootcmd. A 192 KiB image would leave half of the second block holding
+    # whatever was there before. The padding is part of the payload, so the
+    # uImage size field and data CRC cover it and bw_upgrade_validate() still
+    # matches exactly. 0xFF is inert for both bootm and the flasher.
+    data += b"\xff" * (-(len(data) + 64) % 0x20000)
+    if len(data) + 64 > SLOT_LIMIT:
         sys.exit("bootweb image exceeds the %d-byte window at 0x4300000" % SLOT_LIMIT)
 
     if a.entry is None:
@@ -66,9 +75,10 @@ def main():
     with open(out, "wb") as f:
         f.write(hdr + data)
     blob = hdr + data
-    total = (len(blob) + 0x1FFF) & ~0x1FFF  # page-aligned nand write length
-    print("wrote %s (%d bytes) load=0x%08x entry=0x%08x data_crc=0x%08x whole_crc=0x%08x"
-          % (out, len(blob), a.load, a.entry,
+    total = len(blob)
+    assert total % 0x20000 == 0, "image is not erase-block aligned"
+    print("wrote %s (%d bytes = %d payload + %d pad) load=0x%08x entry=0x%08x data_crc=0x%08x whole_crc=0x%08x"
+          % (out, len(blob), raw, len(data) - raw, a.load, a.entry,
              zlib.crc32(data) & 0xffffffff, zlib.crc32(blob) & 0xffffffff))
     print("nand write length: 0x%x (%d)" % (total, total))
     print("install: tftpboot 0x93000000 %s" % os.path.basename(out))

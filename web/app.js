@@ -105,7 +105,7 @@ if(mode==='padbad'&&file.size!==p.size)return log('padbad 备份必须与分区�
 if(mode==='oob'&&k.mode!=='oob')return log('该文件不是本芯片的整片 OOB（页数×('+g.page+'+'+BWCore.spares(g).join('/')+')）：'+k.note);
 if(mode==='skipbad'){
  if(file.size>maxUpload)return log('紧凑（skipbad）备份 '+mb(file.size)+' MiB 超过单包上限，且紧凑写不能切片：请改用 padbad 或整片备份');
- if(file.size%g.erase)return log('skipbad 备份必须按 '+(g.erase/1024)+' KiB 块对齐，当前 '+file.size+' 字节');
+ if(file.size%g.erase)return log('skipbad 备份必须按 '+(g.erase/1024)+' KiB 整块对齐（差 '+((g.erase-file.size%g.erase))+' 字节），当前 '+file.size+' 字节：请重新 dump 整个分区');
  if(file.size>p.size)return log('skipbad 备份不能大于分区');
  if(p.raw)return log(p.name+' 按固定偏移读，紧凑写会移动内容：请用 padbad');
  sending=true;buttons();try{$('uploadText').textContent='0 / '+file.size+' 字节';

@@ -96,11 +96,11 @@ tftpboot 0x93000000 bootweb-sg350h.img
 # 2. 擦除 others 空闲尾部（不要动 0x4200000..0x4300000 的 tag 与 0x4780000 的 VID 块）
 nand erase 0x4300000 0x400000
 
-# 3. 写入（长度用镜像实际值，mk_sg350h_img.py 会打印，页对齐；当前 0x30000）
-nand write 0x93000000 0x4300000 0x30000
+# 3. 写入（长度用镜像实际值，mk_sg350h_img.py 会打印；镜像已填充到 128 KiB 整块，当前 0x40000）
+nand write 0x93000000 0x4300000 0x40000
 
 # 4. 试运行（不改动 bootcmd）
-nand read 0x93000000 0x4300000 0x30000
+nand read 0x93000000 0x4300000 0x40000
 bootm 0x93000000 serve
 ```
 
@@ -140,7 +140,7 @@ setenv bootcmd 'nand read 0x93000000 0x4300000 0x40000; bootm 0x93000000; zxboot
 saveenv
 ```
 
-- 读取长度故意给到 0x40000（镜像当前 0x30000，192 KiB，仍占 2 个 128 KiB 块）：留出后续版本增长的余量，bootcmd 不用跟着改；
+- 镜像在打包时就填充到 0x40000（256 KiB = 2 个整块），负载约 189 KiB：文件、uImage 的 size 字段、`nand write` 长度和 bootcmd 的读长度都是 0x40000，不会再出现「写 1.5 块、第二块后半是旧内容」的情况；
   `nand_read_skip_bad` 是“凑够长度为止”，多读的部分 bootm 不解析。
 - `; zxboot` 兜底：5 秒窗口内无人访问 `/recover` 即返回，原厂系统照常启动。
 - 只想手动进入时不要改 bootcmd，保留 `bootweb` 变量即可：
@@ -192,9 +192,9 @@ saveenv
 若运行槽写坏（bootm 启动失败停提示符），暂存槽 0x4500000 仍有一份完整镜像：
 
 ```
-nand read 0x93000000 0x4500000 0x30000
+nand read 0x93000000 0x4500000 0x40000
 nand erase 0x4300000 0x400000
-nand write 0x93000000 0x4300000 0x30000
+nand write 0x93000000 0x4300000 0x40000
 nand read 0x93000000 0x4300000 0x40000; bootm 0x93000000 serve
 ```
 

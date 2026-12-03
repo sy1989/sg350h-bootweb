@@ -1418,7 +1418,12 @@ class SG350HRestoreTests(EngineHarness, unittest.TestCase):
     def test_rejects_oob_sized_misaligned_and_manual_mismatch(self):
         image = bytes(range(256)) * (0x800000 // 256)
         self.reject(image + b"\xff", "usercfg", "larger than the partition")
-        self.reject(image[:0x200001], "usercfg", "block-aligned")
+        # Not merely "too small": a backup ends on an erase-block boundary, and
+        # the message has to say so (padding the tail would erase the rest of
+        # that block). The kernel FIT from the field log (0x6ea800) is the same
+        # shape: page-aligned, block-misaligned.
+        self.reject(image[:0x200001], "usercfg", "not erase-block aligned")
+        self.reject(image[:0x6ea800], "usercfg", "re-dump the whole partition")
         self.reject(image[:0x400000], "usercfg", "exactly partition-sized", mode=1)
         # A skipbad request for a partition-sized image is pointless but sound:
         # it only survives when every block is good (checked at execute time).
@@ -1927,3 +1932,36 @@ class WholeFlashSliceTests(unittest.TestCase):
         _, out = self.plan(upload_capacity=4 * 1024 * 1024)
         self.assertEqual(out["pad"]["maxLen"], 4 * 1024 * 1024)
         self.assertGreater(out["pad"]["count"], out["pad"]["total"] // (8 * 1024 * 1024))
+
+
+class Sg350hImagePackTests(unittest.TestCase):
+    """tools/mk_sg350h_img.py: the packed image must end on an erase-block
+    boundary. `nand write`, the web self-upgrade and the bootcmd's
+    `nand read ... 0x40000` all work in 128 KiB blocks, so a 192 KiB image
+    would leave the second half of block 1 holding stale bytes."""
+
+    def pack(self, size):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            (tmp / "b.bin").write_bytes(b"\x11" * size)
+            elf = bytearray(0x40)
+            elf[:4] = b"\x7fELF"
+            elf[0x18:0x20] = (0x93000000).to_bytes(8, "little")
+            (tmp / "b.elf").write_bytes(bytes(elf))
+            out = tmp / "img.bin"
+            done = subprocess.run(
+                [sys.executable, str(ROOT / "tools/mk_sg350h_img.py"),
+                 "--bin", str(tmp / "b.bin"), "--elf", str(tmp / "b.elf"),
+                 "--out", str(out)], capture_output=True, text=True)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            return out.read_bytes()
+
+    def test_image_end_size_field_and_crc_cover_the_padding(self):
+        for size in (0x1000, 0x2F1E8, 0x40000 - 64):
+            image = self.pack(size)
+            self.assertEqual(len(image) % 0x20000, 0,
+                             "image of %d bytes is not 128 KiB aligned" % size)
+            self.assertEqual(int.from_bytes(image[12:16], "big"), len(image) - 64,
+                             "uImage size field must include the padding")
+            self.assertEqual(int.from_bytes(image[24:28], "big"),
+                             zlib.crc32(image[64:]), "data CRC must cover the padding")

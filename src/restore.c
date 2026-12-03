@@ -76,6 +76,13 @@ int bw_restore_validate(const void *v,size_t n,uint32_t layout,const char *parti
              if(n==(size_t)whole*(BW_PAGE_SIZE+cand[c])) {oob=cand[c];break;}}
         if(n>size&&!oob)
             return bw_fail(error,"image is larger than the partition but is not a whole-partition OOB dump for this chip's spare size");
+        /* A backup covers whole erase blocks: a full partition, or a compacted
+         * one that is still block-aligned. A short, unaligned file would need a
+         * partial last block, and NAND erases 128 KiB at a time -- the rest of
+         * that block (old partition content) would be destroyed. Refuse instead
+         * of padding the tail with 0xFF and calling it restored. */
+        if(mode==BW_RESTORE_AUTO&&n!=size&&!oob&&n%BW_ERASE_SIZE)
+            return bw_fail(error,"image is shorter than the partition and not erase-block aligned (128 KiB): a partial last block cannot be written, re-dump the whole partition");
         if(mode==BW_RESTORE_AUTO)
             /* Equal size -> padbad. When a partition has no bad blocks both
              * encodings are byte-identical, so padbad is always the safe pick. */
@@ -85,7 +92,7 @@ int bw_restore_validate(const void *v,size_t n,uint32_t layout,const char *parti
         if(mode==BW_RESTORE_PADBAD&&n!=size)
             return bw_fail(error,"padbad restore requires an image exactly partition-sized");
         if(mode==BW_RESTORE_SKIPBAD&&n%BW_ERASE_SIZE)
-            return bw_fail(error,"skipbad restore requires a block-aligned image size");
+            return bw_fail(error,"skipbad restore requires a block-aligned image size (128 KiB); re-dump the whole partition");
         if(mode==BW_RESTORE_SKIPBAD&&(part->flags&BW_PART_RAW_ADDR))
             return bw_fail(error,"partition is read at fixed offsets; a compacted restore would move the content (padbad required)");
         span=size;
