@@ -97,8 +97,30 @@ const windows = {
   short: api.windowSlice(0x100000, g.page, g.page, 1048576, 4 * 1048576),
 };
 
+// bootcmd chain: the read length must follow the chosen image (512 KiB floor,
+// rounded up to an erase block), and a half chain (nand read with no bootm)
+// must be repaired into a full one. No file chosen keeps an already installed
+// large length instead of silently truncating bootm's read.
+const S = 'zxboot';
+const full = a => 'nand read 0x93000000 ' + a + ' 0x80000; bootm 0x93000000';
+const bootcmd = {
+  len: [api.readLength(0), api.readLength(0x80000), api.readLength(0x80001),
+        api.readLength(0x90000), api.readLength(0xa0000)],
+  prepend: api.chainText(S, 0x4300000, 0),
+  moveAddr: api.chainText(full('0x4300000') + '; ' + S, 0x4500000, 0),
+  growLen: api.chainText(full('0x4300000') + '; ' + S, 0x4300000, 0xa0000),
+  halfChain: api.chainText('nand read 0x93000000 0x4300000 0x80000; ' + S, 0x4300000, 0),
+  hasExact: api.hasChain(full('0x4300000') + '; ' + S, 0x4300000, 0),
+  hasWrongAddr: api.hasChain(full('0x4300000') + '; ' + S, 0x4500000, 0),
+  hasHalf: api.hasChain('nand read 0x93000000 0x4300000 0x80000; ' + S, 0x4300000, 0),
+  hasStaleLen: api.hasChain(full('0x4300000') + '; ' + S, 0x4300000, 0xa0000),
+  hasUnaligned: api.hasChain('nand read 0x93000000 0x4300001 0x80000; bootm 0x93000000; ' + S, undefined, 0),
+  keepsBigLen: api.hasChain('nand read 0x93000000 0x4300000 0xa0000; bootm 0x93000000; ' + S, 0x4300000, 0),
+  repairBigLen: api.chainText('nand read 0x93000000 0x4300000 0xa0000; bootm 0x93000000; ' + S, 0x4500000, 0),
+};
+
 console.log(JSON.stringify({
-  geometry: g, kinds, files, blanks, windows,
+  geometry: g, kinds, files, blanks, windows, bootcmd,
   runs: Object.fromEntries(parts.map(p => [p.name, api.writableRuns(p, g)])),
   pad: summary(pad), oob: summary(oob), single: summary(single), plugin: summary(plugin),
   rawPad: summary(rawPad), rawOob: summary(rawOob),

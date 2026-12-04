@@ -2311,6 +2311,39 @@ class WholeFlashSliceTests(unittest.TestCase):
                                    str(source)], capture_output=True, text=True, check=True)
         return state, json.loads(done.stdout)
 
+    def test_bootcmd_read_length_follows_the_chosen_image(self):
+        """A uImage past 512 KiB needs a longer `nand read` or bootm starts on
+        a truncated payload. The packer rounds up to a 128 KiB block, so the
+        page must do the same -- but with no file chosen it must keep the
+        length already on the device instead of cutting a big image down."""
+        _, out = self.plan()
+        b = out["bootcmd"]
+        self.assertEqual(b["len"], [0x80000, 0x80000, 0xa0000, 0xa0000, 0xa0000])
+        tail = "; zxboot"
+        self.assertEqual(b["prepend"],
+                         "nand read 0x93000000 0x4300000 0x80000; bootm 0x93000000" + tail)
+        self.assertEqual(b["growLen"],
+                         "nand read 0x93000000 0x4300000 0xa0000; bootm 0x93000000" + tail)
+        self.assertEqual(b["moveAddr"],
+                         "nand read 0x93000000 0x4500000 0x80000; bootm 0x93000000" + tail)
+        self.assertEqual(b["repairBigLen"],
+                         "nand read 0x93000000 0x4500000 0xa0000; bootm 0x93000000" + tail)
+
+    def test_bootcmd_half_chain_is_not_counted_and_is_repaired(self):
+        """A bare `nand read` loads bytes but never boots them. hasChain must
+        call that missing (so the fix fires), and chainText must add bootm
+        in place instead of only rewriting the address."""
+        _, out = self.plan()
+        b = out["bootcmd"]
+        self.assertTrue(b["hasExact"])
+        self.assertFalse(b["hasWrongAddr"])
+        self.assertFalse(b["hasHalf"])
+        self.assertFalse(b["hasStaleLen"])
+        self.assertFalse(b["hasUnaligned"])
+        self.assertTrue(b["keepsBigLen"])
+        self.assertEqual(b["halfChain"],
+                         "nand read 0x93000000 0x4300000 0x80000; bootm 0x93000000; zxboot")
+
     def test_bootweb_window_is_empty_only_when_erased_or_zero(self):
         """The "others" warning and the bootcmd offer hang off this answer: a
         wrong one either scares the operator off a good image or lets a blank

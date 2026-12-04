@@ -70,10 +70,10 @@ env 不在分区刷写里：改 bootcmd、整块备份/刷写 env 在「bootweb 
 <details open><summary>bootcmd（env 块里只改这一个变量）</summary>
 <label for="bootcmd">bootcmd</label>
 <textarea id="bootcmd" rows="3" spellcheck="false" placeholder="例如：zxboot，或 nand read 0x93000000 0x4300000 0x80000; bootm 0x93000000; zxboot"></textarea>
-<div class="row" id="bootcmdBuilder"><span class="hint">系统启动 <code>zxboot</code>（固定，不在这里改）</span><label for="bcEntry" class="hint">本页入口</label><select id="bcEntry"><option value="">不加（开机直接启动系统）</option><option value="nand read 0x93000000 0x4300000 0x80000; bootm 0x93000000;">加在前面（先给 5 秒进本页）</option></select></div>
+<div class="row" id="bootcmdBuilder"><span class="hint">系统启动 <code>zxboot</code>（固定，不在这里改）</span><label for="bcEntry" class="hint">本页入口</label><select id="bcEntry"><option value="">不加（开机直接启动系统）</option><option value="1">加在前面（先给 5 秒进本页）</option></select></div>
 <div class="row"><span id="bcNote" class="hint">系统启动固定 zxboot（双槽校验，kernel0 坏了自动切 kernel1）；这里只决定开机是否先进本页，点「写入 bootcmd」才生效。</span></div>
 <div class="row"><button id="bootcmdRead" type="button">重新读取</button><button id="bootcmdWrite" type="button" disabled>写入 bootcmd</button><span id="bootcmdNote" class="hint"></span></div>
-<small>只替换 bootcmd，其余变量（MAC、mtdparts、bootargs）逐字节保留；整块 512 KiB 擦写后回读 CRC。写错可能无法启动，仍需整片备份或串口救援。</small></details>
+<small>只替换 bootcmd，其余变量（MAC、mtdparts、bootargs）逐字节保留；只擦写首个好块（首块坏时写第二块），尾部块保持不动，4 字节 CRC 覆盖整块并整块回读校验。写错可能无法启动，仍需整片备份或串口救援。</small></details>
 <details id="envBox" open hidden><summary>bootenv 块备份与刷写（0x180000–0x200000，512 KiB）</summary>
 <p id="envInfo" class="hint"></p>
 <label for="envfile">env 镜像（必须整块 512 KiB）</label><input id="envfile" type="file" accept=".bin">

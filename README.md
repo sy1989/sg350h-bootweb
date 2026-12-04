@@ -50,7 +50,7 @@ python tools/build.py --sg350h --vendor-write
 python tools/mk_sg350h_img.py --bin .build/bootweb-write-sg350h.bin --out out/bootweb-sg350h-upgrade.img
 ```
 
-两者都是 legacy uImage，load/entry `0x93000000`，填充到固定的 `0x80000`（512 KiB，4 个擦除块，与 bootcmd 的读长度一致）；`--sg350h-base <SHA256>` 可覆盖 `0x0..0x20000` BTL 指纹（默认取本机实测值，不匹配则拒绝启动）。页面「设备信息」的版本来自 `BW_VERSION`（当前 `2026.12.03`）。首次刷入的 TTL/TFTP 步骤、回退与自检清单见 `docs/INSTALL-SG350H.md`。
+两者都是 legacy uImage，load/entry `0x93000000`，最小填充到 `0x80000`（512 KiB，4 个擦除块），代码+页面超出时按 128 KiB 向上增长，bootcmd 的读长度按镜像实际大小自动写；`--sg350h-base <SHA256>` 可覆盖 `0x0..0x20000` BTL 指纹（默认取本机实测值，不匹配则拒绝启动）。页面「设备信息」的版本来自 `BW_VERSION`（当前 `2026.12.03`）。首次刷入的 TTL/TFTP 步骤、回退与自检清单见 `docs/INSTALL-SG350H.md`。
 
 不想接 TTL 的话，`tools/sg350h-kexec/` 是第二条安装路径：用 kexec 把**当前内核 + 改过 `read-only` 属性名的 live FDT** 跳起来，initramfs 里写 bootweb 和 env，写完自动重启回原系统——kexec 本身不写 flash，写坏了断电即可回来。见该目录的 `README.md`。
 
@@ -128,7 +128,7 @@ ZWRT 表 7 个 mtd：`boot`(0)、`ubiconcat0`(1)、`kernel1`(2)、`others`(3)、
 | `0x04300000` | 运行槽 | `bootcmd` 里 `nand read 0x93000000 0x4300000 0x80000; bootm 0x93000000` 读的就是这里 |
 | `0x04500000` | 第二副本（高级模式可选） | 高级模式可把镜像写到窗口内任意地址（未对齐自动上取整到下一个 128 KiB 块首）；bootcmd 默认仍指 `0x4300000`，写到别处本身不改启动项，但勾选「升级后自动补命令」时会按目标地址改写链 |
 
-镜像填充到固定的 `0x80000`（512 KiB，4 个 128 KiB 整块，与 `bootcmd` 的读长度一致；代码+页面约 250 KiB，其余是 `0xFF` 填充，留给页面继续长）；写入是**紧凑**的：镜像第 k 块落到从目标地址起的第 k 个好块，坏块跳过而不是拒写，与 `bootcmd` 的 `nand read`（`nand_read_skip_bad`）同一顺序；窗口内好块不够放下镜像时 fail-closed 拒写，并提示换一个更靠前的地址。
+镜像最小填充到 `0x80000`（512 KiB，4 个 128 KiB 整块；代码+页面约 250 KiB，其余是 `0xFF` 填充），超出时按 128 KiB 向上增长，`bootcmd` 的读长度跟着镜像实际大小走；写入是**紧凑**的：镜像第 k 块落到从目标地址起的第 k 个好块，坏块跳过而不是拒写，与 `bootcmd` 的 `nand read`（`nand_read_skip_bad`）同一顺序；窗口内好块不够放下镜像时 fail-closed 拒写，并提示换一个更靠前的地址。
 
 ### 两种 NAND 载体
 
@@ -206,7 +206,7 @@ Bad eraseblock 1537 at 0x00000c020000
 
 env 是 `0x180000` 起的 512 KiB 单副本（CRC 覆盖整块、无 envver、无副本序号），原厂 15 条变量顺序为 `baudrate`、`bootargs`、`bootcmd=zxboot`、…、`stdout`。`/api/env-repair` 对两套 SG350H 布局直接拒绝：旧机型的 128 KiB 双副本修复模板不能套用到这块单副本 env 上。
 
-设备会在开机、`POST /api/bootcmd` 之后、`/api/upgrade` 完成之后各读一次 bootcmd（不进状态轮询），判断值里是否同时含 `0x4300000` 与 `0x93000000`。缺命令时卡片上方出黄色横幅和「补上启动命令」按钮，按钮**重新读设备上的当前值**，拼成 `nand read 0x93000000 0x4300000 0x80000; bootm 0x93000000; <原命令>` 再让你确认——新命令在前、原命令兜底，bootweb 镜像坏了仍会回到系统。
+设备会在开机、`POST /api/bootcmd` 之后、`/api/upgrade` 完成之后各读一次 bootcmd（不进状态轮询），先粗判值里是否同时含 `0x4300000` 与 `0x93000000`。缺命令时卡片上方出黄色横幅和「补上启动命令」按钮；按钮**重新读设备上的当前值**，再按完整判据检查地址（升级窗口内、128 KiB 对齐且等于目标地址）、`bootm` 与读长度（按当前选中镜像大小，最小 `0x80000`，超过按 128 KiB 向上取整）。地址不同或读长度旧了只替换这段；只有半截 `nand read` 缺 `bootm` 时补成完整链；完全没有链才前置 `nand read 0x93000000 <目标> <读长度>; bootm 0x93000000; <原命令>`。写入前确认完整文本，新命令在前、原命令兜底，bootweb 镜像坏了仍会回到系统。没选镜像文件时保留链里已有的合法读长度，避免把已装的大镜像截成 512 KiB。
 
 ### 刷写 `others` 前先看 bootweb 窗口
 

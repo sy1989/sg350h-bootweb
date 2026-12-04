@@ -8,8 +8,9 @@ header produced by tools/build.py --sg350h --vendor-ram.
 
 The image is written to the free tail of "others" (0x4300000..0x4700000, a
 4 MiB window that the vendor never touches), so the practical size ceiling is
-that window; the image is padded to a fixed 512 KiB so bootcmd always reads
-the same length.
+that window. The image is padded to at least 512 KiB and grows by whole 128 KiB
+erase blocks when the payload needs more; the page derives the bootcmd read
+length from the selected .img so it always matches the written image.
 
 Usage:
   python3 tools/mk_sg350h_img.py                # -> out/bootweb-sg350h.img
@@ -48,10 +49,11 @@ def main():
     with open(a.bin, "rb") as f:
         data = f.read()
     raw = len(data)
-    # Pad to a FIXED 512 KiB (4 erase blocks): that is what bootcmd reads
-    # (`nand read ... 0x80000`), so the read length never has to change when the
-    # embedded page grows, and the image has ~230 KiB of headroom before the
-    # next block. Everything downstream works in 128 KiB blocks: `nand write`,
+    # Pad to at least 512 KiB (4 erase blocks), growing by whole 128 KiB blocks
+    # when the payload needs more. The page checks the selected .img size and
+    # writes that length into the bootcmd chain (`nand read ... 0x80000` /
+    # `0xa0000` / ...), so the chain always reads exactly what a self-upgrade
+    # writes. Everything downstream works in 128 KiB blocks: `nand write`,
     # the web self-upgrade, and the bootcmd `nand read`. The padding is part of
     # the payload, so the uImage size field and data CRC cover it and
     # bw_upgrade_validate() still matches exactly. 0xFF is inert for both bootm

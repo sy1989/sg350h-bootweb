@@ -203,10 +203,75 @@
                   spares(g).join('/') + ')），也不是整片 dump：服务端会拒绝'};
   }
 
+  /* --- bootcmd chain for the bootweb image -------------------------------
+   * The chain is `nand read 0x93000000 <addr> <len>; bootm 0x93000000`. Both
+   * halves are required: a bare `nand read` only loads bytes into RAM and the
+   * board never boots the image. READLEN follows the chosen image, not a fixed
+   * 0x80000: tools/mk_sg350h_img.py pads the uImage to a 128 KiB multiple and
+   * grows it past 512 KiB when the binary needs it, so a bigger image needs a
+   * longer `nand read` or bootm starts on a truncated payload. */
+  const UPG_START = 0x4300000, UPG_END = 0x4700000, UPG_BLOCK = 0x20000;
+  const UPG_HDR = 64, READLEN_MIN = 0x80000;
+  const CHAIN_RE = /(nand\s+read\s+0x93000000\s+)0x[0-9a-fA-F]+\s+0x[0-9a-fA-F]+/i;
+  const BOOTM_RE = /bootm\s+0x93000000/i;
+  const hex = n => '0x' + n.toString(16);
+
+  /* Read length of the image at hand: at least 512 KiB, rounded UP to whole
+   * erase blocks. The packed .img is already block aligned, so this matches
+   * the length a self-upgrade writes (mk_sg350h_img.py grows it past 512 KiB
+   * when the binary needs the room). */
+  function readLength(fileBytes) {
+    const n = Number(fileBytes) || 0;
+    return Math.max(READLEN_MIN, Math.ceil(n / UPG_BLOCK) * UPG_BLOCK);
+  }
+  /* Parse the chain's address and read length. `addr` is null with no read;
+   * `len` is null when absent or not a block-aligned length >= 512 KiB. */
+  function chainParts(text) {
+    const m = /(?:^|[;\s])nand\s+read\s+0x93000000\s+0x([0-9a-fA-F]+)\s+0x([0-9a-fA-F]+)/i.exec(text || '');
+    const addr = m ? Number.parseInt(m[1], 16) : null;
+    const raw = m ? Number.parseInt(m[2], 16) : 0;
+    return {addr: addr, len: raw >= READLEN_MIN && !(raw % UPG_BLOCK) ? raw : null,
+            bootm: BOOTM_RE.test(text || '')};
+  }
+  /* Address the chain really loads, or null when there is no `nand read`. */
+  function chainAddr(text) { return chainParts(text).addr; }
+  /* Which length to write: a chosen image pins it exactly; with no file the
+   * existing valid length survives (a big installed image must not be cut to
+   * 512 KiB just because the operator never picked a file). */
+  function chainLength(fileBytes, existing) {
+    return (Number(fileBytes) || 0) > 0 ? readLength(fileBytes)
+           : (existing || READLEN_MIN);
+  }
+  /* A chain counts only when it is complete and sane: address inside the
+   * window, 128 KiB aligned, read length matching the current image, and a
+   * bootm after the read. `want` pins the exact offset when given. */
+  function hasChain(text, want, fileBytes) {
+    const p = chainParts(text);
+    return p.addr !== null && p.len !== null && p.bootm &&
+           p.len === chainLength(fileBytes, p.len) &&
+           p.addr >= UPG_START && p.addr <= UPG_END - UPG_BLOCK && !(p.addr % UPG_BLOCK) &&
+           (want === undefined || p.addr === want);
+  }
+  /* Build or repair the chain. Complete chain -> replace address and length
+   * in place, keep the rest of the command verbatim. Bare `nand read` (no
+   * bootm) -> replace that segment with the full chain so the image actually
+   * boots. No chain -> prepend it and keep the old command as fallback. */
+  function chainText(cur, addr, fileBytes) {
+    const t = (cur || '').trim(), p = chainParts(t);
+    const len = chainLength(fileBytes, p.len);
+    const full = 'nand read 0x93000000 ' + hex(addr) + ' ' + hex(len) + '; bootm 0x93000000';
+    if (p.addr === null) return full + (t ? '; ' + t : '');
+    if (!p.bootm) return t.replace(CHAIN_RE, full);
+    return t.replace(CHAIN_RE, '$1' + hex(addr) + ' ' + hex(len));
+  }
+
   const api = {geom: geom, spares: spares, wholeKind: wholeKind,
                writableRuns: writableRuns, plan: plan, wholeRawPlan: wholeRawPlan,
                fileKind: fileKind,
-               blankBytes: blankBytes, windowSlice: windowSlice};
+               blankBytes: blankBytes, windowSlice: windowSlice,
+               readLength: readLength, chainAddr: chainAddr,
+               chainParts: chainParts, chainLength: chainLength,
+               hasChain: hasChain, chainText: chainText};
   root.BWCore = api;
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
 })(typeof globalThis !== 'undefined' ? globalThis : this);

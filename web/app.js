@@ -294,25 +294,15 @@ const tableNow=()=>tableId||runningTable();
 const wholeVisible=()=>!!state&&isSG();
 /* The one thing that makes bootweb come back after a power cut. The offset is
  * a parameter: an image may live anywhere in the 4 MiB window, so bootcmd has
- * to name the copy that should boot. READLEN is the padded image size, i.e.
- * exactly what a self-upgrade writes. */
-const READLEN='0x80000';
-const chainAt=a=>'nand read 0x93000000 '+hex(a)+' '+READLEN+'; bootm 0x93000000';
-const CHAIN_RE=/(nand\s+read\s+0x93000000\s+)0x[0-9a-fA-F]+\s+0x[0-9a-fA-F]+/i;
-/* Offset the existing chain loads, or null when there is no chain at all. */
-const chainAddr=t=>{const m=/(?:^|[;\s])nand\s+read\s+0x93000000\s+0x([0-9a-fA-F]+)\s+0x[0-9a-fA-F]+/i.exec(t||'');
- return m?Number.parseInt(m[1],16):null;};
-/* A chain counts only when its offset is inside the window, block aligned,
- * reads READLEN and is followed by bootm 0x93000000; `want` (optional) pins the
- * exact offset. A stale read length counts as missing, so the fix rewrites it. */
-const hasChain=(t,want)=>{const a=chainAddr(t);
- return a!==null&&a>=0x4300000&&a<=0x4680000&&!(a%0x20000)&&
-  new RegExp('nand\\s+read\\s+0x93000000\\s+0x[0-9a-fA-F]+\\s+'+READLEN,'i').test(t||'')&&
-  /bootm\s+0x93000000/i.test(t||'')&&(want===undefined||a===want);};
-/* Same offset -> leave bootcmd untouched; a different offset (or a stale read
- * length) -> rewrite the whole chain command; no chain -> prepend it. */
-const chainText=(cur,a)=>{const t=(cur||'').trim();
- return CHAIN_RE.test(t)?t.replace(CHAIN_RE,'$1'+hex(a)+' '+READLEN):chainAt(a)+(t?'; '+t:'');};
+ * to name the copy that should boot. The read length is NOT fixed: the image
+ * packer grows the uImage past 512 KiB when the binary needs it, so the chain
+ * has to read exactly what a self-upgrade writes. The parsing/building lives in
+ * core.js (Node-testable); these wrappers feed it the chosen image's size. */
+const imgBytes=()=>{const f=$('upgfile').files[0];return f?f.size:0;};
+const chainAt=a=>BWCore.chainText('',a,imgBytes());
+const chainAddr=t=>BWCore.chainAddr(t);
+const hasChain=(t,want)=>BWCore.hasChain(t,want,imgBytes());
+const chainText=(cur,a)=>BWCore.chainText(cur,a,imgBytes());
 const bootcmdMissing=()=>!!(state&&state.bootcmd&&state.bootcmd.checked&&!state.bootcmd.has_bootweb);
 /* --- "others" and the bootweb window -------------------------------------
  * Both SG350H tables put "others" at 0x04200000 and bootweb at 0x04300000, so
@@ -836,7 +826,7 @@ const BC_SYS='zxboot';
 let bcSysTail=BC_SYS;
 function applyBootcmdChoice(){
  const en=$('bcEntry').value;
- $('bootcmd').value=(en?en+' ':'')+bcSysTail;
+ $('bootcmd').value=(en?chainAt(upgAddrNow())+' ':'')+bcSysTail;
  const tail=bcSysTail===BC_SYS?'zxboot':(bcSysTail?'当前系统命令（原样保留）':'空（只有本页入口）');
  $('bcNote').textContent='已填入：'+(en?'本页入口 + ':'')+tail+'；点「写入 bootcmd」才生效。';}
 $('bcEntry').onchange=applyBootcmdChoice;
@@ -859,7 +849,7 @@ function syncBootcmdChoice(text){
 async function writeBootcmd(text){const t=(text||'').trim();
 if(!t)return log('bootcmd 不能为空');
 if(!/^[\x20-\x7e]+$/.test(t))return log('bootcmd 只能是可见 ASCII 单行（不能换行）');
-if(!confirm('写入 bootcmd？\n'+t+'\n\n会擦写 512 KiB env 块，保留其他变量；写错可能无法启动，需要整片备份或串口救援。'))return;
+if(!confirm('写入 bootcmd？\n'+t+'\n\n只擦写 env 的首个好块（首块坏时写第二块），其他变量逐字节保留、整块回读校验；写错可能无法启动，需要整片备份或串口救援。'))return;
 sending=true;buttons();
 try{await post('/api/bootcmd',t);log('bootcmd 已写入并回读校验');await loadBootcmd();}
 catch(e){log('写入失败：'+e.message);}
