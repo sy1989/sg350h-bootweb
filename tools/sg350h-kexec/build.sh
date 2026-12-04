@@ -8,7 +8,7 @@ set -eu
 cd "$(dirname "$0")"
 ZIG=${ZIG:-$HOME/zig0141/zig}
 CC="${CROSS_COMPILE:+${CROSS_COMPILE}gcc}"
-for src in init fdtpatch; do
+for src in init fdtpatch kprobe; do
         if [ -n "$CC" ]; then
                 "$CC" -static -Os -s -Wall -o "$src" "$src.c"
         else

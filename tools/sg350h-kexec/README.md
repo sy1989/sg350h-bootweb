@@ -1,16 +1,34 @@
 # SG350H 免 TTL 安装
 
-> **2026-12-03 结论：kexec 路线作废，用 `mtdblkwrite`（本目录）。**
+> **2026-12-04 定案：Linux 侧三条路全断，只能重刷带 DTB 补丁的固件。**
 >
-> 查 ZWRT 源码 `target/linux/generic/config-7.3` 发现 `# CONFIG_KEXEC is not set`、
-> `# CONFIG_KEXEC_FILE is not set` —— 设备上 kallsyms 那两处命中的是假阳性，kexec 两条
-> syscall 都不可用。同时 `CONFIG_MTD_BLOCK=y`，`/dev/mtdblock0..7` 全在，而 `mtdblock`
-> 的 `erase_write()` 不查 `MTD_WRITEABLE`（DTB 的 `read-only` 只拦 `mtdchar` 的 O_RDWR），
-> 所以从 ZWRT 里直接整块擦写是可行的，不需要换内核。
+> 1. **mtdchar**：`/dev/mtd0`、`/dev/mtd3` 的 `flags=0x0`（没有 `MTD_WRITEABLE`），
+>    `open(O_RDWR)` / `mtd write` / `fw_setenv` 全部 `-EPERM`。
+> 2. **mtdblock**：`/dev/mtdblockN` 的 gendisk 被 `set_disk_ro()`，`mtdblkwrite write`
+>    实测 `pwrite at 0x100000 failed: Operation not permitted` —— 这里原先写的
+>    「`erase_write()` 不查 `MTD_WRITEABLE`」不成立，写根本到不了那一层。
+> 3. **kexec**：设备上直接调 syscall（`kprobe.c`，24 KB 静态 aarch64）：
 >
-> 下面 kexec / fdtpatch 的内容保留作背景（F7005 那套的对照），**不要再执行**。
+>    ```
+>    kexec_load       -> ENOSYS                              # CONFIG_KEXEC 没编
+>    kexec_file_load  -> -1 errno=9 (Bad file descriptor)     # 编了，但帮不上
+>    ```
+>
+>    `kexec_file_load` 虽在，但 `drivers/of/kexec.c` 的 `image_load()` 用
+>    `of_kexec_alloc_and_setup_fdt()` 从 `initial_boot_params` 克隆 live 设备树，
+>    DTB 没有注入点，`read-only` 会原样带进新内核；而 `--dtb` 只有 legacy 支持。
+>
+> **别再拿 kallsyms 判 kexec**：`__arm64_sys_kexec_load` 存在、地址也和
+> `sys_ni_syscall` 不同，两件事都证明不了什么 —— arm64 的 `COND_SYSCALL`
+> （`arch/arm64/include/asm/syscall_wrapper.h`）把空桩编成一个独立函数
+> `__arm64_sys_##name() { return sys_ni_syscall(); }`，符号名与地址形态和真实现
+> 完全一样。只能真调一次看 errno。
+>
+> 现行方案：`sy1989/ZWRT` 分支 `feat/sg350h-unlocked-build`，DTS 里 `read-only` 8→4，
+> `sysupgrade -n` 换掉内核 + 重建 UBI 即可，不需要串口。
+> 下面 kexec / fdtpatch / mtdblkwrite 的内容保留作背景，**不要再执行**。
 
-## mtdblkwrite（现行方案）
+## mtdblkwrite（2026-12-04 实测：`/dev/mtdblock` 同样 `-EPERM`，不通）
 
 ```
 mtdblkwrite blank <mtdN> <offset> <len> [bs]             # 只读：检查是否全 0xFF
