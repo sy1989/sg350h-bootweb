@@ -56,7 +56,7 @@ env 不在分区刷写里：改 bootcmd、整块备份/刷写 env 在「bootweb 
 <div id="wlist"></div>
 <p id="wsum" class="warning"></p>
 <label class="chk" id="wbwLine" hidden><input id="wbw" type="checkbox">同时把 bootcmd 改成系统启动命令（不打算重刷 bootweb 时勾选）</label>
-<label class="chk" id="ubootLine"><input id="includeUboot" type="checkbox" disabled>同时写入 boot 分区（0x0–0x200000：BTL + U-Boot + env，写坏只能串口救砖）</label>
+<label class="chk" id="ubootLine"><input id="includeUboot" type="checkbox" disabled><span id="ubootNote">同时写入 boot 分区（0x0–0x200000：BTL + U-Boot + env，写坏只能串口救砖）</span></label>
 <div class="row"><button id="restoreWholeBtn" type="button" disabled>一键刷写整片</button><span id="wholeNote" class="hint"></span></div>
 <small>按原厂 mtd1–mtd14 写回；env 不随整片写；每片 ≤16 MiB，失败即停。整片会覆盖 0x4300000 的 bootweb，写后到该页重刷。</small></section>
 <section id="viewTools" class="hidden"><h2>bootweb 与 env <label class="adv" id="upgAdvBox" title="指定 bootweb 写入地址，并打开 env 块备份与刷写"><input id="upgAdv" type="checkbox">高级模式</label></h2>

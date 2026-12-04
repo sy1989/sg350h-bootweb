@@ -7,18 +7,25 @@ bootweb 的 SG350H 镜像落在 **others 分区空闲尾部 0x4300000..0x4700000
 分区排布、bootweb 两个槽的位置见 `docs/bootweb-layout-sg350h.svg`
 （README 的「SG350H 分区与 bootweb 占位」一节）。
 
+> 要照着敲命令装机的，先看 README 最上面的「安装指南」：那里只有两条最短路径
+> （boot 模式 / 分区可写时 telnet），本文是它们背后的分区、坏块与回退分析。
+
 ## 构建镜像
 
 ```
 # Windows（zig 已解到 .build/toolchain/）
 python tools/build.py --zig .build/toolchain/zig-x86_64-windows-0.14.1/zig.exe \
-    --sg350h --vendor-ram
+    --sg350h --vendor-write
 python tools/mk_sg350h_img.py            # -> out/bootweb-sg350h.img
 
 # WSL / Linux（同一份产物，sha256 必须一致）
-python3 tools/build.py --sg350h --vendor-ram --zig ~/zig0141/zig
+python3 tools/build.py --sg350h --vendor-write --zig ~/zig0141/zig
 python3 tools/mk_sg350h_img.py
 ```
+
+镜像只有写版这一种。只读构建（`--vendor-ram`）没有擦写回调，装到设备上不能恢复分区、
+不能改 bootcmd、也不能自升级，所以不再打包；它只作为本机只读探针，或给
+`tools/sg350h-kexec/` 塞 initramfs 时显式 `--bin .build/bootweb-ram-sg350h.bin` 使用。
 
 zig 0.14.1 从 PyPI 的 `ziglang` 包取（wheel 内就是官方编译器）：`ziglang-0.14.1-py3-none-win_amd64.whl`
 解压后是 `zig.exe` + `lib/`，`lib/` 必须放在 `zig.exe` 同级目录，否则报
@@ -27,7 +34,7 @@ zig 0.14.1 从 PyPI 的 `ziglang` 包取（wheel 内就是官方编译器）：`
 （181 个文件）核对是不是同一份源码。
 
 - 链接/加载地址 0x93000000，legacy uImage，type standalone。
-- 只读 attach：mtd_info / eth0 / RX hook 全部运行时发现（与 F7005 同一路线），
+- 运行时发现 attach：mtd_info / eth0 / RX hook 全部运行时发现（与 F7005 同一路线），
   BTL 块 0x0..0x20000 的 SHA256 必须等于实测指纹
   `2ddcc300c1116a019e66a3cff88c836002dd6c26ed37f11cd2b26607c3656b39`，不匹配则拒绝启动服务。
 - 运行时自动识别当前布局：读 0x200000 首页，`UBI#` → ZWRT（layout 2），否则原厂（layout 3）。
@@ -36,8 +43,8 @@ zig 0.14.1 从 PyPI 的 `ziglang` 包取（wheel 内就是官方编译器）：`
   卡片按所选表列出每个分区的信息、镜像、模式与刷写按钮）；受保护的 boot/others/tags/vid
   默认灰显，点卡片确认危险提示后才解锁。跨表恢复的 URL 带表名：
   `/api/upload/restore/<stock|zwrt>/<分区>/<模式>[/<偏移>]`。
-- **所有写入 fail-closed**：本版没有 SG350H 写入器，erase/write 恒 -1；
-  保护区策略见下。
+- **所有写入 fail-closed**：镜像由 `--vendor-write` 构建，擦写回调才存在；没有打开的
+  档位或区间一律拒绝，erase/write 返回 -1。保护区策略见下。
 
 ## 两种 NAND 载体（SPI-NAND / 并行 NAND）
 
@@ -111,11 +118,28 @@ env 是 boot 尾部子区、不单独占 mtd，也不随整片写：整块读写
 选中 ZWRT 表时这一页不出现（它固定按原厂表切片），左栏剩「分区刷写」「系统刷写」「bootweb 与 env」与「自检」。默认跳过整个 boot 分区（0x0..0x200000，含 BTL、U-Boot 代码与 env）；
 「同时写入 boot 分区」勾选框仅在固件报 `can_uboot_write=true` 时可用，否则灰色禁用——勾选才把这段一起写。
 
-需要真正解锁 U-Boot 代码区的人自行编译（放开后才会在 `/api/state` 报告 `can_uboot_write`）：
+需要写 `0x0..0x180000` 的人自行编译，三档只能选一档，默认（不加参数）是锁死档，也是唯一随仓库发布的：
+
+| 档 | 参数 | `BW_UBOOT_WRITE_MODE` | 仍然锁死 |
+| --- | --- | --- | --- |
+| 锁定（默认） | 不加 | 0 | `0x0..0x180000` |
+| U-Boot 代码区 | `--allow-uboot-write code` | 1 | `0x0..0x20000`（BTL） |
+| 整段全开 | `--allow-uboot-write all` | 2 | 无 |
 
 ```
-python tools/build.py --zig <zig> --sg350h --vendor-ram --allow-uboot-write
+python tools/build.py --zig <zig> --sg350h --vendor-write --allow-uboot-write code
+python tools/build.py --zig <zig> --sg350h --vendor-write --allow-uboot-write all
 ```
+
+必须带 `--vendor-write`（只读版没有擦写回调，解锁也不会有任何效果，构建会直接报错）。产物是
+`bootweb-write-sg350h-ubootcode.bin` / `bootweb-write-sg350h-ubootwrite.bin`，还要自己包成 uImage：
+
+```
+python tools/mk_sg350h_img.py --bin .build/bootweb-write-sg350h-ubootcode.bin \
+    --out out/bootweb-sg350h-ubootcode.img
+```
+指纹门禁只校验 `0x0..0x20000`：`code` 档改的是这个窗口之外的 U-Boot 主体，写完仍能进页面；
+`all` 档动到 BTL 后本镜像会被门禁拒绝，系统还能起但页面回不来，只能靠 TTL 重刷 `0x0..0x20000`。
 
 ## 首次刷入（原厂 U-Boot 控制台）
 
@@ -130,7 +154,7 @@ tftpboot 0x93000000 bootweb-sg350h.img
 # 2. 擦除 others 空闲尾部（不要动 0x4200000..0x4300000 的 tag 与 0x4780000 的 VID 块）
 nand erase 0x4300000 0x400000
 
-# 3. 写入（长度用镜像实际值，mk_sg350h_img.py 会打印；镜像固定填充到 512 KiB，当前 0x80000）
+# 3. 写入（长度用镜像实际值，最小 0x80000，按 128 KiB 增长；mk_sg350h_img.py 会打印）
 nand write 0x93000000 0x4300000 0x80000
 
 # 4. 试运行（不改动 bootcmd）
@@ -209,7 +233,7 @@ setenv bootcmd 'nand read 0x93000000 0x4300000 0x80000; bootm 0x93000000; zxboot
 saveenv
 ```
 
-- 镜像在打包时就填充到固定的 0x80000（512 KiB = 4 个整块）：文件、uImage 的 size 字段、`nand write` 长度和 bootcmd 的读长度都是 0x80000，不会再出现「写 1.5 块、后一块是旧内容」的情况；代码+页面约 250 KiB，其余是 0xFF 填充，页面继续长也不用改 bootcmd 的读长度（超过 512 KiB 才要改）；
+- 镜像最小填充到 0x80000（512 KiB = 4 个整块），代码+页面超出时按 128 KiB 向上增长：文件长度、uImage 的 size 字段、`nand write` 长度和 bootcmd 的读长度始终是同一个值，不会出现「写 1.5 块、后一块是旧内容」；当前代码+页面约 294 KiB，仍在 512 KiB 内，所以 `0x80000` 现在还够用。镜像涨过 512 KiB 后，把 `nand read` 的长度一起改成实际值（页面补链会自动按选中镜像大小算）；
   `nand_read_skip_bad` 是“凑够长度为止”，多读的部分 bootm 不解析。
 - `; zxboot` 兜底：5 秒窗口内无人访问 `/recover` 即返回，原厂系统照常启动。
 - 只想手动进入时不要改 bootcmd，保留 `bootweb` 变量即可：
@@ -613,12 +637,14 @@ mtd read kernel1 0x88000000 0 0x2000000; bootm 0x880001e0#conf@133   ← 能启�
 
 首次刷入必须经原厂 U-Boot 控制台（下文流程）；之后 bootweb 自身可以通过网页升级，无需再接 TTL。
 
-两个产物：
+只有一个镜像：
 
 | 镜像 | 构建 | 写窗口 | 用途 |
 |---|---|---|---|
-| `out/bootweb-sg350h.img` | `tools/build.py --zig ... --sg350h --vendor-ram` | 无（全只读） | 评估/只读探针 |
-| `out/bootweb-sg350h-upgrade.img` | 同上 + `--vendor-write` | bootweb 窗口 + 裸分区恢复（受保护表限制） | 日常使用，支持网页自升级与分区恢复 |
+| `out/bootweb-sg350h.img` | `tools/build.py --zig ... --sg350h --vendor-write` | bootweb 窗口 + 裸分区恢复（受保护表限制） | 安装与网页自升级都用它 |
+
+写 U-Boot 区的那两档另行打包，产物名带档位（`bootweb-sg350h-ubootcode.img` /
+`bootweb-sg350h-ubootwrite.img`），见上文「三档」。
 
 `--vendor-write` 打开擦/写回调后，SG350H 有两条独立的写路径：**自升级**只碰 0x4300000..0x4700000；**裸分区恢复**（`/api/upload/restore/...`）按分区写，只被 `allowed()` 挡在 BTL/U-Boot 代码区（0x0..0x180000）之外。整包 `bw_execute()` 对两种 SG350H 布局仍然一律拒绝。擦/写入口来自运行时发现的 `mtd->_erase`(0x70)/`_write_oob`(0xa0)，指针只做了映像范围校验——**首次自升级请接好串口并备好 tftp**，写 ABI 偏移不符会让目标写坏，恢复只能靠 TTL + tftp。
 
@@ -642,7 +668,7 @@ nand write 0x93000000 0x4300000 0x80000
 nand read 0x93000000 0x4300000 0x80000; bootm 0x93000000 serve
 ```
 
-长度以 `mk_sg350h_img.py` 打印的 `nand write` 长度为准（当前 0x80000）。这一步与「首次刷入」相同，不需要设备上已有的副本。
+长度以 `mk_sg350h_img.py` 打印的 `nand write` 长度为准（最小 0x80000）。这一步与「首次刷入」相同，不需要设备上已有的副本。
 
 ## 环境变量（bootcmd）写入
 

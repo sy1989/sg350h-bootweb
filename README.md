@@ -1,19 +1,151 @@
 # SG350H bootweb
 
-这是 SG350H（含 ZWRT 与原厂固件）的独立轻量恢复程序，从 RAM 运行（uImage 加载/入口 `0x93000000`），**不是可刷的 U-Boot**。首次刷入经原厂 U-Boot 控制台完成（见 `docs/INSTALL-SG350H.md`），之后可用页面自升级。
+这是 SG350H（含 ZWRT 与原厂固件）的独立轻量恢复程序，从 RAM 运行（uImage 加载/入口 `0x93000000`），**不是可刷的 U-Boot**。首次安装见下方「安装指南」，之后可用页面自升级。
 
-设备只有写入端固件（`--vendor-write`）才开放擦写；默认构建（`--vendor-ram`）只读。所有写入 fail-closed。真机 bring-up 尚未完成，见文末「已知限制」。
+设备只有写版固件（`--vendor-write`）才开放擦写，也只给写版打包发镜像；只读构建只作探针用，不产镜像。所有写入 fail-closed。真机 bring-up 尚未完成，见文末「已知限制」。
+
+## 安装指南
+
+两种装法，按机器当前状态选：
+
+| 方式 | 适用 | 需要 |
+| --- | --- | --- |
+| boot 模式（U-Boot 控制台 + TFTP） | 任何状态：原厂固件、ZWRT、系统已经起不来 | 3.3V USB-TTL、网线、电脑上的 TFTP 服务 |
+| 原厂分区可写时 telnet 安装 | `boot`、`others` 确实可写（解锁 DTB 的固件），系统能正常启动 | root shell，不用拆机接串口 |
+
+两条路写的是同一样东西：把 `out/bootweb-sg350h.img`（当前 512 KiB）放到 `others` 尾部的 `0x4300000`，再把 `bootcmd` 指过去。镜像只有这一种，没有现成的就先按下面「在本机构建」生成。
+
+### 方式一：boot 模式安装（U-Boot 控制台 + TFTP）
+
+准备：
+
+- 镜像 `out/bootweb-sg350h.img`；长度看 `tools/mk_sg350h_img.py` 的输出或 `ls -l`，最小 `0x80000`。
+- 3.3V USB-TTL，只接 `GND`/`TX`/`RX`（TX↔RX 交叉），**不接 VCC**；串口 `115200 8N1`，流控 None。
+- 电脑有线网卡设 `192.168.1.100/24`（网关可空），TFTP 服务放行 UDP 69，镜像放 TFTP 根目录，网线接光猫 2.5G 口。
+- U-Boot 默认 `ipaddr=192.168.1.1`、`serverip=192.168.1.100`；不一致就按 `printenv` 的结果 `setenv`。
+
+步骤：
+
+1. 打开串口，上电瞬间连按回车（`bootdelay=1`），出现 `=>` 或 `ZXIC>` 就是进了 boot 模式。
+2. 下载到 RAM，记下 `Bytes transferred` 的长度：
+   ```
+   tftpboot 0x93000000 bootweb-sg350h.img
+   ```
+3. 擦除 bootweb 窗口（4 MiB；不要碰 `0x4200000..0x4300000` 的 tag 和 `0x4780000` 的 VID 块）：
+   ```
+   nand erase 0x4300000 0x400000
+   ```
+4. 写入，长度用上一步打印的实际字节数（镜像最小时就是 `0x80000`）：
+   ```
+   nand write 0x93000000 0x4300000 0x80000
+   ```
+5. 先试运行，不改 bootcmd：
+   ```
+   nand read 0x93000000 0x4300000 0x80000
+   bootm 0x93000000 serve
+   ```
+   串口打印 `attach-readonly-net-ready`、MAC 和 token 后，浏览器打开 `http://192.168.1.2/`。
+6. 页面能打开、「自检」正常，再写 bootcmd（页面「bootweb 与 env」或串口二选一）：
+   ```
+   setenv bootcmd 'nand read 0x93000000 0x4300000 0x80000; bootm 0x93000000; zxboot'
+   saveenv
+   ```
+   `; zxboot` 是兜底：5 秒窗口没人访问 `/recover` 就继续启动原系统。镜像超过 512 KiB 时，把 `nand read` 的长度一起改成实际值（128 KiB 对齐）。
+7. 断电重启验证：开机后 5 秒内访问 `http://192.168.1.2/recover` 进页面；错过窗口就照常启动系统，下次再试。
+
+回退：`setenv bootcmd 'zxboot'; saveenv`，就回到原厂启动链；`0x4300000` 的镜像留着不影响启动。
+
+### 方式二：原厂分区可写时 telnet 安装（SSH 同理）
+
+前提是分区**真的可写**，先验证，任一条不满足就回方式一：
+
+- 有 root shell：原厂固件 telnet（23 端口），或 ZWRT/ImmortalWrt 的 SSH。
+- 工具齐全：`flash_erase`、`nandwrite`、`nanddump`（`nand-utils`）、`fw_printenv`/`fw_setenv`（`uboot-envtools`）。
+- `boot`、`others` 的 flags 带 `0x400`（`MTD_WRITEABLE`）：
+  ```
+  cat /proc/mtd
+  cat /sys/class/mtd/mtd3/flags      # 换成你的 others 编号
+  ```
+  出厂/未解锁固件这几块带 `read-only`，`open(O_RDWR)` 直接 `EPERM`，root 和 `chmod` 都解不开——只能先刷解锁 DTB 的固件，再回来走这条。
+
+步骤（编号以 `/proc/mtd` 为准；下面按 ZWRT/ImmortalWrt 的 `boot=mtd0`、`others=mtd3` 写。原厂固件是 `boot=mtd1`、`others=mtd7`，`mtd0` 是整片，**命令里的设备名别照抄**）：
+
+```
+# 1. 传到 /tmp 并核对大小
+ls -l /tmp/bootweb-sg350h.img
+
+# 2. 备份 others（6 MiB）留底
+nanddump -o -f /tmp/mtd3_others.bin /dev/mtd3
+
+# 3. 擦除窗口起点（分区内偏移 0x100000）起 4 个 128 KiB 块
+flash_erase /dev/mtd3 8 4
+
+# 4. 写入；-s 是分区内偏移，遇到坏块会跳过
+nandwrite -p -s 0x100000 /dev/mtd3 /tmp/bootweb-sg350h.img
+
+# 5. 回读校验，两个 sha256 必须一致
+nanddump -o -s 0x100000 -l 0x80000 /dev/mtd3 | sha256sum
+sha256sum /tmp/bootweb-sg350h.img
+
+# 6. 写 env：设备名换成你的 boot 分区（ZWRT mtd0 / 原厂 mtd1）
+cat > /etc/fw_env.config <<'EOF'
+/dev/mtd0 0x180000 0x80000 0x20000
+EOF
+fw_printenv bootcmd
+fw_setenv bootcmd 'nand read 0x93000000 0x4300000 0x80000; bootm 0x93000000; zxboot'
+
+# 7. 落盘重启
+sync; reboot
+```
+
+注意：
+
+- `flash_erase` 的 `8` 是块号（`0x100000 / 0x20000`），`4` 是块数；镜像变大时块数跟着加，别只擦 512 KiB 就写更大的镜像。`0x100000` 是 `others` 内部偏移，对应物理 `0x4300000`。
+- 别用 `mtd -p 0x100000 write`：它的坏块检查按分区内相对偏移算，`-p` 时会查错块。用 `nand-utils` 的 `flash_erase` + `nandwrite -s`。
+- 回读 sha256 对不上先别重启：看第 4 步有没有打印 `Skipping bad block`——有就说明窗口里有坏块、数据被前移了，换一块干净窗口重来；别去擦坏块标记。
+- `fw_env.config` 的设备/offset 写错会毁 env；写坏也不会变砖，U-Boot 会退回内置默认 env（`bootcmd=zxboot`）继续启动原厂系统，只是 `ethaddr` 丢了、MAC 变随机。`fw_setenv` 若因现有 env CRC 不对而拒绝写，别强行绕，回方式一让 bootweb 页面去写（它只改 bootcmd、按实际字节重算 CRC）。
+- 缺工具：`opkg install uboot-envtools nand-utils`（nandwrite/nanddump/flash_erase 在 `nand-utils` 里，不叫 `mtd-utils`）。
+- telnet 会话会超时：把第 3~7 步写进 `/tmp/install.sh` 再 `sh /tmp/install.sh` 跑，或另开一个窗口 `while :; do echo .; sleep 10; done` 保活，别在擦除/写入中途掉线。
+
+两条路装完做同一件事：进页面「自检」跑一遍，在「bootweb 与 env」页确认 bootcmd 与 CRC；分区、坏块、回退的细节见 `docs/INSTALL-SG350H.md`。
+
+### 需要写 U-Boot 区？（三档编译）
+
+`boot` 分区头部 `0x0..0x180000` 是 BTL + `u-boot.bin`，是这块板唯一的在片写入器。默认构建**只锁死这一档**，仓库也只产出这一档；另外两档要自己编译：
+
+| 档 | 编译参数 | `BW_UBOOT_WRITE_MODE` | `/api/state` | 实际可写起点 |
+| --- | --- | --- | --- | --- |
+| 锁定（默认） | 不加 | 0 | `can_uboot_write=false`，勾选框灰 | `0x180000` |
+| 开放 U-Boot 代码区 | `--allow-uboot-write code` | 1 | `true` + `uboot_write_mode=1` | `0x20000`（BTL 仍锁死） |
+| 整段全开 | `--allow-uboot-write all`（裸写该参数等价于 `all`） | 2 | `true` + `uboot_write_mode=2` | `0x0` |
+
+两档都必须带 `--vendor-write`：只读版没有擦写回调，放开窗口也是死代码，`tools/build.py` 会直接报错。产物名分别是 `bootweb-write-sg350h-ubootcode.bin` 与 `bootweb-write-sg350h-ubootwrite.bin`（后者沿用旧名）：
+
+```bash
+python tools/build.py --zig <zig> --sg350h --vendor-write --allow-uboot-write code
+python tools/build.py --zig <zig> --sg350h --vendor-write --allow-uboot-write all
+# 两个 .bin 都要自己包成 uImage 才是可刷的镜像：
+python tools/mk_sg350h_img.py --bin .build/bootweb-write-sg350h-ubootcode.bin \
+    --out out/bootweb-sg350h-ubootcode.img
+```
+
+动手前先看清代价：
+
+- 指纹门禁只校验 `0x0..0x20000`（`BW_BASE_SG350H`）。`code` 档写的正是这个窗口**之外**的 U-Boot 主体，所以写完门禁照样通过、页面还能进；`all` 档一旦写坏或改写 BTL，下次启动门禁不认，把手上的镜像全刷一遍也没用——U-Boot 仍在、系统还能起，但页面回不来，只能 TTL + TFTP 重刷 `0x0..0x20000`。
+- 解锁只影响「能不能写」，不影响页面「整片写」的 floor：`wholeRawPlan()` 仍从 `0x180000` 起（只补 env）。要真正写 U-Boot 代码区，走「分区刷写」页恢复 `boot` 分区，它按 `/api/layouts` 上报的 `protected` 区间逐块写。
+- 默认挡位的 `protected` 是 `0x0..0x180000`；`code` 档收到 `0x0..0x20000`；`all` 档为空。
 
 ## 当前状态
 
 | 部分 | 状态 |
 | --- | --- |
-| 单文件 HTML 页面 | `tools/page.py` 在构建时把 `web/` 的四个文件折成一个文档，预算 128 KiB（当前 65,400 B 上下），无框架、CDN、外部字体或资源 |
+| 单文件 HTML 页面 | `tools/page.py` 在构建时把 `web/` 的四个文件折成一个文档，预算 128 KiB（当前约 88.4 KiB / 90,542 B），无框架、CDN、外部字体或资源 |
 | 校验核心、任务状态机、分区表与包格式校验 | 可编译；离线测试通过 |
 | 原生 HTTP 服务 | 同一份 C 代码在电脑上测过上传、确认、断连与写入期间的状态查询 |
 | TCP 网络栈 | 实际 lwIP 代码通过内存以太网测试；设备网口 DMA 未实测 |
 | 厂商适配（SG350H） | 运行时发现 mtd/eth/RX hook + BTL 指纹门禁；只做映像范围校验，写 ABI 偏移待板级确认 |
-| 裸分区恢复 / 整片恢复 / bootcmd 编辑 / 重建 UBI / 自升级 | 已实现；用设备真实备份在本机执行器上验证，未做首次真机写入 |
+| 裸分区恢复 / 整片恢复 / 重建 UBI / 自升级 | 已实现；用设备真实备份在本机执行器上验证，未做首次真机写入 |
+| env / bootcmd 编辑 | 512 KiB 单副本；按原厂 `nand_read_skip_bad` 语义跳过坏块、紧凑成逻辑镜像，CRC 覆盖紧凑后的整块；只擦写逻辑首块对应的物理好块（首块坏时写第二块），其余好块原样保留；编辑后按同一顺序整块回读校验 |
 | 整包 sysupgrade 写入器 | ZWRT 布局已实现：吃原厂 `…squashfs-sysupgrade.bin`（tar）或带根的 ZTE 单槽包；卷表健康时就地重写 rootfs 并释放用过的 overlay 块，否则整片重建 ubi0（旧 overlay 不复用），最后写 kernel1；页面可勾「强制擦除重建」跳过卷表判断；另有不换固件的「清空配置」（只释放映射过的 overlay 块，等价 factoryreset）；原厂 14 分区整片还原仍未实现 |
 | 写保护 | 唯一锁定区是 BTL + U-Boot 代码 `0x0..0x180000`（BTL `0x0..0x20000`、U-Boot `0x20000..0x180000`）；其余分区（含 bootweb 自身、env、tags、vid）在写版固件中可写 |
 
@@ -40,17 +172,16 @@ python tools/build.py --test-core --test-net --test-service --ubsan
 python -m unittest discover -s tests -v
 ```
 
-只读镜像（无写窗口）与写版镜像（开放擦写）：
+构建写版固件并打包成唯一的安装镜像：
 
 ```bash
-python tools/build.py --sg350h --vendor-ram
-python tools/mk_sg350h_img.py                 # -> out/bootweb-sg350h.img
-
 python tools/build.py --sg350h --vendor-write
-python tools/mk_sg350h_img.py --bin .build/bootweb-write-sg350h.bin --out out/bootweb-sg350h-upgrade.img
+python tools/mk_sg350h_img.py                 # -> out/bootweb-sg350h.img
 ```
 
-两者都是 legacy uImage，load/entry `0x93000000`，最小填充到 `0x80000`（512 KiB，4 个擦除块），代码+页面超出时按 128 KiB 向上增长，bootcmd 的读长度按镜像实际大小自动写；`--sg350h-base <SHA256>` 可覆盖 `0x0..0x20000` BTL 指纹（默认取本机实测值，不匹配则拒绝启动）。页面「设备信息」的版本来自 `BW_VERSION`（当前 `2026.12.03`）。首次刷入的 TTL/TFTP 步骤、回退与自检清单见 `docs/INSTALL-SG350H.md`。
+镜像只有写版这一种：只读构建（`--vendor-ram`）没有擦写回调，装到设备上既不能恢复分区、不能改 bootcmd，也不能自升级，所以不打包。它只在两种场合用到：本机只读探针，以及 `tools/sg350h_kexec` 相关脚本把 bootweb 塞进 initramfs 时显式 `--bin .build/bootweb-ram-sg350h.bin`。
+
+镜像是 legacy uImage，load/entry `0x93000000`，最小填充到 `0x80000`（512 KiB，4 个擦除块），代码+页面超出时按 128 KiB 向上增长，bootcmd 的读长度按镜像实际大小自动写；`--sg350h-base <SHA256>` 可覆盖 `0x0..0x20000` BTL 指纹（默认取本机实测值，不匹配则拒绝启动）。页面「设备信息」的版本来自 `BW_VERSION`（当前 `2026.12.03`）。安装命令见上方「安装指南」，回退与自检清单见 `docs/INSTALL-SG350H.md`。
 
 不想接 TTL 的话，`tools/sg350h-kexec/` 是第二条安装路径：用 kexec 把**当前内核 + 改过 `read-only` 属性名的 live FDT** 跳起来，initramfs 里写 bootweb 和 env，写完自动重启回原系统——kexec 本身不写 flash，写坏了断电即可回来。见该目录的 `README.md`。
 
@@ -125,10 +256,10 @@ ZWRT 表 7 个 mtd：`boot`(0)、`ubiconcat0`(1)、`kernel1`(2)、`others`(3)、
 
 | 地址 | 用途 | 说明 |
 |---|---|---|
-| `0x04300000` | 运行槽 | `bootcmd` 里 `nand read 0x93000000 0x4300000 0x80000; bootm 0x93000000` 读的就是这里 |
+| `0x04300000` | 运行槽 | `bootcmd` 里 `nand read 0x93000000 0x4300000 0x80000; bootm 0x93000000` 读的就是这里；默认读 512 KiB，镜像更大时读长度随镜像按 128 KiB 上取整 |
 | `0x04500000` | 第二副本（高级模式可选） | 高级模式可把镜像写到窗口内任意地址（未对齐自动上取整到下一个 128 KiB 块首）；bootcmd 默认仍指 `0x4300000`，写到别处本身不改启动项，但勾选「升级后自动补命令」时会按目标地址改写链 |
 
-镜像最小填充到 `0x80000`（512 KiB，4 个 128 KiB 整块；代码+页面约 250 KiB，其余是 `0xFF` 填充），超出时按 128 KiB 向上增长，`bootcmd` 的读长度跟着镜像实际大小走；写入是**紧凑**的：镜像第 k 块落到从目标地址起的第 k 个好块，坏块跳过而不是拒写，与 `bootcmd` 的 `nand read`（`nand_read_skip_bad`）同一顺序；窗口内好块不够放下镜像时 fail-closed 拒写，并提示换一个更靠前的地址。
+镜像最小填充到 `0x80000`（512 KiB，4 个 128 KiB 整块；代码+页面约 294 KiB，其余是 `0xFF` 填充），超出时按 128 KiB 向上增长，`bootcmd` 的读长度跟着镜像实际大小走；写入是**紧凑**的：镜像第 k 块落到从目标地址起的第 k 个好块，坏块跳过而不是拒写，与 `bootcmd` 的 `nand read`（`nand_read_skip_bad`）同一顺序；窗口内好块不够放下镜像时 fail-closed 拒写，并提示换一个更靠前的地址。
 
 ### 两种 NAND 载体
 
@@ -136,7 +267,9 @@ SPI-NAND（`spi-nand0`，2 KiB 页 / 128 KiB 块 / 256 MiB / OOB 128 B）与并�
 
 ## 写入与恢复（写版固件）
 
-页面左栏四个页：**分区刷写**（默认）、**整片写**、**bootweb 与 env**、**自检**，是同一文档的显示切换，切回来时文件选择、日志都还在。「NAND 布局」下拉在四页里都常驻最上面（它决定写入按哪张表校验），只有下面的分区列表属于「分区刷写」页（列表按 `mtd1（boot）` 的写法排，mtd 编号在左成列、名称在括号里，点一下跳到对应卡片；卡片上仍写 `boot（mtd1）`，因为读卡片先看分区名）；选中 ZWRT 表时「整片写」按钮不出现（那一页固定按原厂表切片）。左栏顶部切换三张表：跟随设备 / 原厂 14 分区 / ZWRT 7 分区。`GET /api/layouts` 一次取回两张表。
+页面左栏五个页：**分区刷写**（默认）、**整片写**、**系统刷写**、**bootweb 与 env**、**自检**，是同一文档的显示切换，切回来时文件选择、日志都还在。「NAND 布局」下拉在五个页里都常驻最上面（它决定写入按哪张表校验），只有下面的分区列表属于「分区刷写」页（列表按 `mtd1（boot）` 的写法排，mtd 编号在左成列、名称在括号里，点一下跳到对应卡片；卡片上仍写 `boot（mtd1）`，因为读卡片先看分区名）；选中 ZWRT 表时「整片写」按钮不出现（那一页固定按原厂表切片）。左栏顶部切换三张表：跟随设备 / 原厂 14 分区 / ZWRT 7 分区。`GET /api/layouts` 一次取回两张表。
+
+「系统刷写」页有三张卡：**刷临时内存系统**（只写启动槽：ZWRT 写 `kernel1`，原厂写 `kernel0`，不动 UBI/overlay）、**刷正式系统**（吃 ZWRT/ImmortalWrt 的 squashfs-sysupgrade tar 或带 ZTE 头的单槽包，卷表健康时只重写 `rootfs` 并释放旧 overlay，否则整片重建 `ubi0`，最后写启动槽）、**清空配置**（只释放映射过的 overlay 块，等价 factoryreset，不重建 UBI）。
 
 「自检」页是**只读**的：`GET /api/diag` 在服务循环里跑一遍十项检查（mtd 入口与 OOB 几何、分区表连续性、BTL 指纹、env CRC、bootcmd 链、升级窗口 4 块好坏、计时器单调、同一块两次读取是否一致、栈与 `__bss_end` 的距离、上传缓冲是否越出 DRAM），不擦除、不写入、不改 env，所以 bootcmd 已经写坏、页面还没接上启动命令时照样能跑。设备只回 `level`（2 通过 / 1 提醒 / 0 失败）和一句说明，**页面只按 `level` 上色**，改文案不会把红的变绿；`ms` 是整轮耗时。**自检不会自动跑**：进入本页只显示按钮，点一次才发请求——这一页是唯一不点就碰硬件的入口，所以触发权留给操作者。另有一个**手动**项：`GET /api/key` 只读 `0x10e20000` 的 pin14 mux 位、`0x10d10000` 的 DIR bit0、`0x10d10014` 的 DATA bit0，用来核对 Reset 键（松开读一次、按住读一次，两次结论不同即说明引脚与极性都对）；mux 不是 01 或 DIR 是输出时只报「读数无效」，绝不去改 mux。它不加进自动自检，因为读的是 U-Boot 未必映射的寄存器，踩空会当场异常。
 
@@ -168,7 +301,7 @@ SPI-NAND（`spi-nand0`，2 KiB 页 / 128 KiB 块 / 256 MiB / OOB 128 B）与并�
 
 ### 整片写（独立页）
 
-256 MiB 的整片 pad dump 和 页数×(2048+OOB) 的 pad+OOB dump 不用手动切：左栏「整片写」页按文件长度认出整片，用 `/api/state` 的几何加**原厂分区表**切成每片 ≤16 MiB 的请求，按分区偏移升序「一键刷写」。offset 只有按原厂表解释才指对东西——页面固定按原厂表切片，与左栏当前选的表无关；分区按原厂 DTB 顺序列出，名称后标 `mtd` 编号（`whole（mtd0）` 是整片视图，`GN25L95_datas（mtd14）` 是校准块），env 是 boot 子区、不单独占 mtd。默认**整段跳过 boot 分区**（`0x0..0x200000`：BTL `0x0..0x20000` + U-Boot 代码 `0x20000..0x180000` + env `0x180000..0x200000`）——env 是每机数据（MAC、mtdparts、bootcmd），整块读写放在「bootweb 与 env」页，不随整片写；只有用 `--allow-uboot-write` 构建的固件才在 `/api/state` 报 `can_uboot_write=true`，此时「同时写入 boot 分区」勾选框可用，勾上才把这段一起写入，未放开的构建该框灰色禁用。页面把每个分区减去保护区后的块区间排进计划：同一块只写一次，任一分区失败立即停止，已完成的保持、后面的不动。整段包含保护区的请求（老接口、手工拼的 URL）在第一次擦除前被拒绝。
+256 MiB 的整片 pad dump 和 页数×(2048+OOB) 的 pad+OOB dump 不用手动切：左栏「整片写」页按文件长度认出整片，用 `/api/state` 的几何加**原厂分区表**切成每片 ≤16 MiB 的请求，按分区偏移升序「一键刷写」。offset 只有按原厂表解释才指对东西——页面固定按原厂表切片，与左栏当前选的表无关；分区按原厂 DTB 顺序列出，名称后标 `mtd` 编号（`whole（mtd0）` 是整片视图，`GN25L95_datas（mtd14）` 是校准块），env 是 boot 子区、不单独占 mtd。默认**整段跳过 boot 分区**（`0x0..0x200000`：BTL `0x0..0x20000` + U-Boot 代码 `0x20000..0x180000` + env `0x180000..0x200000`）——env 是每机数据（MAC、mtdparts、bootcmd），整块读写放在「bootweb 与 env」页，不随整片写；只有用 `--allow-uboot-write code|all` 编译的固件才在 `/api/state` 报 `can_uboot_write=true`（并给出 `uboot_write_mode`），此时「同时写入 boot 分区」勾选框可用，勾上才把这段一起写入；默认锁定的构建该框灰色禁用（三档差别见上文「需要写 U-Boot 区？」）。页面把每个分区减去保护区后的块区间排进计划：同一块只写一次，任一分区失败立即停止，已完成的保持、后面的不动。整段包含保护区的请求（老接口、手工拼的 URL）在第一次擦除前被拒绝。
 
 ### 分区卡片：解锁、逐分区进度
 
@@ -206,7 +339,7 @@ Bad eraseblock 1537 at 0x00000c020000
 
 env 是 `0x180000` 起的 512 KiB 单副本（CRC 覆盖整块、无 envver、无副本序号），原厂 15 条变量顺序为 `baudrate`、`bootargs`、`bootcmd=zxboot`、…、`stdout`。`/api/env-repair` 对两套 SG350H 布局直接拒绝：旧机型的 128 KiB 双副本修复模板不能套用到这块单副本 env 上。
 
-设备会在开机、`POST /api/bootcmd` 之后、`/api/upgrade` 完成之后各读一次 bootcmd（不进状态轮询），先粗判值里是否同时含 `0x4300000` 与 `0x93000000`。缺命令时卡片上方出黄色横幅和「补上启动命令」按钮；按钮**重新读设备上的当前值**，再按完整判据检查地址（升级窗口内、128 KiB 对齐且等于目标地址）、`bootm` 与读长度（按当前选中镜像大小，最小 `0x80000`，超过按 128 KiB 向上取整）。地址不同或读长度旧了只替换这段；只有半截 `nand read` 缺 `bootm` 时补成完整链；完全没有链才前置 `nand read 0x93000000 <目标> <读长度>; bootm 0x93000000; <原命令>`。写入前确认完整文本，新命令在前、原命令兜底，bootweb 镜像坏了仍会回到系统。没选镜像文件时保留链里已有的合法读长度，避免把已装的大镜像截成 512 KiB。
+设备会在开机、`POST /api/bootcmd` 之后、`/api/upgrade` 完成之后各读一次 bootcmd（不进状态轮询），先粗判值里是否同时含 `nand read 0x93000000` 与 `bootm 0x93000000`（设备端只回答“有没有链”，地址由页面解析）。缺命令时卡片上方出黄色横幅和「补上启动命令」按钮；按钮**重新读设备上的当前值**，再按完整判据检查地址（升级窗口内、128 KiB 对齐且等于目标地址）、`bootm` 与读长度（按当前选中镜像大小，最小 `0x80000`，超过按 128 KiB 向上取整）。地址不同或读长度旧了只替换这段；只有半截 `nand read` 缺 `bootm` 时补成完整链；完全没有链才前置 `nand read 0x93000000 <目标> <读长度>; bootm 0x93000000; <原命令>`。写入前确认完整文本，新命令在前、原命令兜底，bootweb 镜像坏了仍会回到系统。没选镜像文件时保留链里已有的合法读长度，避免把已装的大镜像截成 512 KiB。
 
 ### 刷写 `others` 前先看 bootweb 窗口
 
@@ -218,7 +351,7 @@ env 是 `0x180000` 起的 512 KiB 单副本（CRC 覆盖整块、无 envver、�
 
 ### bootweb 自升级
 
-`POST /api/upgrade`：校验 uImage 头（magic/头 CRC/长度/load=ep=`0x93000000`/数据 CRC/type）→ 从目标地址起**紧凑写入**（坏块跳过）→ 按同样好块顺序整块回读 SHA256。默认目标是 `0x4300000`（bootcmd 默认加载的地址）；高级模式勾选框在「bootweb 与 env」页右上角，勾上才显示目标地址输入框、并打开 env 块备份与刷写；`POST /api/upgrade/<十进制地址>` 可选窗口内任意地址，未对齐自动**向上**取整到下一个 128 KiB 块首（页面地址框显示的就是实际写入值；低于下限、超出上限或不是十六进制时同样改到最近的合法值，并在括号里说明原因），下限 `0x4300000`，**上限按所选镜像动态算**（`0x4700000 − 镜像占用块数×128 KiB`），未选镜像时不显示上限；写入本身不动 bootcmd，窗口内好块不够时拒绝并提示换地址。没有暂存副本：写失败或中途断电后目标 unusable，须 TTL + tftp 恢复（见 `docs/INSTALL-SG350H.md`）。执行放在服务主循环里，浏览器断开不中断；阶段 `upgrade` → `complete` → `upgrade-done`，失败为 `upgrade-failed`。页面「升级后自动检查并补上 bootcmd」**默认勾选**：升级完成会读当前 bootcmd，链不存在就按目标地址前置、链地址不同则只替换偏移、地址相同则一个字节都不写——本浏览器**第一次真正要写时会把完整命令弹出来确认一次**（`localStorage` 记住已确认，之后直接写；取消则只记日志、env 不动），CRC 异常时一律拒写。
+`POST /api/upgrade`：校验 uImage 头（magic/头 CRC/长度/load=ep=`0x93000000`/数据 CRC/type）→ 从目标地址起**紧凑写入**（坏块跳过）→ 按同样好块顺序整块回读 SHA256。默认目标是 `0x4300000`（bootcmd 默认加载的地址）；高级模式勾选框在「bootweb 与 env」页右上角，勾上才显示目标地址输入框、并打开 env 块备份与刷写；`POST /api/upgrade/<十进制地址>` 可选窗口内任意地址，未对齐自动**向上**取整到下一个 128 KiB 块首（页面地址框显示的就是实际写入值；低于下限、超出上限或不是十六进制时同样改到最近的合法值，并在括号里说明原因），下限 `0x4300000`，**上限按所选镜像动态算**（`0x4700000 − 镜像占用块数×128 KiB`），未选镜像时不显示上限；写入本身不动 bootcmd，窗口内好块不够时拒绝并提示换地址。没有暂存副本：写失败或中途断电后目标 unusable，须 TTL + tftp 恢复（见 `docs/INSTALL-SG350H.md`）。执行放在服务主循环里，浏览器断开不中断；阶段 `upgrade` → `complete` → `upgrade-done`，失败为 `upgrade-failed`。页面「升级后自动检查并补上 bootcmd」**默认勾选**：升级完成会读当前 bootcmd，按完整判据检查地址（升级窗口内、128 KiB 对齐且等于目标地址）、`bootm` 与读长度（按所选镜像大小，最小 `0x80000`，超出按 128 KiB 上取整）。链不存在就按目标地址和读长度前置；地址不同或读长度旧了只替换该段；只有半截 `nand read` 时补成完整链；地址和长度都对则一个字节都不写。本浏览器**第一次真正要写时会把完整命令弹出来确认一次**（`localStorage` 记住已确认，之后直接写；取消则只记日志、env 不动），CRC 异常时一律拒写。
 
 ### kernel0 引导替代方案（bootcmd 保持 `zxboot`）
 
@@ -255,8 +388,8 @@ nand write 0x93000000 0x200000 <0x200000 或 0x400000>
 3. **并口 NAND 写路径待真机复验**：读路径两家语义一致，但 `nand_base` 的 ECC 放置与 SPI-NAND 的片内 ECC 不同。
 4. **未接受的形状**：4 KiB 页/256 KiB 块、128 MiB SKU。
 5. 原厂 kernel0 的整机 FIT 内嵌 6 个 flat_dt，包级 DTB 提取只接受单个 flat_dt，这类 FIT 暂不能直接作包成员。
-6. `tools/verify.py` 记录的 lwIP 哈希与 `dependencies.lock.json` 不一致，尚未核对（与功能改动无关）。
-7. `tools/page.py` 的预算检查在服务端跑：预算一超表现是「页面 500」，改页面后先 `python tools/page.py > /dev/null` 过一遍。
+6. `tools/page.py` 的预算检查在服务端跑：预算一超表现是「页面 500」，改页面后先 `python tools/page.py > /dev/null` 过一遍。
+7. 本机 Windows 上 `test_bootweb.HttpTests` 的两个 loopback 用例（`test_disconnect_after_confirmation_continues_once_and_status_stays_available`、`test_real_loopback_server_upload_fail_and_locked_confirm`）会在 `recv_into` 报 `WinError 10053`；干净基线同样复现，属本机网络/防火墙环境，其余 202 项通过。`tools/verify.py` 因此会把 `offline_pass` 记为 `false`。
 
 ## 源码与文档
 
@@ -265,8 +398,8 @@ nand write 0x93000000 0x200000 <0x200000 或 0x400000>
 - `adapter/`：开发入口、链接脚本、lwIP 桥和 SG350H 运行时发现适配。
 - `web/`：`index.html`（结构）、`app.css`、`core.js`（切片/格式判别的纯函数）、`app.js`（DOM 与上传）。设备没有文件系统、CSP 只允许内联，所以 `tools/page.py` 构建时把四者折成一个文档嵌入固件；`core.js` 同时被 `tests/page_slice.js` 直接在 node 里对真实分区表跑切片算术。
 - `tools/`：构建、校验、镜像打包、页面折叠与本机预览。
-- `tests/`：合成更新包、内存 NAND、原生 HTTP 与真实 lwIP 的内存测试（173 项）。
-- `docs/INSTALL-SG350H.md`：首次刷入、入口、bootcmd、回退与 bring-up 检查单。
+- `tests/`：合成更新包、内存 NAND、原生 HTTP 与真实 lwIP 的内存测试（204 项；本机 Windows 上 202 项通过，2 项 loopback 受环境限制，见「已知限制」）。
+- `docs/INSTALL-SG350H.md`：安装背后的分区、坏块、写入策略与回退分析（命令速查见本文「安装指南」）。
 - `docs/bootweb-layout-sg350h.svg`：分区与 bootweb 占位图。
 - `docs/SAFETY-AND-FORMATS.md`：固定布局、格式与写入保护。
 - `docs/HARDWARE-TESTS-AND-ROLLBACK.md`：实机门槛、备份及串口回退约束。

@@ -67,11 +67,15 @@ def main():
                              "with --vendor-ram this is the real device image using the "
                              "F7005-style runtime discovery (read-only, empty write window); "
                              "without it the build is validation-only")
-    parser.add_argument("--allow-uboot-write", action="store_true",
-                        help="SG350H only: lift the default lock on the vendor U-Boot code "
-                             "region 0x0..0x180000 (BW_ALLOW_UBOOT_WRITE=1). The 512 KiB env "
-                             "block stays writable either way; the bootweb window inside "
-                             "others is protected in every configuration")
+    parser.add_argument("--allow-uboot-write", nargs="?", const="all",
+                        choices=("code", "all"), default=None, metavar="{code,all}",
+                        help="SG350H only: lift the default lock on the vendor boot region "
+                             "0x0..0x180000 (BW_UBOOT_WRITE_MODE). 'code' = 1 opens "
+                             "0x20000..0x180000 and keeps the BTL erase block 0x0..0x20000 "
+                             "protected, so a bad write is still TTL-recoverable; 'all' (or the "
+                             "bare flag) = 2 opens the whole region. The default build is locked "
+                             "(mode 0) and is the only flavour built without this flag; both "
+                             "unlocked flavours need --vendor-write and are opt-in only")
     parser.add_argument("--ip", default="192.168.1.2", metavar="A.B.C.D",
                         help="recovery service IPv4 (default 192.168.1.2). Deliberately outside "
                              "the vendor U-Boot subnet so a laptop can keep both addresses")
@@ -93,6 +97,10 @@ def main():
         parser.error("--f7005-write-test requires --vendor-ram --f7005")
     if args.allow_uboot_write and not args.sg350h:
         parser.error("--allow-uboot-write only applies to --sg350h")
+    if args.allow_uboot_write and not args.vendor_write:
+        parser.error("--allow-uboot-write needs --vendor-write: the RAM build has no write "
+                     "callbacks, so an unlocked region there would be dead code")
+    uboot_mode = 0 if not args.allow_uboot_write else (1 if args.allow_uboot_write == "code" else 2)
     zig = args.zig.resolve()
     if not zig.is_file():
         parser.error("provide --zig; no compiler was found")
@@ -180,8 +188,8 @@ def main():
                 parser.error("--allow-uboot-write only applies to --sg350h")
             if args.f7005 or args.f7005_base:
                 define.append("-DBW_PLATFORM_F7005=1")
-            if args.allow_uboot_write:
-                define.append("-DBW_ALLOW_UBOOT_WRITE=1")
+            if uboot_mode:
+                define.append("-DBW_UBOOT_WRITE_MODE=%d" % uboot_mode)
             if args.vendor_write:
                 define.append("-DBW_VENDOR_WRITE_ENABLE=1")
                 name = "bootweb-write"
@@ -194,7 +202,9 @@ def main():
                 name += "-f7005"
             if args.sg350h:
                 name += "-sg350h"
-                if args.allow_uboot_write:
+                if uboot_mode == 1:
+                    name += "-ubootcode"
+                elif uboot_mode == 2:
                     name += "-ubootwrite"
             attach = [str(ROOT / "adapter/vendor_ram.c"), *define]
         else:
@@ -221,11 +231,22 @@ def main():
                         str(build / (name + ".bin"))], check=True)
     if args.vendor_write:
         if args.sg350h:
+            if uboot_mode == 2:
+                open_text = ("the whole vendor boot region 0x0..0x180000 (BTL + U-Boot) is "
+                             "OPEN -- a bad write there removes the only on-flash writer and "
+                             "needs the TTL recovery procedure")
+            elif uboot_mode == 1:
+                open_text = ("the U-Boot code 0x20000..0x180000 is OPEN (opt-in); only the BTL "
+                             "erase block 0x0..0x20000 stays closed, so a bad U-Boot write is "
+                             "still recoverable over TTL")
+            else:
+                open_text = ("the U-Boot code region 0x0..0x180000 stays closed (the default "
+                             "policy; use --allow-uboot-write code|all for an opt-in build)")
             print("Built C core. WRITE build: single-partition restore, the bootcmd editor, the "
-                  "UBI rebuild and the whole-system install (ubi0 across both concat halves + "
-                  "kernel slot) are live above 0x180000 (only the U-Boot code region 0x0..0x180000 "
-                  "stays closed; the bootweb window is writable now); stage2/recovery stay "
-                  "locked. No device was contacted.")
+                  "UBI rebuild and the whole-system install are live above 0x%06x; "
+                  % (0 if uboot_mode == 2 else 0x20000 if uboot_mode == 1 else 0x180000) +
+                  open_text + "; the bootweb window inside others is "
+                  "writable now; stage2/recovery stay locked. No device was contacted.")
         else:
             print("Built C core. WRITE build: erase/page-write/reset are live for root+kernel "
                   "(D840N also dtb), plus the gated env-repair block; stage2/recovery stay locked. "

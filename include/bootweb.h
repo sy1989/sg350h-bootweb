@@ -136,6 +136,10 @@ enum bw_layout { BW_LAYOUT_D840N = 0, BW_LAYOUT_F7005 = 1,
  * this table publishes the concat halves instead of a root_offset/capacity. */
 #define BW_SG350H_BOOT_OFFSET 0x0u
 #define BW_SG350H_BOOT_SIZE 0x200000u
+/* The BTL erase block at the start of "boot": the same bytes the fingerprint
+ * below covers. It is the last thing a --allow-uboot-write=code build still
+ * refuses to write, because losing it means TTL recovery. */
+#define BW_SG350H_BTL_SIZE 0x20000u
 #define BW_SG350H_UBICONCAT0_OFFSET 0x200000u
 #define BW_SG350H_UBICONCAT0_SIZE 0x2000000u
 #define BW_SG350H_KERNEL1_OFFSET 0x2200000u

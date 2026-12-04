@@ -14,9 +14,10 @@ WEB = ROOT / "web"
 # budget, not an HTTP limit. It was 32 KiB until the per-partition restore UI
 # (cards, table switch, unlock gate) needed room, then 40/46/49/59/64 KiB as the
 # bootcmd editor, the bootweb page and per-card progress arrived. The image is
-# now padded to a fixed 512 KiB and bootcmd reads 0x80000, so the real ceiling
-# is "code + page <= 512 KiB"; 128 KiB keeps the page within ~310 KiB of image
-# and leaves ~200 KiB for the code to grow before the read length must change.
+# padded to at least 512 KiB and grows by whole 128 KiB blocks; the page derives
+# the bootcmd read length from the selected .img, so the practical ceiling is
+# the 4 MiB bootweb window. 128 KiB keeps the page within ~310 KiB of image and
+# leaves ~200 KiB for the code to grow before the next erase block is needed.
 LIMIT = 131072
 
 LINK = '<link rel="stylesheet" href="app.css">'

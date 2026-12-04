@@ -37,6 +37,15 @@
 #ifndef BW_VENDOR_WRITE_ENABLE
 #define BW_VENDOR_WRITE_ENABLE 0
 #endif
+/* SG350H vendor boot region policy; src/internal.h carries the full rationale
+ * and tools/build.py --allow-uboot-write [code|all] the only way to change it.
+ * Repeated here because this file does not include internal.h. */
+#ifndef BW_UBOOT_WRITE_MODE
+#define BW_UBOOT_WRITE_MODE 0
+#endif
+#if BW_UBOOT_WRITE_MODE < 0 || BW_UBOOT_WRITE_MODE > 2
+#error "BW_UBOOT_WRITE_MODE must be 0 (locked), 1 (U-Boot code) or 2 (all)"
+#endif
 /* F7005 single-block write self-test: enables the self-discovered erase and
  * _write_oob path for one erased block in the stock parameter-tags span. Only
  * ever compiled together with the F7005 RAM build. */
@@ -261,19 +270,31 @@ typedef void (*bw_do_reset_fn)(void *cmdtp, int flag, int argc,
  * time -- the 512 KiB env at 0x180000 (bootcmd editor), ubiconcat0, kernel1,
  * others, tags, ubiconcat1 and vid. They are not one contiguous run (kernel1
  * sits between the two UBI halves, and the running bootweb window lives inside
- * "others"), so the backstop here is the single rule "nothing below 0x180000":
- * 0x0..0x180000 carries the BTL and u-boot.bin, the only on-flash writer this
- * board has, and losing it needs the TTL recovery procedure. Per-partition
- * protection -- the bootweb slot 0x4300000..0x4700000 is an ordinary writable
- * span now, because the service runs from RAM and can rewrite its own flash
- * copy -- lives in protected_regions() in src/flash.c and is re-checked before
- * every erase.
+ * "others"), so the backstop here is the single rule "nothing below the start
+ * of the vendor boot region the build unlocked": by default that means nothing
+ * below 0x180000, because 0x0..0x180000 carries the BTL and u-boot.bin, the
+ * only on-flash writer this board has, and losing it needs the TTL recovery
+ * procedure. BW_UBOOT_WRITE_MODE moves that floor down for opt-in builds.
+ * Per-partition protection -- the bootweb slot 0x4300000..0x4700000 is an
+ * ordinary writable span now, because the service runs from RAM and can
+ * rewrite its own flash copy -- lives in protected_regions() in src/flash.c
+ * and is re-checked before every erase.
  * The erase/page-write entries come from the discovered mtd_info (validated by
  * the BTL fingerprint gate through the read path); bw_execute() still refuses
  * both SG350H layouts outright, so the package writer cannot reach any of
  * this. The FIRST bootweb install still goes through the resident U-Boot
- * console (docs/INSTALL-SG350H.md). */
+ * console (docs/INSTALL-SG350H.md).
+ *
+ * This coarse window is a backstop, not the policy: it has to agree with
+ * BW_UBOOT_WRITE_MODE, otherwise an unlocked build passes the validator and
+ * then fails every erase with -1. */
+#if BW_UBOOT_WRITE_MODE == 2
+#define BW_WRITE_START 0u
+#elif BW_UBOOT_WRITE_MODE == 1
+#define BW_WRITE_START BW_SG350H_BTL_SIZE
+#else
 #define BW_WRITE_START BW_ENV_SG350H_OFFSET
+#endif
 #define BW_WRITE_END   BW_FLASH_SIZE
 /* No single root: concat(ubiconcat0, ubiconcat1) is restored per partition,
  * and both halves already sit inside the window above. */

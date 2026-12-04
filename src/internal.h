@@ -2,12 +2,22 @@
 #ifndef BW_INTERNAL_H
 #define BW_INTERNAL_H
 #include "bootweb.h"
-/* -DBW_ALLOW_UBOOT_WRITE=1 lifts the default lock on the SG350H vendor
- * U-Boot code region (0x0..0x180000). Default is locked; only opt-in builds
- * may rewrite the boot loader itself. Defined here so flash.c (the policy)
- * and service.c (the state report) always agree. */
-#ifndef BW_ALLOW_UBOOT_WRITE
-#define BW_ALLOW_UBOOT_WRITE 0
+/* SG350H vendor boot region 0x0..0x180000, one build-time policy value:
+ *   0  locked (DEFAULT, the only build tools/build.py produces without an
+ *      explicit opt-in): 0x0..0x180000 is protected, writes fail closed.
+ *   1  U-Boot code open: only the BTL erase block 0x0..0x20000 stays
+ *      protected. The boot loader body can be rewritten; a bad write there is
+ *      still recoverable over TTL because the BTL is intact.
+ *   2  whole region open: nothing below 0x180000 is protected. A bad write can
+ *      take out the only on-flash writer and needs TTL recovery.
+ * tools/build.py --allow-uboot-write [code|all] sets 1 or 2. flash.c (policy),
+ * service.c (state report) and adapter/vendor_ram.c (write-window backstop)
+ * all read this one value, so a build cannot half-unlock. */
+#ifndef BW_UBOOT_WRITE_MODE
+#define BW_UBOOT_WRITE_MODE 0
+#endif
+#if BW_UBOOT_WRITE_MODE < 0 || BW_UBOOT_WRITE_MODE > 2
+#error "BW_UBOOT_WRITE_MODE must be 0 (locked), 1 (U-Boot code) or 2 (all)"
 #endif
 struct bw_hash { uint32_t h[8]; uint64_t bytes; uint8_t block[64]; size_t used; };
 void bw_hash_init(struct bw_hash *);

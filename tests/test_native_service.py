@@ -694,8 +694,10 @@ class SG350HRestoreServiceTests(unittest.TestCase):
         self.assertTrue(body["can_env"], "a write build may edit bootcmd")
         self.assertTrue(body["can_ubi"], "a ZWRT unit may rebuild its UBI")
         # The test library is built without --allow-uboot-write, so the page
-        # must grey out the whole-flash U-Boot checkbox.
+        # must grey out the whole-flash U-Boot checkbox. Mode 0 is the default
+        # policy and must stay the only value a plain build reports.
         self.assertFalse(body["can_uboot_write"])
+        self.assertEqual(body["uboot_write_mode"], 0)
         self.assertIn("ubiconcat0", names)
         self.assertTrue(next(p for p in body["partitions"] if p["name"] == "boot")["raw"])
         self.assertFalse(next(p for p in body["partitions"] if p["name"] == "kernel1")["raw"])

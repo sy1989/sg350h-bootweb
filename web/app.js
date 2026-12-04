@@ -390,8 +390,14 @@ $('restoreSel').classList.toggle('hidden',!isSG()||view!=='parts');$('viewWhole'
 /* The device layout can change under us (a restore reboots into another
  * table), so re-check the whole-flash page here too. */
 $('vWhole').classList.toggle('hidden',!wholeAvail());if(view==='whole'&&!wholeAvail())showView('parts');
-/* U-Boot whole-flash tick is greyed out unless THIS build lifted the lock. */
+/* U-Boot whole-flash tick is greyed out unless THIS build lifted the lock.
+ * Mode 1 leaves the BTL block 0x0..0x20000 protected, so say so instead of
+ * promising a full boot rewrite the device would refuse. */
 const canUboot=!!(state&&state.can_uboot_write);
+const ubootMode=(state&&state.uboot_write_mode)|0;
+$('ubootNote').textContent=ubootMode===1
+ ?'同时写入 boot 分区（0x20000 以上；BTL 0x0–0x20000 仍锁死，写坏可用 TTL 救回）'
+ :'同时写入 boot 分区（0x0–0x200000：BTL + U-Boot + env，写坏只能串口救砖）';
 $('includeUboot').disabled=!canUboot;
 if(!canUboot)$('includeUboot').checked=false;
 $('ubootLine').classList.toggle('dim',!canUboot);
@@ -779,7 +785,7 @@ const blank=(await bootwebScan(file,BOOTWEB_AT,whole.oob?whole.stride:g.page))==
 $('wbwLine').hidden=!blank;
 const want=blank&&$('wbw').checked;
 if(!confirm('一键刷写整片：按绝对地址从 '+hex(floor)+' 写起，共 '+plan.length+' 片（每片最多 '+(maxUpload/1048576).toFixed(0)+' MiB，带 OOB 时按线上字节计）。'+
- (withUboot?'包含 U-Boot 与 env（已勾选解锁）':'boot 分区（0x0–0x200000：BTL + U-Boot + env）除外，env 不写')+'。会覆盖 kernel0/kernel1/usercfg…plugin、parameter tags 与 VID 校准块（每机不同）。'+
+ (withUboot?'包含 env（已勾选，从 0x180000 起写）':'boot 分区（0x0–0x200000：BTL + U-Boot + env）除外，env 不写')+'。会覆盖 kernel0/kernel1/usercfg…plugin、parameter tags 与 VID 校准块（每机不同）。'+
  (blank?'\n\n备份里 bootweb 窗口是空的：写完 bootweb 就没了，重启回不到本页——结束后到「bootweb 与 env」页重刷。'+(want?'\n已勾选同时恢复 bootcmd。':'\n未勾选：若 bootcmd 指向 0x4300000，重启前必须先重刷 bootweb。'):'')+
  '\n\n任一片失败即停止，不回滚。确认继续？'))return;
 sending=true;buttons();

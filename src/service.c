@@ -215,10 +215,18 @@ static void state(struct server *s,int fd,int code) {
                    (BW_REQUIRED|BW_CAP_ENV_REPAIR))?"true":"false");
     /* The whole-flash page only offers the U-Boot checkbox when THIS build
      * lifted the 0x0..0x180000 lock. Default builds stay greyed out; a tick
-     * that the device would silently refuse is never offered. */
+     * that the device would silently refuse is never offered.
+     * uboot_write_mode tells the page how far the lock was lifted: 1 keeps the
+     * BTL block 0x0..0x20000 protected (still TTL-recoverable), 2 opens the
+     * whole region. */
     append(&o,",\"can_uboot_write\":");
-    append(&o,((s->task.layout==BW_LAYOUT_SG350H||s->task.layout==BW_LAYOUT_SG350H_STOCK)&&
-               BW_ALLOW_UBOOT_WRITE)?"true":"false");
+    /* A local keeps BW_UBOOT_WRITE_MODE out of the && operand: with mode 2 the
+     * macro is a constant and clang rejects `x && 2` under -Werror. */
+    {int unlocked=BW_UBOOT_WRITE_MODE!=0;
+     append(&o,((s->task.layout==BW_LAYOUT_SG350H||s->task.layout==BW_LAYOUT_SG350H_STOCK)&&
+                unlocked)?"true":"false");}
+    append(&o,",\"uboot_write_mode\":");
+    number(&o,BW_UBOOT_WRITE_MODE);
     /* The absolute-address whole-flash route needs the same real write gate as
      * a named-partition restore. The page uses it to send a whole dump as a
      * couple of large slices instead of one request per partition. */

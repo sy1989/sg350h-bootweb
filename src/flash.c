@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
-/* BW_ALLOW_UBOOT_WRITE is defaulted in internal.h. */
+/* BW_UBOOT_WRITE_MODE (0 locked / 1 U-Boot code / 2 all) is defaulted in
+ * internal.h. */
 #include "internal.h"
 static void kick(const struct bw_port *p) {if(p->watchdog)p->watchdog(p->context);}
 static void progress(const struct bw_port *p,const char *s,uint32_t n,uint32_t total) {
@@ -43,10 +44,15 @@ static unsigned protected_regions(uint32_t layout,struct region r[4]) {
          * that. The bootcmd chain ends with the vendor command, so the unit
          * still starts instead of bricking.
          * A build may lift the U-Boot lock deliberately with
-         * -DBW_ALLOW_UBOOT_WRITE=1 (tools/build.py --allow-uboot-write). */
+         * -DBW_UBOOT_WRITE_MODE=1 (code only, BTL still protected) or =2
+         * (whole 0x0..0x180000 open), i.e. tools/build.py
+         * --allow-uboot-write code|all. Mode 0 is the default and the only
+         * build the repo produces unattended. */
         unsigned n=0;
-#if !BW_ALLOW_UBOOT_WRITE
+#if BW_UBOOT_WRITE_MODE == 0
         r[n].offset=0;r[n].size=BW_ENV_SG350H_OFFSET;n++;
+#elif BW_UBOOT_WRITE_MODE == 1
+        r[n].offset=0;r[n].size=BW_SG350H_BTL_SIZE;n++;
 #endif
         (void)n;
         return n;
