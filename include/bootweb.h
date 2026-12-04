@@ -520,8 +520,12 @@ BW_API int bw_env_repair(const struct bw_port *, const char *token, void *scratc
 /* SG350H-style env block: 512 KiB at 0x180000, CRC over the WHOLE block, no
  * envver, and a vendor variable set that must not be replaced by the D840N
  * template. Check/get only read; set rewrites ONE variable (bootcmd), keeps
- * every other variable byte for byte, then erases, writes and reads back the
- * whole block. set needs 2*64 KiB of work; check/get need 64 KiB. */
+ * every other variable byte for byte. All three follow U-Boot's bad-block
+ * map: good erase blocks are compacted, a skipped block leaves a zero tail,
+ * and the CRC covers the compacted image. set erases/writes only the first
+ * good physical block (the second one when the leading block is bad), keeps
+ * the other good blocks untouched, and reads back through the same map.
+ * set needs 2*64 KiB of work; check/get need 64 KiB. */
 /* Aliases, not a second pair of numbers: this is the same block the SG350H
  * partition table calls "env" (BW_ENV_SG350H_OFFSET/SIZE above). */
 #define BW_ENV_SG350H_BLOCK_OFFSET BW_ENV_SG350H_OFFSET

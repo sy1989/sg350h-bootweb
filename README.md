@@ -202,7 +202,7 @@ Bad eraseblock 1537 at 0x00000c020000
 
 ### bootcmd 编辑器与自检
 
-`GET /api/bootcmd` → 文本框 + 本块 CRC 结论 → `POST /api/bootcmd`（纯文本 ≤1024 字节、可打印 ASCII、不允许换行）。设备端 `bw_env_set()` 读前 64 KiB 解析变量表，就地替换/追加 `bootcmd=`，其余变量（`ethaddr`、`mtdparts`、厂商项）逐字节保留，整块 CRC 重算后写回并回读；块 CRC 本来就不对、值非法、写闸未开时拒绝。这是唯一会写 `env` 的日常操作，入口在左栏「bootweb 与 env」页；整块 512 KiB 的 env 备份/刷写收在同一页的「高级模式」里。
+`GET /api/bootcmd` → 文本框 + 本块 CRC 结论 → `POST /api/bootcmd`（纯文本 ≤1024 字节、可打印 ASCII、不允许换行）。设备端 `bw_env_set()` 读前 64 KiB 解析变量表，就地替换/追加 `bootcmd=`，其余变量（`ethaddr`、`mtdparts`、厂商项）逐字节保留；坏块按原厂 `nand_read_skip_bad` 的语义跳过、后面的好块前移，只剩尾部补 0。CRC 按这个紧凑后的 512 KiB 镜像算，只擦写逻辑首块对应的那个物理好块（首块已坏时就是第二块），其余好块原样保留；最后按同样的前移顺序整块回读校验；块 CRC 本来就不对、值非法、写闸未开时拒绝。这是唯一会写 `env` 的日常操作，入口在左栏「bootweb 与 env」页；整块 512 KiB 的 env 备份/刷写收在同一页的「高级模式」里。
 
 env 是 `0x180000` 起的 512 KiB 单副本（CRC 覆盖整块、无 envver、无副本序号），原厂 15 条变量顺序为 `baudrate`、`bootargs`、`bootcmd=zxboot`、…、`stdout`。`/api/env-repair` 对两套 SG350H 布局直接拒绝：旧机型的 128 KiB 双副本修复模板不能套用到这块单副本 env 上。
 

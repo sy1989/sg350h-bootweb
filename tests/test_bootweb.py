@@ -312,7 +312,8 @@ class EnvTests(EngineHarness, unittest.TestCase):
     def test_sg350h_bootcmd_edit_keeps_every_other_variable(self):
         """The SG350H env is 512 KiB with the CRC over all of it. The page edits
         bootcmd in place: MAC, mtdparts and bootargs must survive byte for
-        byte, and the erased tail must read back as zeros (not a copied page)."""
+        byte. Only the leading erase block is rewritten; the tail blocks keep
+        their real bytes, which still take part in the whole-block CRC."""
         block = self.block([
             (b"baudrate", b"115200"),
             (b"bootcmd", b"zxboot"),
@@ -320,6 +321,8 @@ class EnvTests(EngineHarness, unittest.TestCase):
             (b"mtdparts", b"mtdparts=nand0:262144k@0x0(whole),2048k@0x0(boot)"),
             (b"ipaddr", b"192.168.1.1"),
         ])
+        block[0x40000:0x4000a] = b"TAIL-MARK!"   # second erase block, must survive
+        block[0:4] = struct.pack("<I", zlib.crc32(bytes(block[4:])) & 0xffffffff)
         nand = SparseNand(nand_seed(), capabilities=0x1ff, layout="sg350h",
                           sg350h_restore=True)
         nand.place(0x180000, bytes(block))
@@ -339,8 +342,60 @@ class EnvTests(EngineHarness, unittest.TestCase):
             self.assertIn(kept, raw)
         self.assertEqual(raw[0x1000:0x1010], b"\0" * 16,
                          "pages after the variables are zero, not the block head again")
-        self.assertEqual(raw[0x40000:0x40010], b"\0" * 16,
-                         "the other erase blocks were rewritten too")
+        self.assertEqual(raw[0x40000:0x4000a], b"TAIL-MARK!",
+                         "the tail blocks are not erased or rewritten")
+        erases = [off for kind, off in nand.events if kind == "erase"]
+        writes = [off for kind, off in nand.events if kind == "write"]
+        self.assertEqual(erases, [0x180000], "only the leading erase block is erased")
+        self.assertTrue(writes)
+        self.assertTrue(all(0x180000 <= off < 0x1A0000 for off in writes),
+                        "no page outside the leading erase block is written")
+
+    def test_sg350h_bootcmd_edit_skips_a_bad_leading_block(self):
+        """When the first erase block is already bad, U-Boot reads the env from
+        the next good block and compacts the image. The editor must follow the
+        same map: write the new header/variables into the first good block and
+        compute the 512 KiB CRC over the compacted image, not over the bad
+        physical block."""
+        block = self.block([
+            (b"baudrate", b"115200"),
+            (b"bootcmd", b"zxboot"),
+            (b"ethaddr", b"00:29:47:00:00:32"),
+            (b"mtdparts", b"mtdparts=nand0:262144k@0x0(whole),2048k@0x0(boot)"),
+        ])
+        nand = SparseNand(nand_seed(), capabilities=0x1ff, layout="sg350h",
+                          sg350h_restore=True)
+        nand.bad.add(0x180000)                       # first env erase block
+        nand.place(0x1A0000, bytes(block[:0x20000]))
+        nand.place(0x1C0000, bytes(block[0x20000:0x40000]))
+        nand.place(0x1E0000, bytes(block[0x40000:0x60000]))
+        status = self.core.env_check_block(port=nand.port)
+        self.assertTrue(status.crc_ok, "the compacted env must validate")
+        self.assertEqual(self.core.env_get("bootcmd", port=nand.port), "zxboot")
+        bad_before = nand.read(0x180000, 0x20000)
+
+        value = "mtd read kernel1 0x88000000 0 0x2000000; bootm 0x88000000"
+        self.core.env_set("bootcmd", value, port=nand.port)
+
+        status = self.core.env_check_block(port=nand.port)
+        self.assertTrue(status.crc_ok, "readback must match U-Boot's compacted view")
+        self.assertEqual(self.core.env_get("bootcmd", port=nand.port), value)
+
+        erases = [off for kind, off in nand.events if kind == "erase"]
+        writes = [off for kind, off in nand.events if kind == "write"]
+        self.assertEqual(erases, [0x1A0000], "the first good block is rewritten")
+        self.assertTrue(writes)
+        self.assertTrue(all(0x1A0000 <= off < 0x1C0000 for off in writes),
+                        "no page is written to the bad block or the tail")
+
+        logical = (nand.read(0x1A0000, 0x20000) + nand.read(0x1C0000, 0x20000) +
+                   nand.read(0x1E0000, 0x20000) + b"\0" * 0x20000)
+        self.assertEqual(struct.unpack("<I", logical[:4])[0],
+                         zlib.crc32(logical[4:]) & 0xffffffff)
+        self.assertIn(b"bootcmd=" + value.encode() + b"\0", logical)
+        self.assertIn(b"ethaddr=00:29:47:00:00:32\0", logical)
+        self.assertEqual(nand.read(0x180000, 0x20000), bad_before,
+                         "the bad block itself is never touched")
 
     def test_env_edit_refuses_a_broken_block_and_bad_text(self):
         block = self.block([(b"bootcmd", b"zxboot"), (b"ethaddr", b"00:29:47:00:00:32")])

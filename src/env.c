@@ -73,19 +73,66 @@ static const char *value(const uint8_t *blk,const char *key,size_t klen) {
 #define BW_ENV_VALUE_MAX 1024u
 struct env_var { uint32_t at, len; };
 
-/* CRC over [offset+4, offset+size) in scratch-sized chunks. */
+/* U-Boot reads this env with nand_read_skip_bad(): bad erase blocks are
+ * skipped and the following good blocks are compacted into a contiguous
+ * buffer, with the remaining tail padded with zero. Mirror that mapping here.
+ *
+ * Return 0 when the index-th good block was found, 1 when index is past the
+ * last good block, and -1 on a bad-block query failure. */
+static int env_good_block(const struct bw_port *p,uint32_t offset,uint32_t size,
+                          uint32_t index,uint32_t *phys,char error[BW_ERROR_SIZE]) {
+    uint32_t at,seen=0;
+    if(!p||!p->read)return bw_fail(error,"env block read needs a port");
+    for(at=0;at<size;at+=BW_ERASE_SIZE) {
+        int b=0;
+        if(p->is_bad) {
+            b=p->is_bad(p->context,offset+at);
+            if(b<0)return bw_fail(error,"env bad-block query failed");
+        }
+        if(!b) {
+            if(seen==index) {*phys=offset+at;return 0;}
+            seen++;
+        }
+    }
+    return 1;
+}
+/* Read [logical, logical+len) from the compacted 512 KiB image. Logical bytes
+ * beyond the last good erase block are zero, exactly as in U-Boot's read
+ * buffer. dst may be the caller's scratch buffer. */
+static int env_read_logical(const struct bw_port *p,uint32_t offset,uint32_t size,
+                            uint32_t logical,uint8_t *dst,size_t len,
+                            char error[BW_ERROR_SIZE]) {
+    uint32_t pos=logical;
+    size_t done=0;
+    if(!p||!p->read||!dst)return bw_fail(error,"env block read needs a buffer");
+    if((uint64_t)logical+(uint64_t)len>(uint64_t)size)
+        return bw_fail(error,"env read exceeds the block");
+    while(done<len) {
+        uint32_t index=pos/BW_ERASE_SIZE,intra=pos%BW_ERASE_SIZE,phys=0;
+        size_t take=BW_ERASE_SIZE-intra;
+        int rc=env_good_block(p,offset,size,index,&phys,error);
+        if(rc<0)return -1;
+        if(rc) {bw_zero(dst+done,len-done);return 0;}
+        if(take>len-done)take=len-done;
+        if(p->read(p->context,phys+intra,dst+done,take))
+            return bw_fail(error,"env block read failed");
+        done+=take;pos+=take;
+    }
+    return 0;
+}
+/* CRC over the compacted [4,size) image in scratch-sized chunks. */
 static int stream_crc(const struct bw_port *p,uint32_t offset,uint32_t size,
                       uint8_t *buf,size_t buf_bytes,uint32_t *stored,
                       uint32_t *calculated,char error[BW_ERROR_SIZE]) {
     uint32_t at=ENV_HEAD,c=0xffffffffu;
     if(!p||!p->read||!buf||buf_bytes<64||size<=ENV_HEAD)
         return bw_fail(error,"env block is too small");
-    if(p->read(p->context,offset,buf,ENV_HEAD))return bw_fail(error,"env block read failed");
+    if(env_read_logical(p,offset,size,0,buf,ENV_HEAD,error))return -1;
     *stored=bw_le32(buf);
     while(at<size) {
         size_t take=size-at;
         if(take>buf_bytes)take=buf_bytes;
-        if(p->read(p->context,offset+at,buf,take))return bw_fail(error,"env block read failed");
+        if(env_read_logical(p,offset,size,at,buf,take,error))return -1;
         c=bw_crc32_seed(c,buf,take);at+=(uint32_t)take;
     }
     *calculated=c^0xffffffffu;return 0;
@@ -118,7 +165,7 @@ int bw_env_check_block(const struct bw_port *p,uint32_t offset,uint32_t size,
     st->version_ok=1;              /* this block has no envver */
     st->needs_repair=!st->crc_ok;
     scan=size<ENV_SCAN?size:ENV_SCAN;
-    if(p->read(p->context,offset,buf,scan))return bw_fail(error,"env block read failed");
+    if(env_read_logical(p,offset,size,0,buf,scan,error))return -1;
     /* Scan for ethaddr without a second array: it is the only field the page
      * shows, and a broken terminator must not invalidate the CRC verdict. */
     at=ENV_HEAD;
@@ -145,7 +192,7 @@ int bw_env_get(const struct bw_port *p,uint32_t offset,uint32_t size,
     if(!klen||klen>ENV_KEY_MAX)return bw_fail(error,"env key is too long");
     scan=size<ENV_SCAN?size:ENV_SCAN;
     if(scratch_bytes<scan)return bw_fail(error,"env read needs a 64 KiB buffer");
-    if(p->read(p->context,offset,buf,scan))return bw_fail(error,"env block read failed");
+    if(env_read_logical(p,offset,size,0,buf,scan,error))return -1;
     if(env_parse(buf,scan,vars,ENV_MAX_VARS,&n))return bw_fail(error,"env block has no terminator");
     for(i=0;i<n;i++) {
         const char *s=(const char *)buf+vars[i].at;size_t len=vars[i].len;
@@ -158,9 +205,14 @@ int bw_env_get(const struct bw_port *p,uint32_t offset,uint32_t size,
     }
     return 0;                       /* absent: empty value, not an error */
 }
-/* Rewrite ONE variable, keep the rest verbatim, then erase, write and read the
- * whole block back. The MAC, mtdparts and every vendor variable stay as they
- * were; only the value named by key changes (bootcmd in practice).
+/* Rewrite ONE variable, keep the rest verbatim. The MAC, mtdparts and every
+ * vendor variable stay as they were; only the value named by key changes
+ * (bootcmd in practice). The variable area lives inside ENV_SCAN, which fits
+ * in the leading LOGICAL erase block. Like U-Boot, bad physical blocks are
+ * skipped: the logical image is the concatenation of the good blocks, with
+ * zero padding at the end. Only the first good physical block is erased and
+ * written; untouched tail blocks keep their bytes and join the CRC. The
+ * whole compacted image is read back and checked.
  * work must hold 2*ENV_SCAN: the original variable area and the rebuilt one. */
 int bw_env_set(const struct bw_port *p,uint32_t offset,uint32_t size,
                const char *key,const char *value,void *work,size_t work_bytes,
@@ -169,10 +221,11 @@ int bw_env_set(const struct bw_port *p,uint32_t offset,uint32_t size,
     uint8_t zero[BW_PAGE_SIZE];
     struct env_var vars[ENV_MAX_VARS];unsigned n,i,matched=0;
     size_t klen,vlen,pos=0,blob;uint32_t stored=0,calc=0,crc_at;
+    uint32_t rewrite,at,first=0,good=0;
     if(!p||!p->read||!p->erase||!p->write_page||!orig||!key||!value||
-       work_bytes<2*ENV_SCAN||size<ENV_SCAN||size%BW_PAGE_SIZE||
+       work_bytes<2*ENV_SCAN||size<BW_ERASE_SIZE||size%BW_ERASE_SIZE||
        offset%BW_ERASE_SIZE)
-        return bw_fail(error,"env write needs read/erase/write and a 256 KiB buffer");
+        return bw_fail(error,"env write needs read/erase/write and a 128 KiB buffer");
     if(!(p->capabilities&BW_CAP_ENV_REPAIR))return bw_fail(error,"env write gate is locked");
     klen=text_len(key);vlen=text_len(value);
     if(!klen||klen>ENV_KEY_MAX)return bw_fail(error,"env key is too long");
@@ -184,10 +237,22 @@ int bw_env_set(const struct bw_port *p,uint32_t offset,uint32_t size,
     for(i=0;i<vlen;i++)
         if((unsigned char)value[i]<0x20||(unsigned char)value[i]>0x7e)
             return bw_fail(error,"env value must be printable ASCII without line breaks");
+    /* Preflight every block before the first erase. Bad blocks are not fatal:
+     * U-Boot skips them, so record the first good one and let the later reads
+     * walk the same good-block order. A query failure is still fatal. */
+    for(at=0;at<size;at+=BW_ERASE_SIZE) {
+        int b=0;
+        if(p->is_bad) {
+            b=p->is_bad(p->context,offset+at);
+            if(b<0)return bw_fail(error,"env bad-block query failed");
+        }
+        if(!b) {if(!good)first=offset+at;good++;}
+    }
+    if(!good)return bw_fail(error,"env has no good erase block");
     if(stream_crc(p,offset,size,orig,ENV_SCAN,&stored,&calc,error))return -1;
     if(stored!=calc)
         return bw_fail(error,"env CRC is invalid; restore the env block before editing it");
-    if(p->read(p->context,offset,orig,ENV_SCAN))return bw_fail(error,"env block read failed");
+    if(env_read_logical(p,offset,size,0,orig,ENV_SCAN,error))return -1;
     if(env_parse(orig,ENV_SCAN,vars,ENV_MAX_VARS,&n))
         return bw_fail(error,"env block has no terminator");
     /* Rebuild at out+4: replace the matched variable in place, keep order,
@@ -211,27 +276,34 @@ int bw_env_set(const struct bw_port *p,uint32_t offset,uint32_t size,
         bw_copy(out+blob+klen+1,value,vlen);blob+=klen+1+vlen;
         out[blob++]=0;
     }
-    pos=blob;                        /* bytes of real data, CRC prefix included */
-    {uint32_t c=0xffffffffu;size_t left=size-ENV_HEAD;
-     c=bw_crc32_seed(c,out+ENV_HEAD,pos-ENV_HEAD);
-     left-=pos-ENV_HEAD;bw_zero(zero,sizeof(zero));
+    /* Variables never exceed ENV_SCAN (64 KiB), so they fit in the leading
+     * erase block. Round up to whole erase blocks: only that prefix is
+     * erased/written, the tail blocks keep their existing bytes. */
+    rewrite=(uint32_t)((blob+BW_ERASE_SIZE-1)/BW_ERASE_SIZE)*BW_ERASE_SIZE;
+    if(rewrite>size)rewrite=size;
+    /* CRC over [4,blob) rebuilt bytes, [blob,rewrite) zeros that will be
+     * programmed into the erased prefix, then the COMPACTED logical tail:
+     * good physical blocks in order, zeros where a bad block was skipped.
+     * orig is reused as a chunk buffer here; it is re-read before the final
+     * comparison below. */
+    {uint32_t c=0xffffffffu,left;
+     c=bw_crc32_seed(c,out+ENV_HEAD,blob-ENV_HEAD);
+     bw_zero(zero,sizeof(zero));
+     left=rewrite-(uint32_t)blob;
      while(left) {size_t take=left>sizeof(zero)?sizeof(zero):left;
          c=bw_crc32_seed(c,zero,take);left-=take;}
+     for(at=rewrite;at<size;) {
+         size_t take=size-at;
+         if(take>ENV_SCAN)take=ENV_SCAN;
+         if(env_read_logical(p,offset,size,at,orig,take,error))return -1;
+         c=bw_crc32_seed(c,orig,take);at+=(uint32_t)take;}
      crc_at=c^0xffffffffu;}
     out[0]=(uint8_t)crc_at;out[1]=(uint8_t)(crc_at>>8);
     out[2]=(uint8_t)(crc_at>>16);out[3]=(uint8_t)(crc_at>>24);
-    /* Preflight every block before the first erase: a bad env block is not
-     * something to discover half-way through. */
-    {uint32_t at;
-     for(at=0;at<size;at+=BW_ERASE_SIZE) {
-         int b=p->is_bad?p->is_bad(p->context,offset+at):0;
-         if(b<0)return bw_fail(error,"env bad-block query failed");
-         if(b)return bw_fail(error,"env block is marked bad");
-     }
-     for(at=0;at<size;at+=BW_ERASE_SIZE)
-         if(p->erase(p->context,offset+at))return bw_fail(error,"env block erase failed");}
+    for(at=0;at<rewrite;at+=BW_ERASE_SIZE)
+        if(p->erase(p->context,first+at))return bw_fail(error,"env block erase failed");
     bw_zero(zero,sizeof(zero));
-    for(pos=0;pos<size;pos+=BW_PAGE_SIZE) {
+    for(pos=0;pos<rewrite;pos+=BW_PAGE_SIZE) {
         const uint8_t *src;
         if(pos+BW_PAGE_SIZE<=blob)src=out+pos;
         else {
@@ -243,14 +315,15 @@ int bw_env_set(const struct bw_port *p,uint32_t offset,uint32_t size,
             if(have)bw_copy(zero,out+pos,have);
             src=zero;
         }
-        if(p->write_page(p->context,offset+(uint32_t)pos,src))
+        if(p->write_page(p->context,first+(uint32_t)pos,src))
             return bw_fail(error,"env page write failed");
     }
-    /* Full-block readback: the CRC and the new value must both be there. */
+    /* Full compacted-image readback: the CRC and the new value must both be
+     * where U-Boot will find them after skipping bad blocks. */
     if(stream_crc(p,offset,size,orig,ENV_SCAN,&stored,&calc,error))return -1;
     if(stored!=calc)return bw_fail(error,"env readback crc mismatch");
     {size_t check=blob<ENV_SCAN?blob:ENV_SCAN;
-     if(p->read(p->context,offset,orig,check))return bw_fail(error,"env readback failed");
+     if(env_read_logical(p,offset,size,0,orig,check,error))return -1;
      if(!bw_equal(orig,out,check))return bw_fail(error,"env readback differs");}
     return 0;
 }
