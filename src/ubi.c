@@ -270,7 +270,9 @@ int bw_ubi_reset(const struct bw_port *p,uint32_t *skipped,void *work,
  *     not recreate it on first boot (phase "ubi-rebuild");
  *   - healthy table and a squashfs that still fits the rootfs volume: keep the
  *     table and the image_seq, rewrite rootfs in place, free the mapped overlay
- *     LEBs (phase "ubi-wipe").
+ *     LEBs (phase "ubi-wipe");
+ *   - BW_INSTALL_FORCE_REBUILD: skip that judgement and always do the first
+ *     shape, for a table the operator does not trust.
  *
  * A previous UBI is never *kept*: the old rootfs_data always goes away, since
  * its upper layer shadows new files of the same path, its stale libraries from
@@ -314,6 +316,43 @@ static int sg_erase(const struct bw_port *p,uint32_t at,char error[BW_ERROR_SIZE
 }
 static int sg_vid_ok(const uint8_t *vid) {
     return bw_be32(vid)==0x55424921u&&bw_crc32_ubi(vid,60)==bw_be32(vid+60);
+}
+/* Classify one PEB from its EC + VID headers (a 4 KiB read, cheap enough to run
+ * over all 1688). A LEB number outside the volume's reserved range is reported
+ * as free: it cannot belong to a volume that never grew that far. */
+#define SG_FREE     0
+#define SG_LAYOUT   1
+#define SG_ROOTFS   2
+#define SG_OVERLAY  3
+#define SG_FASTMAP  4
+static int sg_kind(const struct bw_port *p,uint32_t phys,uint8_t *buf,
+                   int rec0,int rec1,uint32_t rootfs_pebs,uint32_t data_pebs,
+                   uint32_t *lnum,char error[BW_ERROR_SIZE]) {
+    uint32_t vol;
+    if(p->read(p->context,phys,buf,2*UBI_PAGE_SIZE))
+        return bw_fail(error,"UBI header read failed");
+    *lnum=0;
+    if(bw_be32(buf)!=0x55424923u)return SG_FREE;
+    /* UBI_FM_SB bit: a fastmap block holds a superblock, not volume data. Its
+     * map describes LEBs this pass is about to unmap, so it has to go too. */
+    if(buf[4]&0x80u)return SG_FASTMAP;
+    if(!sg_vid_ok(buf+UBI_VID_OFFSET))return SG_FREE;
+    vol=bw_be32(buf+UBI_VID_OFFSET+8);
+    *lnum=bw_be32(buf+UBI_VID_OFFSET+12);
+    if(vol==UBI_LAYOUT_ID)return SG_LAYOUT;
+    if((int)vol==rec0&&*lnum<rootfs_pebs)return SG_ROOTFS;
+    if((int)vol==rec1&&*lnum<data_pebs)return SG_OVERLAY;
+    return SG_FREE;
+}
+/* Hand one PEB back to the free pool: erase it and leave only an EC header.
+ * The image_seq is kept, so attach still sees a single consistent image. */
+static int sg_free_peb(const struct bw_port *p,uint32_t phys,uint8_t *buf,
+                       uint32_t lseq,char error[BW_ERROR_SIZE]) {
+    unsigned j;
+    if(sg_erase(p,phys,error))return -1;
+    for(j=0;j<UBI_PEB_SIZE;j++)buf[j]=0xff;
+    ec_header(buf,lseq);
+    return write_pages(p,phys,buf,1,error);
 }
 static int sg_scan(const struct bw_port *p,uint8_t *map,uint32_t *good,
                    char error[BW_ERROR_SIZE]) {
@@ -405,7 +444,7 @@ static int sg_clear_overlay(const uint8_t *root,size_t root_len,
                             const struct bw_port *p,uint8_t *buf,
                             const uint8_t *map,char error[BW_ERROR_SIZE]) {
     uint8_t vtbl[UBI_VTBL_SIZE];
-    uint32_t lphys=0,lseq=0,old_pebs,new_pebs,k,seen=0;
+    uint32_t lphys=0,lseq=0,old_pebs,data_pebs,new_pebs,k,seen=0;
     int rec0,rec1,r;
     unsigned j;
     r=sg_find_layout(p,map,buf,&lphys,&lseq,0,error);
@@ -417,34 +456,23 @@ static int sg_clear_overlay(const uint8_t *root,size_t root_len,
     rec1=sg_vtbl_find(vtbl,"rootfs_data");
     if(rec0!=0||rec1<0)return 1;
     old_pebs=bw_be32(vtbl+(size_t)rec0*UBI_VTBL_RECORD);
+    data_pebs=bw_be32(vtbl+(size_t)rec1*UBI_VTBL_RECORD);
     new_pebs=(uint32_t)((root_len+UBI_LEB_SIZE-1)/UBI_LEB_SIZE);
-    if(!old_pebs||!new_pebs||new_pebs>old_pebs)return 1;
+    if(!old_pebs||!data_pebs||!new_pebs||new_pebs>old_pebs)return 1;
     for(k=0;k<SG_UBI_PEBS;k++) {
-        uint32_t phys,vol,lnum;
+        uint32_t phys,lnum=0;int kind;
         if(sg_is_bad(map,k))continue;
         phys=sg_peb_at(k);
-        if(p->read(p->context,phys,buf,2*UBI_PAGE_SIZE))
-            return bw_fail(error,"UBI header read failed");
-        if(bw_be32(buf)!=0x55424923u)continue;
-        if(buf[4]&0x80u) {
-            /* Fastmap PEB (UBI_FM bit): erase it so attach scans every header
-             * instead of trusting a map that no longer matches. */
+        kind=sg_kind(p,phys,buf,rec0,rec1,old_pebs,data_pebs,&lnum,error);
+        if(kind<0)return -1;
+        if(kind==SG_FASTMAP||kind==SG_OVERLAY) {
+            /* Fastmap goes first so attach scans headers instead of trusting a
+             * map whose overlay LEBs are about to disappear. */
+            if(sg_free_peb(p,phys,buf,lseq,error))return -1;
+        } else if(kind==SG_ROOTFS) {
             if(sg_erase(p,phys,error))return -1;
             for(j=0;j<UBI_PEB_SIZE;j++)buf[j]=0xff;
             ec_header(buf,lseq);
-            if(write_pages(p,phys,buf,1,error))return -1;
-            continue;
-        }
-        if(!sg_vid_ok(buf+UBI_VID_OFFSET))continue;
-        vol=bw_be32(buf+UBI_VID_OFFSET+8);
-        lnum=bw_be32(buf+UBI_VID_OFFSET+12);
-        if(vol==UBI_LAYOUT_ID)continue;
-        if((int)vol!=rec0&&(int)vol!=rec1)continue;
-        if(lnum>=old_pebs)continue;
-        if(sg_erase(p,phys,error))return -1;
-        for(j=0;j<UBI_PEB_SIZE;j++)buf[j]=0xff;
-        ec_header(buf,lseq);
-        if((int)vol==rec0) {
             if(lnum<new_pebs) {
                 size_t done=(size_t)lnum*UBI_LEB_SIZE;
                 uint32_t chunk=(uint32_t)(root_len-done);
@@ -460,13 +488,60 @@ static int sg_clear_overlay(const uint8_t *root,size_t root_len,
             }
             if(write_pages(p,phys,buf,UBI_PEB_SIZE/UBI_PAGE_SIZE,error))return -1;
             seen++;
-        } else if(write_pages(p,phys,buf,1,error)) {
-            return -1;              /* overlay LEB: EC header only, now free */
         }
         if((k&15u)==0)sg_step(p,k,"ubi-wipe");
     }
     if(seen!=old_pebs)return 1;     /* a rootfs LEB is missing: rebuild */
     sg_step(p,SG_UBI_PEBS,"ubi-wipe");
+    return 0;
+}
+/* "清空配置": drop the overlay without touching anything else. Every PEB that
+ * carries a rootfs_data LEB (and any fastmap PEB that still maps it) is erased
+ * and left with a bare EC header; rootfs, the volume table, kernel1 and the
+ * free PEBs are never written. The volume record keeps its reserved_pebs, so
+ * the kernel finds an empty dynamic volume on the next rw mount and formats a
+ * fresh UBIFS in it -- the same end state factoryreset leaves behind, at the
+ * cost of the blocks the overlay actually used instead of a 211 MiB rebuild. */
+int bw_sg350h_clear_overlay(const struct bw_port *p,void *work,size_t work_bytes,
+                            uint32_t *dropped,char error[BW_ERROR_SIZE]) {
+    uint8_t vtbl[UBI_VTBL_SIZE],bad[SG_BAD_BYTES];
+    uint8_t *buf=work;
+    uint32_t good=0,lphys=0,lseq=0,rootfs_pebs,data_pebs,k;
+    int rec0,rec1,r;
+    if(error)error[0]=0;
+    if(dropped)*dropped=0;
+    if(!p||!buf||work_bytes<UBI_PEB_SIZE||!p->is_bad||!p->read||!p->erase||
+       !p->write_page)
+        return bw_fail(error,"overlay clear needs read/erase/write and a 128 KiB buffer");
+    if(sg_scan(p,bad,&good,error))return -1;
+    r=sg_find_layout(p,bad,buf,&lphys,&lseq,0,error);
+    if(r<0)return -1;
+    if(r>0)return bw_fail(error,"ubi0 has no volume table: nothing to clear");
+    if(sg_read_peb(p,lphys,buf,error))return -1;
+    bw_copy(vtbl,buf+UBI_DATA_OFFSET,UBI_VTBL_SIZE);
+    rec0=sg_vtbl_find(vtbl,"rootfs");
+    rec1=sg_vtbl_find(vtbl,"rootfs_data");
+    if(rec0<0||rec1<0)
+        return bw_fail(error,"ubi0 has no rootfs_data volume: this is not a ZWRT system");
+    rootfs_pebs=bw_be32(vtbl+(size_t)rec0*UBI_VTBL_RECORD);
+    data_pebs=bw_be32(vtbl+(size_t)rec1*UBI_VTBL_RECORD);
+    for(k=0;k<SG_UBI_PEBS;k++) {
+        uint32_t phys,lnum=0;int kind;
+        if(sg_is_bad(bad,k))continue;
+        phys=sg_peb_at(k);
+        kind=sg_kind(p,phys,buf,rec0,rec1,rootfs_pebs,data_pebs,&lnum,error);
+        if(kind<0)return -1;
+        if(kind==SG_FASTMAP||kind==SG_OVERLAY) {
+            if(sg_free_peb(p,phys,buf,lseq,error))return -1;
+            (*dropped)++;
+        }
+        if((k&15u)==0)sg_step(p,k,"ubi-clear");
+    }
+    /* The table is never written here, so it must still parse. A failure means
+     * the device is not what this pass just read and the caller must not claim
+     * success. */
+    r=sg_find_layout(p,bad,buf,&lphys,&lseq,0,error);
+    if(r)return bw_fail(error,"ubi0 readback failed: layout volume missing");
     return 0;
 }
 /* Compact slot write: logical block k into the k-th good block from `base`,
@@ -509,7 +584,7 @@ static int sg_kernel(const struct bw_port *p,uint32_t base,const uint8_t *d,size
     return 0;
 }
 int bw_sg350h_install(const void *pkg,size_t pkg_len,const struct bw_result *r,
-                      const struct bw_port *p,void *work,size_t work_bytes,
+                      uint32_t flags,const struct bw_port *p,void *work,size_t work_bytes,
                       char error[BW_ERROR_SIZE]) {
     const uint8_t *root;
     const struct bw_span *kr;
@@ -542,11 +617,17 @@ int bw_sg350h_install(const void *pkg,size_t pkg_len,const struct bw_result *r,
         return bw_fail(error,"rootfs does not fit the good PEBs of ubi0");
     /* Healthy table with room for the new squashfs: rewrite the rootfs LEBs in
      * place and free every mapped overlay LEB, exactly the PEBs ubirmvol +
-     * ubiupdatevol would touch. Any other shape falls back to a full build. */
-    rc=sg_clear_overlay(root,(size_t)r->root_source_length,p,buf,bad,error);
-    if(rc<0)return -1;
-    if(rc>0&&sg_build(root,(size_t)r->root_source_length,p,buf,bad,good,error))
-        return -1;
+     * ubiupdatevol would touch. Any other shape falls back to a full build --
+     * and so does a table the operator declared suspect with 强制擦除重建. */
+    if(flags&BW_INSTALL_FORCE_REBUILD) {
+        if(sg_build(root,(size_t)r->root_source_length,p,buf,bad,good,error))
+            return -1;
+    } else {
+        rc=sg_clear_overlay(root,(size_t)r->root_source_length,p,buf,bad,error);
+        if(rc<0)return -1;
+        if(rc>0&&sg_build(root,(size_t)r->root_source_length,p,buf,bad,good,error))
+            return -1;
+    }
     /* Readback: the layout volume must parse and name both volumes. */
     rc=sg_find_layout(p,bad,buf,&phys,&seq,0,error);
     if(rc)return bw_fail(error,"ubi0 readback failed: layout volume missing");

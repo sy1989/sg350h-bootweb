@@ -402,17 +402,19 @@ bootweb 与固件包都不写它。
   只想清 overlay、不换系统才用「分区刷写」页那张「重建 UBI」卡。
 - 本安装流程完全不触碰 boot/kernel/others 头部/parameter tags/GN25L95 之外的分区。
 
-## 装系统：`系统刷写` 页的两条路
+## 装系统：`系统刷写` 页的三张卡
 
-左栏「系统刷写」有两张卡，区别只有一个：擦不擦 UBI。
+左栏「系统刷写」有两张装系统的卡（区别是擦不擦 UBI），外加一张不换固件的「清空配置」。
 
 | 卡 | 收什么包 | 写什么 | UBI |
 |---|---|---|---|
 | 刷临时内存系统 | 带 480 B ZTE 头的 FIT，**没有** squashfs 根（`sg350h-initramfs-zteheader.bin`，约 19.7 MiB） | 只写启动槽：原厂表 `kernel0`、ZWRT 表 `kernel1` | 一个字节都不动 |
-| 刷正式系统 | 原厂 `immortalwrt-…-squashfs-sysupgrade.bin`（tar：kernel + root），或带根的单槽包 | `ubi0` + 最后写 `kernel1` | 卷表健康且新包不更大 → 就地重写 `rootfs`、释放用过的 overlay 块（`ubi-wipe`）；否则整片重建（`ubi-rebuild`，211 MiB）。旧 overlay 一律不保留 |
+| 刷正式系统 | 原厂 `immortalwrt-…-squashfs-sysupgrade.bin`（tar：kernel + root），或带根的单槽包 | `ubi0` + 最后写 `kernel1` | 卷表健康且新包不更大 → 就地重写 `rootfs`、释放用过的 overlay 块（`ubi-wipe`）；否则整片重建（`ubi-rebuild`，211 MiB）。旧 overlay 一律不保留。勾了「强制擦除重建」则不做判断，永远整片重建 |
+| 清空配置 | 不收包 | 只释放 `rootfs_data` 已映射的 PEB（`ubi-clear`） | 卷表、`rootfs`、`kernel1` 都不动，等价 `factoryreset` |
 
-两张卡都先完整上传、逐项校验（CONTROL/BOARD、FIT、内嵌 DTB 对表、容量、ZTE 头），
-再单独确认（`/api/confirm` 带 token + 包 SHA256），**确认前不擦除任何一块**。
+三张卡都先完整上传（清空配置不传包，直接二次确认）、逐项校验（CONTROL/BOARD、FIT、
+内嵌 DTB 对表、容量、ZTE 头），再单独确认（`/api/confirm` 带 token + 包 SHA256），
+**确认前不擦除任何一块**。
 
 ### 为什么首次装 ZWRT 建议先走左边
 
@@ -442,14 +444,18 @@ squashfs 现算 LEB。
 
 1. 扫 1688 个 PEB 记坏块，`reserved_pebs` 按**好块数**算（不是总块数），`rootfs_data`
    吃掉剩余全部 PEB——留空会命中首启 `avail>=32` 的 `ubirmvol + ubimkvol` 分支，白擦一次；
-2. 看现有卷表：
+2. 除非勾了「强制擦除重建」，看现有卷表：
    - **健康**（两份 layout 可解析、`rootfs` + `rootfs_data` 都在）且新 squashfs 的 LEB 数
      不超过旧 `rootfs` 卷 → **就地重写**：擦 `rootfs` 的那些 PEB 写新数据，把旧
      `rootfs_data` 已映射的 LEB 擦成空闲块。卷表和 `image_seq` 都不动，空闲 PEB 保持原样，
      所以 attach 时不会因为序列不一致去清整片（`phase` = `ubi-wipe`）；
-   - **不可用或新固件更大** → 整片重建：擦掉两段里每一个好块，写 2 个 layout PEB、
-     `rootfs` 静态卷、其余好块 EC 头，统一新 `image_seq`（`phase` = `ubi-rebuild`，
-     211 MiB，十几到几十秒）；
+   - **不可用、新固件更大，或勾了「强制擦除重建」** → 整片重建：擦掉两段里每一个好块，
+     写 2 个 layout PEB、`rootfs` 静态卷、其余好块 EC 头，统一新 `image_seq`
+     （`phase` = `ubi-rebuild`，211 MiB，十几到几十秒）；
+
+   勾选框默认**不勾**：卷表正常情况下，就地路径已经和 ZWRT 官方升级擦一样多的块，整片
+   重建只是多擦 1600 多块。它只用于卷表可疑的场合——上次刷写中途断电、手改过卷表、
+   两套布局来回换过；这些情况下卷表本身不能信，就别再拿它做增量。
 3. 回读校验卷表里 `rootfs`/`rootfs_data` 都在，**最后**才写 `kernel1` 并回读。
 
 **旧 `rootfs_data` 的内容一律不保留**——就地路径也会把它的 LEB 全部释放，只是省掉了
@@ -489,7 +495,7 @@ squashfs 现算 LEB。
 | 原厂 → ZWRT 首次（无 `UBI#`） | `nand_attach_ubi` attach 失败 → `ubiformat` **整片 211 MiB** | `ubi-rebuild`，整片 211 MiB（一样） |
 | ZWRT → 新 ZWRT（卷表健康、新包不更大） | `ubirmvol` + `ubimkvol` + `ubiupdatevol`，擦 `rootfs` 卷 + 已用过的 overlay LEB | `ubi-wipe`，擦同样的 PEB（一样） |
 | ZWRT → 新 ZWRT（新包更大，卷要扩容） | `ubimkvol` 换大小，仍不整片擦 | `ubi-rebuild`，整片 211 MiB（多） |
-| 只清 overlay | `factoryreset` 删文件，不擦 PEB | `ubi-wipe`（只擦用过的块）或「重建 UBI」卡（整片） |
+| 只清 overlay | `factoryreset` 删文件，不擦 PEB | 「清空配置」卡（`ubi-clear`，只擦用过的块）；「重建 UBI」卡是整片格式化成空 UBI |
 
 `ubi-wipe` 沿用了旧的 `image_seq` 和卷表，所以 attach 不会因为序列不一致去清整片；它只
 擦 `rootfs` 卷的那些 PEB 和旧 overlay 已映射的 LEB——这正是 `ubirmvol` + `ubiupdatevol`
@@ -499,6 +505,26 @@ squashfs 现算 LEB。
 时间上不要被 211 MiB 吓到：TC58BVG1S3HTA00 是 SLC、128 KiB 块，`tBERS` 约 2 ms、
 `tPROG` 约 300 µs，1688 块擦除加写 EC 头是**十几到几十秒**量级，不是几分钟；走 `ubi-wipe`
 时只擦几十个 PEB，是秒级。
+
+### 清空配置：不换固件，只清 overlay
+
+这是 `factoryreset` 的等价物，也是唯一一条**不动 `rootfs`、不动卷表、不动启动槽**的写路径：
+
+- 读卷表，找到 `rootfs` 与 `rootfs_data` 两个卷（缺一个就拒绝，说明这不是 ZWRT 系统）；
+- 扫 1688 个 PEB，只处理带 `rootfs_data` VID 头（`vol_id` 为该卷、`lnum` 小于其
+  `reserved_pebs`）的块和 fastmap 块：擦掉，只写回一条 EC 头，等于把这个 LEB 交还卷内
+  空闲池（`phase` = `ubi-clear`，`ubi_cleared` 报告释放了多少块）；
+- 其余块——`rootfs`、layout 卷、`kernel1`、本来就是空闲的 PEB——一个都不碰。
+
+内核首启挂载这个空卷时自己 `create_default_filesystem()`，于是配置、装过的 ipk、
+`/etc` 改动全部回到默认，`/overlay` 是空的。代价是十几到几十个 PEB 的擦除（overlay
+通常只用了这么多），不是 211 MiB。
+
+严格说 bootweb 做不到「删文件不擦 PEB」：它跑在 U-Boot 里，没有 UBIFS 驱动，无法逐个
+删除 overlay 里的目录项。“丢弃卷”是 UBI 层面的等价操作——卷记录保留、已映射的 LEB
+交还，效果与 `factoryreset` 之后首启重建 overlay 一致；擦的也只是这些 LEB 所在的块。
+比它更彻底的是「重建 UBI」卡：那是把两段格式化成空 UBI，连 `rootfs` 卷都没有，之后必须
+再装系统。
 
 ### 只清 overlay 的「重建 UBI」卡
 

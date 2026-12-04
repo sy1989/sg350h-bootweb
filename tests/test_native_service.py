@@ -18,7 +18,7 @@ sys.path.insert(0, str(ROOT / "tools"))
 import page as web_page
 from host.platform import ACCEPT, CLOSE, INIT, LISTEN, NOW, POLL, RECV, SEND, Platform
 from host.simulator import SparseNand
-from fixtures import (F7005_PREFIX, SG350H_PREFIX, bootweb_uimage, fdt_f7005,
+from fixtures import (F7005_PREFIX, SG350H_PREFIX, bootweb_uimage, fdt_f7005, overlay_peb,
                       fdt_d840nubi, meta_sg350h, meta_sg350h_stock, nand_seed,
                       nand_seed_f7005, sys_parts_f7005, sys_parts_sg350h,
                       sys_parts_sg350h_stock, system)
@@ -31,7 +31,7 @@ SG350H_SEED = b"D" * 0x20000 + b"\xff" * 0x1e0000
 
 class MemoryHTTP:
     def __init__(self, lib, *, capabilities=0, layout="d840n-ubi", sg350h_restore=False,
-                 probe_ms=0, autostop=True):
+                 probe_ms=0, autostop=True, nand=None):
         self.lib = lib
         self.layout = layout
         self.autostop = autostop
@@ -39,8 +39,12 @@ class MemoryHTTP:
         sg350h = layout == "sg350h"
         seed = nand_seed_f7005() if f7005 else SG350H_SEED if sg350h else nand_seed()
         sim_layout = "f7005" if f7005 else "sg350h" if sg350h else "d840n"
-        self.nand = SparseNand(seed, capabilities=capabilities, progress=self.progress,
-                               layout=sim_layout, sg350h_restore=sg350h_restore)
+        self.nand = nand if nand is not None else SparseNand(
+            seed, capabilities=capabilities, progress=self.progress,
+            layout=sim_layout, sg350h_restore=sg350h_restore)
+        # A reused NAND belongs to an earlier transport: point its progress
+        # hook at THIS server, or the page would see the previous run's phase.
+        self.nand.progress = self.progress
         # D840N is identified by the installed DTB at 0x1300000. F7005 and the
         # SG350H have no on-flash marker the prober can use: the build/test
         # presets their layout id (1 and 2).
@@ -451,6 +455,97 @@ class SG350HServiceTests(unittest.TestCase):
         self.assertIn("target override requires the SG350H layout",
                       transport.responses[0]["body"]["error"])
         self.assertEqual(transport.nand.events, [])
+
+
+class SG350HInstallServiceTests(unittest.TestCase):
+    """The two write routes that are not a plain package install: 强制擦除重建
+    (/api/upload/zwrt/rebuild) and 清空配置 (/api/ubi-reset/overlay). Both run
+    after their reply, so the NAND is the evidence for what each one erased."""
+
+    @classmethod
+    def setUpClass(cls):
+        suffix = ".dll" if sys.platform == "win32" else ".so"
+        path = ROOT / ".build" / ("bootweb-service-test-sg350h" + suffix)
+        if not path.is_file():
+            raise unittest.SkipTest("build with --test-service for the SG350H service DLL")
+        cls.lib = C.CDLL(str(path))
+        cls.lib.bw_test_build.restype = C.c_int
+        if cls.lib.bw_test_build() != 1:
+            raise RuntimeError("refusing a non-synthetic native service test library")
+        cls.lib.bw_serve.argtypes, cls.lib.bw_serve.restype = [C.POINTER(Platform)], C.c_int
+
+    def transport(self, nand=None):
+        return MemoryHTTP(self.lib, capabilities=0x1ff, layout="sg350h",
+                          sg350h_restore=True, nand=nand)
+
+    def install(self, transport, path, package):
+        transport.add("POST", path, package)
+        transport.add("POST", "/api/confirm",
+                      "1\n" + hashlib.sha256(package).hexdigest() + "\n")
+        self.assertEqual(transport.run(), 0)
+        self.assertEqual(transport.responses[0]["status"], 200)
+        self.assertEqual(transport.responses[0]["body"]["state"], "ready")
+
+    def test_rebuild_suffix_then_overlay_clear(self):
+        package = system(sys_parts_sg350h(), prefix=SG350H_PREFIX)
+        first = self.transport()
+        self.install(first, "/api/upload/zwrt", package)
+        nand = first.nand
+        self.assertEqual(nand.read(0x240000 + 0x1000, 4), b"hsqs")
+        self.assertEqual(nand.read(0x2200000, 4), b"\x99\x99\x99\x99")
+
+        # A second install of the same image would reuse the table. With
+        # /rebuild it must erase everything, so a marker in a free PEB cannot
+        # survive -- that PEB is exactly what the in-place path leaves alone.
+        nand.place(0x800000, b"FREE-PEB" + b"\xff" * (0x20000 - 8))
+        before = len(nand.events)
+        second = self.transport(nand)
+        self.install(second, "/api/upload/zwrt/rebuild", package)
+        erases = sum(1 for e in nand.events[before:] if e[0] == "erase")
+        self.assertGreater(erases, 1500, f"{erases} erases means the table was reused")
+        self.assertNotEqual(nand.read(0x800000, 8), b"FREE-PEB")
+
+        # 清空配置: one mapped overlay LEB is handed back; rootfs and kernel1
+        # are not rewritten and the volume table is not rebuilt.
+        seq = struct.unpack(">I", nand.read(0x200000 + 24, 4))[0]
+        nand.place(0x2a0000, overlay_peb(seq, 1, 0, b"OVERLAY-LEB!"))
+        polls = []
+        third = self.transport(nand)
+        def progress(phase, done, total):
+            # report_progress() has already published ubi-clear-done, so the
+            # request queued here is answered with the final state.
+            if phase == "ubi-clear-done" and not polls:
+                polls.append(1)
+                third.add("GET", "/api/state")
+        third.on_progress = progress
+        third.add("POST", "/api/ubi-reset/overlay")
+        self.assertEqual(third.run(), 0)
+        accepted, state = third.responses[0], third.responses[-1]["body"]
+        self.assertEqual(accepted["status"], 202)
+        self.assertEqual(accepted["body"]["mode"], "overlay")
+        self.assertEqual(accepted["body"]["blocks"], 1688)
+        self.assertEqual(state["phase"], "ubi-clear-done")
+        self.assertEqual(state["ubi_cleared"], 1)
+        self.assertEqual(nand.read(0x2a0000, 4), b"UBI#")
+        self.assertEqual(nand.read(0x2a0000 + 0x800, 4), b"\xff\xff\xff\xff")
+        self.assertEqual(nand.read(0x240000 + 0x1000, 4), b"hsqs")
+        self.assertEqual(nand.read(0x2200000, 4), b"\x99\x99\x99\x99")
+
+    def test_overlay_clear_refuses_a_device_without_a_table(self):
+        transport = self.transport()
+        polls = []
+        def progress(phase, done, total):
+            if phase == "ubi-clear-failed" and not polls:
+                polls.append(1)
+                transport.add("GET", "/api/state")
+        transport.on_progress = progress
+        transport.add("POST", "/api/ubi-reset/overlay")
+        self.assertEqual(transport.run(), 0)
+        accepted, state = transport.responses[0], transport.responses[-1]["body"]
+        self.assertEqual(accepted["status"], 202)
+        self.assertEqual(state["phase"], "ubi-clear-failed")
+        self.assertIn("no volume table", state["error"])
+        self.assertEqual(transport.nand.events, [], "nothing may be erased")
 
 
 class SG350HUpgradeServiceTests(unittest.TestCase):

@@ -510,3 +510,32 @@ def bootweb_uimage(payload=b"BOOTWEB-STAGE2-PAYLOAD", load=0x93000000,
     if hcrc is None:
         hdr = hdr[:4] + _struct.pack(">I", _zlib.crc32(hdr) & 0xFFFFFFFF) + hdr[8:]
     return hdr + payload
+
+def overlay_peb(image_seq, vol_id, lnum, payload):
+    """One mapped PEB as the kernel would leave it: EC header, VID header and
+    data. Used to prove the in-place install frees overlay LEBs instead of
+    walking past them, and that 清空配置 drops exactly those blocks."""
+    def crc(b):
+        return zlib.crc32(bytes(b)) ^ 0xFFFFFFFF
+    ec = bytearray(64)
+    ec[0:4] = b"UBI#"
+    ec[4] = 1
+    struct.pack_into(">Q", ec, 8, 1)          # erase counter
+    struct.pack_into(">I", ec, 16, 0x800)     # VID offset
+    struct.pack_into(">I", ec, 20, 0x1000)    # data offset
+    struct.pack_into(">I", ec, 24, image_seq)
+    struct.pack_into(">I", ec, 60, crc(ec[:60]))
+    vid = bytearray(64)
+    vid[0:4] = b"UBI!"
+    vid[4] = 1
+    vid[5] = 1                                # dynamic volume
+    struct.pack_into(">I", vid, 8, vol_id)
+    struct.pack_into(">I", vid, 12, lnum)
+    struct.pack_into(">I", vid, 20, 0x1000)   # data_size
+    struct.pack_into(">I", vid, 24, 1)        # used_ebs
+    struct.pack_into(">I", vid, 60, crc(vid[:60]))
+    peb = bytearray(b"\xff" * 0x20000)
+    peb[0:64] = ec
+    peb[0x800:0x840] = vid
+    peb[0x1000:0x1000 + len(payload)] = payload
+    return bytes(peb)

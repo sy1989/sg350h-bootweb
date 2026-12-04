@@ -27,6 +27,7 @@ from fixtures import (BOARD, F7005_BOARD, F7005_PREFIX, PREFIX, SG350H_BOARD,
                       SG350H_PREFIX, UBI_BOOTARGS, boot, fdt_f7005, fdt_d840nubi,
                       fdt_sg350h, fdt_sg350h_stock, fit, meta, meta_f7005,
                       meta_sg350h, meta_sg350h_stock, nand_seed, nand_seed_f7005,
+                      overlay_peb,
                       root, squashfs, sys_parts_f7005, sys_parts_d840nubi,
                       sys_parts_sg350h, sys_parts_sg350h_stock, system, tar,
                       trailer, ubi, uimage, bootweb_uimage, zte_slot)
@@ -243,13 +244,22 @@ class EngineHarness:
     def setUpClass(cls):
         cls.core = Core(testing=True)
 
-    def execute(self, data, nand, layout="d840n-ubi"):
+    def execute(self, data, nand, layout="d840n-ubi", flags=0):
         error, scratch = C.create_string_buffer(192), C.create_string_buffer(0x20000)
         ubi = C.create_string_buffer(0x1000000)
-        rc = self.core.lib.bw_execute(data, len(data), self.core.base_for(layout).encode(), LAYOUTS[layout],
-                                       C.byref(nand.port), scratch, len(scratch), ubi, len(ubi), error)
+        rc = self.core.lib.bw_execute_ex(data, len(data), self.core.base_for(layout).encode(), LAYOUTS[layout],
+                                          flags, C.byref(nand.port), scratch, len(scratch), ubi, len(ubi), error)
         self.assertEqual(nand.errors, [])
         return rc, error.value.decode()
+
+    def clear_overlay(self, nand):
+        """Call the 清空配置 writer directly: no package, no confirm step."""
+        dropped = C.c_uint32(0)
+        error, scratch = C.create_string_buffer(192), C.create_string_buffer(0x20000)
+        rc = self.core.lib.bw_sg350h_clear_overlay(C.byref(nand.port), scratch,
+                                                   len(scratch), C.byref(dropped), error)
+        self.assertEqual(nand.errors, [])
+        return rc, dropped.value, error.value.decode()
 
 
 class EnvTests(EngineHarness, unittest.TestCase):
@@ -729,36 +739,6 @@ class F7005Tests(EngineHarness, unittest.TestCase):
         self.assertEqual(nand.events, [])
 
 
-def overlay_peb(image_seq, vol_id, lnum, payload):
-    """One mapped PEB as the kernel would leave it: EC header, VID header and
-    data. Used to prove the in-place install frees overlay LEBs instead of
-    walking past them."""
-    def crc(b):
-        return zlib.crc32(bytes(b)) ^ 0xFFFFFFFF
-    ec = bytearray(64)
-    ec[0:4] = b"UBI#"
-    ec[4] = 1
-    struct.pack_into(">Q", ec, 8, 1)          # erase counter
-    struct.pack_into(">I", ec, 16, 0x800)     # VID offset
-    struct.pack_into(">I", ec, 20, 0x1000)    # data offset
-    struct.pack_into(">I", ec, 24, image_seq)
-    struct.pack_into(">I", ec, 60, crc(ec[:60]))
-    vid = bytearray(64)
-    vid[0:4] = b"UBI!"
-    vid[4] = 1
-    vid[5] = 1                                # dynamic volume
-    struct.pack_into(">I", vid, 8, vol_id)
-    struct.pack_into(">I", vid, 12, lnum)
-    struct.pack_into(">I", vid, 20, 0x1000)   # data_size
-    struct.pack_into(">I", vid, 24, 1)        # used_ebs
-    struct.pack_into(">I", vid, 60, crc(vid[:60]))
-    peb = bytearray(b"\xff" * 0x20000)
-    peb[0:64] = ec
-    peb[0x800:0x840] = vid
-    peb[0x1000:0x1000 + len(payload)] = payload
-    return bytes(peb)
-
-
 class SG350HTests(EngineHarness, unittest.TestCase):
     """Layout 2: the ZWRT 7-partition table of star,sg350h. A package that
     passes the CONTROL/metadata/FIT/DTB gates produces a two-target plan: the
@@ -902,6 +882,62 @@ class SG350HTests(EngineHarness, unittest.TestCase):
         self.assertEqual(rc, 0, error)
         erases = sum(1 for e in nand.events[before:] if e[0] == "erase")
         self.assertGreater(erases, 1500, f"{erases} erases means a partial rewrite")
+
+    def test_forced_rebuild_ignores_a_healthy_table(self):
+        """强制擦除重建: same package, same healthy table, but the writer must
+        not reuse it -- every good PEB is erased, including the free ones the
+        in-place path deliberately leaves alone."""
+        nand = SparseNand(b"B" * 0x200000, layout="sg350h", capabilities=0x1ff,
+                          sg350h_restore=True)
+        rc, error = self.execute(self.package(), nand, "sg350h")
+        self.assertEqual(rc, 0, error)
+        nand.place(0x800000, b"FREE-PEB" + b"\xff" * (0x20000 - 8))
+        before = len(nand.events)
+        rc, error = self.execute(self.package(), nand, "sg350h", flags=1)
+        self.assertEqual(rc, 0, error)
+        erases = sum(1 for e in nand.events[before:] if e[0] == "erase")
+        self.assertGreater(erases, 1500, f"{erases} erases means the table was reused")
+        self.assertEqual(nand.read(0x240000 + 0x1000, 4), b"hsqs")
+        self.assertNotEqual(nand.read(0x800000, 8), b"FREE-PEB",
+                            "a free PEB carries a fresh EC header after a rebuild")
+
+    def test_clear_overlay_frees_only_the_overlay_blocks(self):
+        """清空配置: the mapped rootfs_data LEB is handed back, while rootfs,
+        the volume table, a free PEB and kernel1 are not touched at all."""
+        nand = SparseNand(b"B" * 0x200000, layout="sg350h", capabilities=0x1ff,
+                          sg350h_restore=True)
+        rc, error = self.execute(self.package(), nand, "sg350h")
+        self.assertEqual(rc, 0, error)
+        seq = struct.unpack(">I", nand.read(0x200000 + 24, 4))[0]
+        nand.place(0x2a0000, overlay_peb(seq, 1, 0, b"OVERLAY-LEB!"))
+        nand.place(0x800000, b"FREE-PEB" + b"\xff" * (0x20000 - 8))
+        layout = nand.read(0x200000, 0x20000)
+        kernel = nand.read(0x2200000, 0x200000)
+        before = len(nand.events)
+        rc, dropped, error = self.clear_overlay(nand)
+        self.assertEqual(rc, 0, error)
+        self.assertEqual(dropped, 1)
+        erases = sum(1 for e in nand.events[before:] if e[0] == "erase")
+        self.assertLess(erases, 10, f"{erases} erases means something else was rebuilt")
+        self.assertEqual(nand.read(0x2a0000, 4), b"UBI#")
+        self.assertEqual(nand.read(0x2a0000 + 0x800, 4), b"\xff\xff\xff\xff",
+                         "the VID header is gone, so the LEB is free")
+        self.assertEqual(nand.read(0x200000, 0x20000), layout,
+                         "the layout volume must be reused byte for byte")
+        self.assertEqual(nand.read(0x800000, 8), b"FREE-PEB")
+        self.assertEqual(nand.read(0x2200000, 0x200000), kernel)
+        self.assertEqual(nand.read(0x240000 + 0x1000, 4), b"hsqs")
+
+    def test_clear_overlay_needs_a_volume_table(self):
+        """On a device without ubi0 there is nothing to clear: fail loudly
+        instead of erasing a range that may hold something else."""
+        nand = SparseNand(b"B" * 0x200000, layout="sg350h", capabilities=0x1ff,
+                          sg350h_restore=True)
+        rc, dropped, error = self.clear_overlay(nand)
+        self.assertNotEqual(rc, 0)
+        self.assertEqual(dropped, 0)
+        self.assertIn("no volume table", error)
+        self.assertFalse([e for e in nand.events if e[0] == "erase"])
 
     def test_initramfs_image_writes_only_the_slot(self):
         # A ZTE slot with no squashfs member is the RAM system: kernel1 is

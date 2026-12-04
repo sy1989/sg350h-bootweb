@@ -243,9 +243,10 @@ int bw_self_upgrade(const void *image,size_t n,uint32_t layout,uint32_t target,
     progress(p,"complete",1,1);
     return 0;
 }
-int bw_execute(const void *v,size_t n,const char *base,uint32_t layout,const struct bw_port *p,
-               void *work,size_t work_bytes,void *ubi_work,size_t ubi_work_bytes,
-               char error[BW_ERROR_SIZE]) {
+int bw_execute_ex(const void *v,size_t n,const char *base,uint32_t layout,uint32_t flags,
+                  const struct bw_port *p,void *work,size_t work_bytes,
+                  void *ubi_work,size_t ubi_work_bytes,
+                  char error[BW_ERROR_SIZE]) {
     const uint8_t *data=v;uint8_t *scratch=work,bad[BW_FLASH_SIZE/BW_ERASE_SIZE];
     struct bw_result r;char before[4][65]={{0}},after[4][65]={{0}},actual[65];
     char generated_sha[65]={0};struct bw_ubi_plan ubi_plan;unsigned i;
@@ -266,7 +267,7 @@ int bw_execute(const void *v,size_t n,const char *base,uint32_t layout,const str
         if(!(p->capabilities&BW_CAP_NATIVE_LAYOUT))
             return bw_fail(error,"native layout gate is locked");
         if(bw_validate_runtime(data,n,layout,&r,error))return -1;
-        return bw_sg350h_install(data,n,&r,p,work,work_bytes,error);
+        return bw_sg350h_install(data,n,&r,flags,p,work,work_bytes,error);
     }
     if(layout==BW_LAYOUT_SG350H_STOCK) {
         /* The vendor table only accepts the RAM-image case: one kernel0 slot,
@@ -277,7 +278,7 @@ int bw_execute(const void *v,size_t n,const char *base,uint32_t layout,const str
         if(bw_validate_runtime(data,n,layout,&r,error))return -1;
         if(r.count==1&&!r.root_generated&&
            bw_string(r.writes[0].name,"kernel0"))
-            return bw_sg350h_install(data,n,&r,p,work,work_bytes,error);
+            return bw_sg350h_install(data,n,&r,flags,p,work,work_bytes,error);
         return bw_fail(error,"SG350H vendor layout is validation-only; the 14-partition restore writer is not implemented");
     }
     if(!(p->capabilities&BW_CAP_NATIVE_LAYOUT))
@@ -622,4 +623,12 @@ audit:
     r->restore_truncated=truncated;
     r->restore_truncated_ff=truncated?truncated_ff:0;
     progress(p,"complete",1,1);return 0;
+}
+/* Default entry point: every caller that predates the install options keeps
+ * flags=0, i.e. exactly the behaviour it was tested with. */
+int bw_execute(const void *v,size_t n,const char *base,uint32_t layout,
+               const struct bw_port *p,void *work,size_t work_bytes,
+               void *ubi_work,size_t ubi_work_bytes,char error[BW_ERROR_SIZE]) {
+    return bw_execute_ex(v,n,base,layout,0,p,work,work_bytes,ubi_work,ubi_work_bytes,
+                         error);
 }

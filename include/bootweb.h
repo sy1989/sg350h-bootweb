@@ -420,6 +420,17 @@ BW_API int bw_upgrade_validate(const void *image, size_t length, char error[BW_E
 BW_API int bw_self_upgrade(const void *image, size_t length, uint32_t layout,
                            uint32_t target, const struct bw_port *, void *scratch,
                            size_t scratch_bytes, char error[BW_ERROR_SIZE]);
+/* bw_execute_ex() install option (SG350H whole-system install only): ignore a
+ * healthy volume table and rebuild ubi0 from a new layout volume. The operator
+ * ticks this when the table itself is suspect (an interrupted install, a
+ * half-written conversion); a normal upgrade keeps the table and rewrites only
+ * the rootfs LEBs plus the used overlay blocks. */
+#define BW_INSTALL_FORCE_REBUILD 1u
+BW_API int bw_execute_ex(const void *, size_t, const char *base_hash, uint32_t layout,
+                         uint32_t flags, const struct bw_port *, void *scratch,
+                         size_t scratch_bytes, void *ubi_work, size_t ubi_work_bytes,
+                         char error[BW_ERROR_SIZE]);
+/* Same call with flags=0: every pre-existing caller keeps its behaviour. */
 BW_API int bw_execute(const void *, size_t, const char *base_hash, uint32_t layout,
                       const struct bw_port *, void *scratch, size_t scratch_bytes,
                       void *ubi_work, size_t ubi_work_bytes,
@@ -561,6 +572,11 @@ struct bw_task {
      * validated by bw_restore_validate_range() rather than by partition name.
      * 0 = the ordinary named-partition restore or a package upload. */
     uint32_t restore_range;
+    /* Package uploads only: BW_INSTALL_FORCE_REBUILD when the page asked for
+     * "强制擦除重建". Set from the upload path on EVERY package upload, so a
+     * previous forced job can never leak into this one; the restore and RAM
+     * install paths ignore it. */
+    uint32_t install_flags;
     /* Spare bytes per page of the part in the socket, copied from the port at
      * init. An OOB upload must use this stride; 0 keeps the 64/128 probe. */
     uint32_t chip_oob;

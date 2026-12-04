@@ -55,13 +55,19 @@ void bw_ubi_plan_peb(const struct bw_ubi_plan *, uint32_t, void *);
 /* SG350H whole-system install: writes ubi0 across ubiconcat0/ubiconcat1 and
  * kernel1 last. r->writes[0] is the raw squashfs root (root_generated=1),
  * r->writes[1] is the pure-FIT kernel1 slot. Reuses an existing volume table
- * (replacing only rootfs and keeping rootfs_data) when the new rootfs fits;
- * otherwise rebuilds layout + rootfs + rootfs_data and writes an EC header to
- * every remaining good PEB. */
-int bw_sg350h_install(const void *, size_t, const struct bw_result *,
+ * (replacing only rootfs and dropping the overlay's mapped blocks) when the new
+ * rootfs fits; otherwise rebuilds layout + rootfs + rootfs_data and writes an
+ * EC header to every remaining good PEB. `flags` may carry
+ * BW_INSTALL_FORCE_REBUILD, which skips the reuse and always rebuilds. */
+int bw_sg350h_install(const void *, size_t, const struct bw_result *, uint32_t flags,
                       const struct bw_port *, void *, size_t,
                       char error[BW_ERROR_SIZE]);
-int bw_hex64(const char *);
+/* "清空配置": drop every mapped rootfs_data LEB (and any fastmap PEB) by erasing
+ * those PEBs and leaving a bare EC header, exactly what factoryreset costs the
+ * overlay. rootfs, the volume table, kernel1 and every free PEB stay as they
+ * are, so this never rebuilds UBI. *dropped is the number of freed PEBs. */
+BW_API int bw_sg350h_clear_overlay(const struct bw_port *, void *work, size_t work_bytes,
+                            uint32_t *dropped, char error[BW_ERROR_SIZE]);int bw_hex64(const char *);
 /* True when base is in the known whitelist for this layout. F7005 accepts the
  * field U-Boot builds N19 and N22; other layouts keep the single build base. */
 int bw_base_known(uint32_t layout, const char *base);

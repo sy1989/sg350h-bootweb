@@ -14,7 +14,7 @@
 | TCP 网络栈 | 实际 lwIP 代码通过内存以太网测试；设备网口 DMA 未实测 |
 | 厂商适配（SG350H） | 运行时发现 mtd/eth/RX hook + BTL 指纹门禁；只做映像范围校验，写 ABI 偏移待板级确认 |
 | 裸分区恢复 / 整片恢复 / bootcmd 编辑 / 重建 UBI / 自升级 | 已实现；用设备真实备份在本机执行器上验证，未做首次真机写入 |
-| 整包 sysupgrade 写入器 | ZWRT 布局已实现：吃原厂 `…squashfs-sysupgrade.bin`（tar）或带根的 ZTE 单槽包；卷表健康时就地重写 rootfs 并释放用过的 overlay 块，否则整片重建 ubi0（旧 overlay 不复用），最后写 kernel1；原厂 14 分区整片还原仍未实现 |
+| 整包 sysupgrade 写入器 | ZWRT 布局已实现：吃原厂 `…squashfs-sysupgrade.bin`（tar）或带根的 ZTE 单槽包；卷表健康时就地重写 rootfs 并释放用过的 overlay 块，否则整片重建 ubi0（旧 overlay 不复用），最后写 kernel1；页面可勾「强制擦除重建」跳过卷表判断；另有不换固件的「清空配置」（只释放映射过的 overlay 块，等价 factoryreset）；原厂 14 分区整片还原仍未实现 |
 | 写保护 | 唯一锁定区是 BTL + U-Boot 代码 `0x0..0x180000`（BTL `0x0..0x20000`、U-Boot `0x20000..0x180000`）；其余分区（含 bootweb 自身、env、tags、vid）在写版固件中可写 |
 
 除页面显式确认的操作外，本程序不修改设备分区、不刷机、不重启。构建产物不能当作 `uboot.bin`、串口救援镜像或 Linux 内核使用。

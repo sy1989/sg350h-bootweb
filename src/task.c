@@ -93,6 +93,7 @@ int bw_task_run(struct bw_task *t,const struct bw_port *p,void *work,size_t n) {
         if(bw_restore_execute(t->buffer,t->received,restore_layout(t),&t->result,p,work,n,t->error)) {t->state=BW_FAILED;return -1;}
         t->state=BW_SUCCESS;return 0;
     }
-    if(bw_execute(t->buffer,t->received,t->base,t->layout,p,work,n,0,0,t->error)) {t->state=BW_FAILED;return -1;}
+    if(bw_execute_ex(t->buffer,t->received,t->base,t->layout,t->install_flags,p,
+                     work,n,0,0,t->error)) {t->state=BW_FAILED;return -1;}
     t->state=BW_SUCCESS;return 0;
 }

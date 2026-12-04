@@ -387,11 +387,16 @@ $('restoreSel').classList.toggle('hidden',!isSG()||view!=='parts');$('viewWhole'
 {const canSys=!!(state&&state.can_whole_write)&&rIdle&&!sending;
  $('sysRamGo').disabled=!canSys||!$('sysRamFile').files[0]||!!(sysPick.ram&&sysPick.ram.error);
  $('sysFullGo').disabled=!canSys||!$('sysFullFile').files[0]||!!(sysPick.full&&sysPick.full.error);
- if(!isSG()){$('sysRamGo').disabled=$('sysFullGo').disabled=true;}
+ /* 清空配置 takes no file: it is available whenever the overlay can be
+  * written at all, and never while another job is in flight. */
+ $('sysClrGo').disabled=!canSys||!state.can_ubi;
+ if(!isSG()){$('sysRamGo').disabled=$('sysFullGo').disabled=$('sysClrGo').disabled=true;}
  /* A read-only build must say why the buttons are grey, not just grey them. */
  if(isSG()&&state&&!state.can_whole_write){
   if(!sysPick.ram)$('sysRamNote').textContent=NO_WRITE;
-  if(!sysPick.full)$('sysFullNote').textContent=NO_WRITE;}}
+  if(!sysPick.full)$('sysFullNote').textContent=NO_WRITE;
+  $('sysClrNote').textContent=NO_WRITE;}
+ else if(isSG())$('sysClrNote').textContent=state&&state.ubi_cleared?'上次释放 '+state.ubi_cleared+' 个块':'';}
 /* The device layout can change under us (a restore reboots into another
  * table), so re-check the whole-flash page here too. */
 $('vWhole').classList.toggle('hidden',!wholeAvail());if(view==='whole'&&!wholeAvail())showView('parts');
@@ -436,6 +441,8 @@ if(v.phase&&v.phase!==lastPhase){lastPhase=v.phase;
    log('代价只是下次开机不再自动进本页（zxboot 不会去 boot others 里的 bootweb）。想保留本页入口，再改成链式：');
    log('nand read 0x93000000 0x4300000 0x80000; bootm 0x93000000; zxboot');}}
  else if(v.phase==='ubi-failed')log('UBI 重建失败：'+(v.error||'见状态'));
+ else if(v.phase==='ubi-clear-done')log('overlay 已清空：释放 '+(v.ubi_cleared||0)+' 个块；重启后配置恢复默认');
+ else if(v.phase==='ubi-clear-failed')log('清空 overlay 失败：'+(v.error||'见状态'));
  else if(v.phase==='upgrade-done'){log('bootweb 已写入 0x4300000 并回读校验');
   if(autoFix&&bootcmdMissing())autoFixBootcmd();
   else if(bootcmdMissing())log('注意：bootcmd 里还没有加载它的命令，当前这次能进本页只是因为它还在运行——重启前请点「补上启动命令」，或勾选「升级后自动检查并补上」');
@@ -447,7 +454,7 @@ if(changed&&v.restore){
 buttons();
 /* Last, so it wins over the availability hint buttons() just wrote. */
 if(/^upgrade/.test(v.phase))$('upgNote').textContent=v.phase==='upgrade'?'写入中 '+pctOf(v)+'%（请勿断电）':v.phase==='upgrade-done'?'已写入并回读校验':/good blocks/.test(v.error||'')?'好块不够：换一个更靠前的地址，或换更小的镜像':'写入失败';
-if(/^ubi/.test(v.phase))$('ubiNote').textContent=v.phase==='ubi'?'重建中 '+pctOf(v)+'%（请勿断电）':v.phase==='ubi-done'?'重建完成':'重建失败';}
+if(/^ubi(-done|-failed)?$/.test(v.phase))$('ubiNote').textContent=v.phase==='ubi'?'重建中 '+pctOf(v)+'%（请勿断电）':v.phase==='ubi-done'?'重建完成':'重建失败';}
 async function refresh(){if(polling)return;polling=true;try{const r=await fetch('/api/state',{cache:'no-store'});if(!r.ok)throw Error('HTTP '+r.status);render(await r.json());}catch(e){const writing=state&&state.state==='writing';$('notice').textContent=writing?'擦写进行中，连接暂时不可用（请勿断电，页面会自动重连）':'连接中断：'+e.message+'。不会自动重试写入';$('notice').hidden=false;$('upload').disabled=$('confirm').disabled=$('reboot').disabled=true;}finally{polling=false;}}
 /* Advanced upgrade target: 128 KiB aligned, whole image must fit inside the
  * 4 MiB bootweb window. The device repeats these checks; the page checks too
@@ -516,13 +523,17 @@ if($('sysRamFile').files[0])sysCheck('ram');if($('sysFullFile').files[0])sysChec
  *   ram  = 带 ZTE 头、没有 squashfs 根的槽镜像 -> 只写启动槽，ubi0 一个字节
  *          都不动。原厂表写 kernel0（BootImageNum=0 时 zxboot 先起它），ZWRT
  *          表写 kernel1。
- *   full = 带根的单槽包或原厂 sysupgrade.bin -> 一律按 ZWRT 布局写，每次整片
- *          重建 ubi0（旧 overlay 不复用），启动槽最后写。 */
+ *   full = 带根的单槽包或原厂 sysupgrade.bin -> 一律按 ZWRT 布局写：卷表健康
+ *          且新固件放得下就只换 rootfs 卷、释放用过的 overlay 块，否则整片
+ *          重建；勾选「强制擦除重建」时不做判断，永远整片重建。启动槽最后写。
+ *   清空配置 = 不换固件，只丢掉 overlay 卷里映射过的块（factoryreset 等价）。 */
 const SYS_CARDS={ram:{file:'sysRamFile',go:'sysRamGo',note:'sysRamNote',row:'sysRamRow',bar:'sysRamBar',st:'sysRamSt'},
-                 full:{file:'sysFullFile',go:'sysFullGo',note:'sysFullNote',row:'sysFullRow',bar:'sysFullBar',st:'sysFullSt'}};
+                 full:{file:'sysFullFile',go:'sysFullGo',note:'sysFullNote',row:'sysFullRow',bar:'sysFullBar',st:'sysFullSt'},
+                 clear:{row:'sysClrRow',bar:'sysClrBar',st:'sysClrSt'}};
 const sysPick={ram:null,full:null};
 const SYS_PHASE={'ubi-scan':'扫描坏块','ubi-rebuild':'重建 UBI（整片擦写）',
                  'ubi-wipe':'清空 overlay（只擦用过的块）',
+                 'ubi-clear':'清空 overlay（只擦用过的块）',
                  'ubi':'写 UBI','kernel':'写启动槽','complete':'完成','upgrade-done':'完成','upgrade-failed':'失败'};
 /* Only the 512-byte ZTE header is read: offset 92/84 point at the FIT, 100/108
  * at the optional squashfs root. A root length of 0 is exactly what makes the
@@ -565,20 +576,52 @@ async function waitSys(kind){
   const pct=s.total?100*s.done/s.total:0;
   sysProg(kind,pct,(SYS_PHASE[s.phase]||s.phase||'写入中')+(s.total?' '+Math.round(pct)+'%':''));}
  throw Error('等待写入完成超时，请刷新页面查看状态');}
+/* 清空配置 only drops the overlay: no image, no volume table, no boot slot.
+ * It is a separate card because "factoryreset" and "install a system" are
+ * different intents -- offering it next to the file pickers would invite the
+ * wrong one. */
+const FORCE_ON='已勾选：确认后不判断卷表，直接擦掉 ubi0 全部 1688 块（211 MiB，十几到几十秒），再写新卷表 + rootfs + 启动槽。';
+const FORCE_OFF='默认不勾选：卷表健康且新固件放得下，就只重写 rootfs 卷、释放用过的 overlay 块（几次擦除）。勾选后不判断卷表，直接擦掉 ubi0 全部 1688 块（211 MiB）再写新卷表——只在卷表可疑、上次刷写中断或换过分区表时用。';
+function syncForce(){const on=!!($('sysForce')&&$('sysForce').checked),n=$('sysForceNote');if(!n)return;
+ n.textContent=on?FORCE_ON:FORCE_OFF;n.className=on?'pd warning':'pd hint';}
+function forceOn(){return !!($('sysForce')&&$('sysForce').checked);}
+$('sysForce').onchange=syncForce;syncForce();
+async function waitClear(){
+ for(let i=0;i<2400;i++){
+  await new Promise(d=>setTimeout(d,400));
+  let s=null;try{s=await (await fetch('/api/state',{cache:'no-store'})).json();}catch(e){continue;}
+  render(s);
+  if(s.phase==='ubi-clear-failed')throw Error(s.error||'清空失败');
+  if(s.phase==='ubi-clear-done')return s;
+  const pct=s.total?100*s.done/s.total:0;
+  sysProg('clear',pct,(SYS_PHASE[s.phase]||s.phase||'清空中')+' '+Math.round(pct)+'%');}
+ throw Error('等待清空完成超时，请刷新页面查看状态');}
+async function runClear(){
+ if(!state||!state.can_ubi){sysProg('clear',null,NO_WRITE);return;}
+ if(!confirm('清空配置（清 overlay）？\n\n只丢掉 rootfs_data 卷里已经映射过的块：rootfs、卷表、启动槽都不动，不重建 UBI。\n效果等于 factoryreset：配置、装过的软件包、/etc 改动全部回到默认，重启后由内核重建空 overlay。\n\n不可恢复，确认继续？'))return;
+ sending=true;buttons();sysProg('clear',0,'清空中…');
+ try{await post('/api/ubi-reset/overlay');
+  const s=await waitClear();
+  sysProg('clear',100,'完成：释放 '+(s.ubi_cleared||0)+' 个块，重启后是默认配置');
+  log('overlay 已清空：释放 '+(s.ubi_cleared||0)+' 个块；重启后配置恢复默认');
+ }catch(e){sysProg('clear',null,e.message);log('清空 overlay 失败：'+e.message);}
+ sending=false;buttons();refresh();}
 async function runSys(kind){
  const ids=SYS_CARDS[kind],f=$(ids.file).files[0];
  if(!f)return log('请先选择镜像');
  if(sysPick[kind]&&sysPick[kind].error)return log(sysPick[kind].error);
- const path=kind==='full'?'/api/upload/zwrt':(tableNow()==='stock'?'/api/upload/stock':'/api/upload/zwrt');
+ const force=kind==='full'&&forceOn();
+ const path=kind==='full'?'/api/upload/zwrt'+(force?'/rebuild':''):(tableNow()==='stock'?'/api/upload/stock':'/api/upload/zwrt');
  const act=kind==='ram'?'只写启动槽 '+(tableNow()==='stock'?'kernel0':'kernel1')+'，UBI 不动'
-                      :'写 ubi0（有可用卷表就只换 rootfs，否则整片重建）+ 最后写 kernel1';
+          :force?'强制擦除重建 ubi0（不判断卷表，擦 1688 块 / 211 MiB）+ 写新卷表与 rootfs，最后写 kernel1'
+                :'写 ubi0（有可用卷表就只换 rootfs，否则整片重建）+ 最后写 kernel1';
  if(!confirm('即将上传并写入：\n'+f.name+'（'+(f.size/1048576).toFixed(1)+' MiB）\n动作：'+act+'\n\n上传和校验完还要再确认一次才会擦写。继续？'))return;
  sending=true;buttons();sysProg(kind,0,'上传中…');
  try{
   const v=await uploadSlice(path,f,loaded=>sysProg(kind,100*loaded/f.size,'上传 '+((loaded/1048576).toFixed(1))+' / '+(f.size/1048576).toFixed(1)+' MiB'));
   if(v.state!=='ready')throw Error('设备没有给出可确认状态：'+(v.state||'')+(v.error?'（'+v.error+'）':''));
   const r=v.result||{},names=(r.writes||[]).map(w=>w.name).join(' + ');
-  if(!confirm('校验通过。\n写入目标：'+names+'\n包 SHA256：'+r.sha256+'\n\n确认后开始擦写，擦除与回读校验需要数分钟，请勿断电。'))throw Error('已取消：没有擦除任何块');
+  if(!confirm('校验通过。\n写入目标：'+names+'\n'+(force?'模式：强制擦除重建（不判断卷表，先擦 1688 块 / 211 MiB）\n':'')+'包 SHA256：'+r.sha256+'\n\n确认后开始擦写，擦除与回读校验需要数分钟，请勿断电。'))throw Error('已取消：没有擦除任何块');
   await post('/api/confirm',v.id+'\n'+r.sha256+'\n');
   sysProg(kind,0,'开始擦写…');
   const s=await waitSys(kind);
@@ -592,7 +635,7 @@ $('sysRamFile').onchange=()=>sysCheck('ram');
 $('sysFullFile').onchange=()=>sysCheck('full');
 $('sysRamGo').onclick=()=>runSys('ram');
 $('sysFullGo').onclick=()=>runSys('full');
-$('rpick').onclick=()=>$('rfile').click();
+$('sysClrGo').onclick=runClear;$('rpick').onclick=()=>$('rfile').click();
 $('rfile').onchange=()=>{$('wbw').checked=false;$('wbwLine').hidden=true;detectWhole();};
 function showFile(){const f=$('file').files[0];if(!f){$('uploadText').textContent='';$('uploadText').className='';return;}const bad=f.size<1536||f.size>maxUpload;$('uploadText').textContent=f.name+' · '+(f.size/1048576).toFixed(1)+' MiB'+(bad?'（超出上限 '+mb(maxUpload)+' MiB）':'');$('uploadText').className=bad?'bad':'good';buttons();}
 $('file').onchange=showFile;

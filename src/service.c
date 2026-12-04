@@ -24,9 +24,12 @@ struct server {
      * tab polling /api/state cannot silently lock the window open.
      * boot_requested is /api/boot handing control back to U-Boot. */
     uint32_t seen, boot_requested;
-    /* ZWRT reset: set by /api/ubi-reset, executed after the reply so progress
-     * can be polled. ubi_skipped survives for the page's completion log. */
-    uint32_t ubi_pending, ubi_skipped;
+    /* ZWRT reset: set by /api/ubi-reset (1 = format both concat halves,
+     * /api/ubi-reset/overlay = 2 = drop only the overlay), executed after the
+     * reply so progress can be polled. ubi_skipped (bad blocks skipped by the
+     * format) and ubi_cleared (PEBs the overlay clear handed back) survive for
+     * the page's completion log. */
+    uint32_t ubi_pending, ubi_skipped, ubi_cleared;
     /* bootcmd probe result (SG350H): checked=0 means "not read yet/read
      * failed", so the page shows nothing instead of a false warning. */
     uint32_t bootcmd_checked, bootcmd_has_bootweb;
@@ -230,6 +233,9 @@ static void state(struct server *s,int fd,int code) {
                 s->task.layout==BW_LAYOUT_SG350H_STOCK)&&
                (s->writer.capabilities&BW_REQUIRED)==BW_REQUIRED)?"true":"false");
     append(&o,",\"ubi_skipped\":");number(&o,s->ubi_skipped);
+    /* "清空配置" reports how many PEBs the overlay actually used: 0 means the
+     * volume was already empty and nothing was erased. */
+    append(&o,",\"ubi_cleared\":");number(&o,s->ubi_cleared);
     append(&o,",\"can_reboot\":");append(&o,s->task.state==BW_QUEUED||s->task.state==BW_WRITING||
         !s->p->reboot||(s->p->nand.capabilities&BW_REQUIRED)!=BW_REQUIRED?"false":"true");
     if(s->task.result.count) {
@@ -554,8 +560,12 @@ static void serve_one(struct server *s,int fast) {
     if(fast||s->task.state==BW_QUEUED||s->task.state==BW_WRITING) {reject(s,fd,"task busy");goto close;}
     if(!bw_equal(r.token,s->task.token,65)) {reject(s,fd,"invalid request token");goto close;}
     if(bw_string(r.path,"/api/upload")||bw_string(r.path,"/api/upload/stock")||
-       bw_string(r.path,"/api/upload/zwrt")||prefix(r.path,"/api/upload/restore/")||
+       bw_string(r.path,"/api/upload/zwrt")||
+       bw_string(r.path,"/api/upload/zwrt/rebuild")||prefix(r.path,"/api/upload/restore/")||
        prefix(r.path,"/api/upload/whole/")) {
+        /* Set by the /.../rebuild suffix: 强制擦除重建, i.e. skip the healthy
+         * volume table and rebuild ubi0 from scratch. */
+        int force=0;
         if(prefix(r.path,"/api/upload/whole/")) {
             /* Absolute-address whole-flash slice: /whole/<hex addr>/<padbad|oob>[_pad].
              * The address is a byte offset in flash (decimal or 0x hex), so a
@@ -680,10 +690,20 @@ static void serve_one(struct server *s,int fast) {
         if(!bw_string(r.path,"/api/upload")) {
             /* Cross-target upload for the SG350H: the same image serves a unit
              * on the vendor firmware and one on ZWRT, so the page can pick
-             * which partition table validates the package. This only changes
-             * the VALIDATION target -- the SG350H refusal in bw_execute()
-             * still rejects every write until the writers are implemented. */
-            uint32_t lay=bw_string(r.path,"/api/upload/stock")?BW_LAYOUT_SG350H_STOCK:BW_LAYOUT_SG350H;
+             * which partition table validates the package. The /rebuild suffix
+             * is the page's 强制擦除重建 tick: same validation, but the writer
+             * rebuilds ubi0 instead of reusing the table it finds. */
+            uint32_t lay;
+            if(bw_string(r.path,"/api/upload/stock")) lay=BW_LAYOUT_SG350H_STOCK;
+            else if(bw_string(r.path,"/api/upload/zwrt")) lay=BW_LAYOUT_SG350H;
+            else if(bw_string(r.path,"/api/upload/zwrt/rebuild")) {
+                /* Only the ZWRT target has a whole-system writer, so the
+                 * rebuild suffix exists only here: a stock-validated package
+                 * would be refused by bw_execute() anyway. */
+                lay=BW_LAYOUT_SG350H;force=1;
+            } else {
+                reject(s,fd,"unknown upload target");goto close;
+            }
             if(s->task.layout!=BW_LAYOUT_SG350H&&s->task.layout!=BW_LAYOUT_SG350H_STOCK) {
                 reject(s,fd,"target override requires the SG350H layout");goto close;}
             if(s->task.state==BW_RECEIVING||s->task.state==BW_QUEUED||
@@ -699,6 +719,10 @@ static void serve_one(struct server *s,int fast) {
          * previously parsed restore path. */
         s->task.restore=0;s->task.restore_mode=0;s->task.partition[0]=0;
         s->task.restore_pad_tail=0;s->task.restore_layout=0;
+        /* The rebuild tick survives until the write, which can be minutes
+         * after the upload: it rides on the task, and every package upload
+         * assigns it explicitly so an older forced job cannot leak in. */
+        s->task.install_flags=force?BW_INSTALL_FORCE_REBUILD:0;
         {int z=receive_task(s,fd,r.length);
          if(z==1)reject(s,fd,s->task.error);
          if(z)goto close;
@@ -735,7 +759,8 @@ static void serve_one(struct server *s,int fast) {
         bootcmd_probe(s);
         state(s,fd,200);
     } else if((bw_string(r.path,"/api/ubi-reset")||
-               bw_string(r.path,"/api/ubi-reset/convert"))&&r.length==0) {
+               bw_string(r.path,"/api/ubi-reset/convert")||
+               bw_string(r.path,"/api/ubi-reset/overlay"))&&r.length==0) {
         /* Format the two ZWRT concat halves (ubiconcat0 32 MiB @0x200000 +
          * ubiconcat1 179 MiB @0x4C00000) as an empty UBI. Runs after the reply
          * (progress via /api/state).
@@ -747,7 +772,12 @@ static void serve_one(struct server *s,int fast) {
          * safety one -- the operator picks the table and owns the outcome.
          * This is how you go vendor -> ZWRT in one step, and how you wipe a
          * ZWRT overlay. The plain and /convert paths are kept as aliases so
-         * an older page still works; both do exactly the same erase. */
+         * an older page still works; both do exactly the same erase.
+         *
+         * /overlay is the cheap one: it keeps the volume table, rootfs and
+         * kernel1 and only drops the rootfs_data LEBs that are mapped, which
+         * is what factoryreset costs the overlay (no 211 MiB rebuild). */
+        int overlay=bw_string(r.path,"/api/ubi-reset/overlay");
         if(s->task.layout!=BW_LAYOUT_SG350H&&s->task.layout!=BW_LAYOUT_SG350H_STOCK) {
             reject(s,fd,"UBI reset targets the SG350H concat halves");goto close;}
         if((s->writer.capabilities&BW_REQUIRED)!=BW_REQUIRED) {
@@ -755,10 +785,13 @@ static void serve_one(struct server *s,int fast) {
         if(s->task.state==BW_RECEIVING||s->task.state==BW_QUEUED||
            s->task.state==BW_WRITING) {
             reject(s,fd,"another task exists; explicit cancel required");goto close;}
-        s->ubi_pending=1;s->ubi_skipped=0;s->phase="ubi";s->done=0;
+        s->ubi_pending=overlay?2u:1u;s->ubi_skipped=0;s->ubi_cleared=0;
+        s->phase=overlay?"ubi-clear":"ubi";s->done=0;
         s->total=(BW_SG350H_UBICONCAT0_SIZE+BW_SG350H_UBICONCAT1_SIZE)/BW_ERASE_SIZE;
         {struct output o;bw_zero(&o,sizeof(o));
-         append(&o,"{\"ubi\":\"accepted\",\"blocks\":");number(&o,s->total);
+         append(&o,"{\"ubi\":\"accepted\",\"mode\":\"");
+         append(&o,overlay?"overlay":"format");
+         append(&o,"\",\"blocks\":");number(&o,s->total);
          append(&o,"}");
          reply(s,fd,202,"application/json; charset=utf-8",o.data,o.n);}
     } else if(bw_string(r.path,"/api/confirm")) {
@@ -984,9 +1017,23 @@ int bw_serve(struct bw_platform *p) {
             if(bw_string(s.phase,"upgrade-done"))bootcmd_probe(&s);
         }
         if(s.ubi_pending) {
-            char uerr[BW_ERROR_SIZE];uint32_t skipped=0;
+            char uerr[BW_ERROR_SIZE];uint32_t skipped=0,mode=s.ubi_pending;
             s.ubi_pending=0;uerr[0]=0;
-            if(bw_ubi_reset(&s.writer,&skipped,p->scratch,p->scratch_capacity,uerr)) {
+            if(mode==2u) {
+                /* 清空配置: only the mapped overlay LEBs go away. */
+                if(bw_sg350h_clear_overlay(&s.writer,p->scratch,p->scratch_capacity,
+                                           &skipped,uerr)) {
+                    s.phase="ubi-clear-failed";s.ubi_cleared=0;
+                    {unsigned j;for(j=0;j<sizeof(s.task.error)-1&&uerr[j];j++)s.task.error[j]=uerr[j];
+                     s.task.error[j]=0;}
+                    /* Publish the failure the same way the success publishes
+                     * itself, so a page poll sees it without a full cycle. */
+                    report_progress(&s,"ubi-clear-failed",s.done,s.total);
+                } else {
+                    s.ubi_cleared=skipped;s.phase="ubi-clear-done";s.done=s.total;
+                    report_progress(&s,"ubi-clear-done",s.total,s.total);
+                }
+            } else if(bw_ubi_reset(&s.writer,&skipped,p->scratch,p->scratch_capacity,uerr)) {
                 s.phase="ubi-failed";
                 {unsigned j;for(j=0;j<sizeof(s.task.error)-1&&uerr[j];j++)s.task.error[j]=uerr[j];
                  s.task.error[j]=0;}
