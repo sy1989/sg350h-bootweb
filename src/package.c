@@ -114,6 +114,23 @@ static int kernel(const uint8_t *p,size_t n,char *error) {
     if(!bw_equal(p+64,(uint8_t[]){0x1f,0x8b,8},3)||(p[67]&0xe0))return bw_fail(error,"invalid gzip kernel header");
     return 0;
 }
+/* SG350H/SG351 kernel slot: 480-byte ZTE container, FIT at +0x1e0. The header
+ * carries the FIT total size (LE32 @84) and offset (LE32 @92); both are
+ * checked so a truncated member cannot be flashed. */
+static int zte_slot(const uint8_t *p,size_t n,size_t *ofs_out,size_t *len_out,char *error) {
+    uint32_t ofs,total;
+    if(n<512)return bw_fail(error,"kernel member too small for the ZTE slot header");
+    if(bw_be32(p)!=0x99999999u||bw_be32(p+4)!=0x44444444u||
+       bw_be32(p+8)!=0x55555555u||bw_be32(p+12)!=0xaaaaaaaau)
+        return bw_fail(error,"kernel member has no ZTE slot magic");
+    ofs=bw_le32(p+92);total=bw_le32(p+84);
+    if(ofs!=480u||total<8u||(uint64_t)ofs+total>n)
+        return bw_fail(error,"kernel slot FIT offset/size is out of range");
+    if(bw_be32(p+ofs)!=0xd00dfeed)
+        return bw_fail(error,"kernel slot does not carry a FIT");
+    *ofs_out=ofs;*len_out=total;
+    return 0;
+}
 static void span(struct bw_span *s,const uint8_t *p,struct member m,const char *name,uint32_t off,uint32_t cap) {
     bw_zero(s,sizeof(*s));s->data_offset=m.off;s->length=m.len;s->offset=off;s->capacity=cap;
     bw_copy(s->name,name,length(name)+1);bw_sha256(p+m.off,m.len,s->sha256);
@@ -130,6 +147,59 @@ static int validate(const void *v,size_t n,const char *base,uint32_t layout,stru
         return bw_fail(error,"unknown/unadapted installed U-Boot code base");
     if(n<1536||n>BW_MAX_UPLOAD)return bw_fail(error,"upload length outside fixed limits");
     dirname(dir,li->board);
+    /* SG350H also takes the single-slot ZTE image the vendor tool produces:
+     * 480-byte container + FIT (+ squashfs at rootfs_ofs). Without a squashfs
+     * it is an initramfs image: the slot is written and ubi0 is left alone.
+     * On the vendor table that slot is kernel0, because zxboot starts it
+     * first (BootImageNum=0); on ZWRT it is kernel1. */
+    if((layout==BW_LAYOUT_SG350H||layout==BW_LAYOUT_SG350H_STOCK)&&
+       n>=512&&bw_be32(p)==0x99999999u) {
+        uint32_t foff=bw_le32(p+92),fsz=bw_le32(p+84);
+        uint32_t roff=bw_le32(p+100),rsz=bw_le32(p+108),tot=bw_le32(p+104);
+        uint32_t koff=layout==BW_LAYOUT_SG350H_STOCK?BW_SG350H_STOCK_KERNEL0_OFFSET:
+                                                    BW_SG350H_KERNEL1_OFFSET;
+        uint32_t kcap=layout==BW_LAYOUT_SG350H_STOCK?BW_SG350H_STOCK_KERNEL0_SIZE:
+                                                    BW_SG350H_KERNEL1_SIZE;
+        struct member km,rm;
+        const uint8_t *dtb;size_t dl;
+        if(n>kcap)return bw_fail(error,"ZTE slot image exceeds the kernel slot");
+        if(foff!=480u||fsz<8u||(uint64_t)foff+fsz>n)
+            return bw_fail(error,"ZTE slot FIT offset/size is out of range");
+        if(rsz) {
+            if(roff<foff+fsz||(uint64_t)roff+rsz>n||tot>n)
+                return bw_fail(error,"ZTE slot rootfs offset/size is out of range");
+            if(!bw_equal(p+roff,"hsqs",4))
+                return bw_fail(error,"ZTE slot has no squashfs root");
+        } else if(roff||tot>n) {
+            return bw_fail(error,"ZTE slot initramfs image has a bad size field");
+        }
+        if(bw_be32(p+foff)!=0xd00dfeed)
+            return bw_fail(error,"ZTE slot FIT magic missing");
+        if(bw_fit_check(p+foff,fsz,error))return -1;
+        if(bw_fit_dtb(p+foff,fsz,&dtb,&dl,error))return -1;
+        if(dl>0x100000u)
+            return bw_fail(error,"embedded DTB exceeds partition capacity");
+        if(bw_fdt_layout(dtb,dl,layout,error))return -1;
+        km.off=0;km.len=n;
+        r.kind=BW_SYSTEM;r.layout=layout;r.package_bytes=n;
+        if(rsz) {
+            rm.off=roff;rm.len=rsz;
+            r.root_generated=1;r.root_source_offset=roff;r.root_source_length=rsz;
+            span(&r.writes[0],p,rm,"rootfs.ubi",BW_SG350H_UBICONCAT0_OFFSET,
+                 BW_SG350H_UBI_SIZE);
+            span(&r.writes[1],p,km,"kernel1",koff,kcap);
+            r.count=2;
+            r.writes[0].length=bw_ubi_length(rsz,BW_SG350H_UBI_SIZE/BW_ERASE_SIZE);
+            r.writes[0].data_offset=0;
+            bw_zero(r.writes[0].sha256,sizeof(r.writes[0].sha256));
+        } else {
+            r.root_generated=0;
+            span(&r.writes[0],p,km,layout==BW_LAYOUT_SG350H_STOCK?"kernel0":"kernel1",
+                 koff,kcap);
+            r.count=1;
+        }
+        bw_sha256(p,n,r.package_sha256);bw_copy(out,&r,sizeof(r));return 0;
+    }
     system=bw_equal(p,dir,length(dir));
     if(system&&fwtool(p,n,layout,&end,error))return -1;
     if(tar(p,end,system,dir,li->root_name,m,error))return -1;
@@ -177,27 +247,42 @@ static int validate(const void *v,size_t n,const char *base,uint32_t layout,stru
                m[3].len>li->root_capacity)
                 return bw_fail(error,"image exceeds fixed partition capacity");
         }
-        if(kernel(p+m[1].off,m[1].len,error))return -1;
-        if(!m[2].len) {
-            /* Stock sysupgrade-tar.sh carries kernel+root only. For a FIT the
-             * DTB is embedded in the kernel container; extract it so the same
-             * partition-table validation still runs. */
-            const uint8_t *dtb;size_t dtb_len;
-            if(bw_be32(p+m[1].off)!=0xd00dfeed)
-                return bw_fail(error,"missing dtb member");
-            if(bw_fit_dtb(p+m[1].off,m[1].len,&dtb,&dtb_len,error))return -1;
-            if(layout!=BW_LAYOUT_F7005&&dtb_len>0x100000u)
-                return bw_fail(error,"embedded DTB exceeds partition capacity");
-            m[2].off=(size_t)(dtb-p);m[2].len=dtb_len;
+        {
+            const uint8_t *fit=p+m[1].off;size_t flen=m[1].len,ofs=0;
+            if(layout==BW_LAYOUT_SG350H||layout==BW_LAYOUT_SG350H_STOCK) {
+                if(zte_slot(fit,flen,&ofs,&flen,error))return -1;
+                fit+=ofs;
+            } else if(kernel(fit,flen,error))return -1;
+            if(!m[2].len) {
+                /* Stock sysupgrade-tar.sh carries kernel+root only. For a FIT
+                 * the DTB is embedded in the kernel container; extract it so the
+                 * same partition-table validation still runs. */
+                const uint8_t *dtb;size_t dtb_len;
+                if(bw_be32(fit)!=0xd00dfeed)
+                    return bw_fail(error,"missing dtb member");
+                if(bw_fit_dtb(fit,flen,&dtb,&dtb_len,error))return -1;
+                if(layout!=BW_LAYOUT_F7005&&dtb_len>0x100000u)
+                    return bw_fail(error,"embedded DTB exceeds partition capacity");
+                m[2].off=(size_t)(dtb-p);m[2].len=dtb_len;
+            }
         }
         if(bw_fdt_layout(p+m[2].off,m[2].len,layout,error))return -1;
-        if(layout==BW_LAYOUT_SG350H)
-            /* The table is understood and the uploaded DTB has been checked
-             * against it, but replaying a whole 211 MiB ubi0 across
-             * ubiconcat0/ubiconcat1 (which kernel1 separates) needs a concat
-             * PEB mapper. Until that exists no plan is produced, so no erase
-             * can be reached from a package. */
-            return bw_fail(error,"SG350H partition table recognised; the concat UBI/root writer is not implemented in this build");
+        if(layout==BW_LAYOUT_SG350H) {
+            /* ubi0 spans ubiconcat0+ubiconcat1 with kernel1 in between; the
+             * writer maps every logical PEB, so the plan keeps the two real
+             * targets and stores the root as "generated". */
+            if(!r.root_generated)
+                return bw_fail(error,"SG350H needs a raw squashfs root member");
+            span(&r.writes[0],p,m[3],"rootfs.ubi",BW_SG350H_UBICONCAT0_OFFSET,
+                 BW_SG350H_UBI_SIZE);
+            span(&r.writes[1],p,m[1],"kernel1",BW_SG350H_KERNEL1_OFFSET,
+                 BW_SG350H_KERNEL1_SIZE);
+            r.count=2;
+            r.writes[0].length=bw_ubi_length(m[3].len,BW_SG350H_UBI_SIZE/BW_ERASE_SIZE);
+            r.writes[0].data_offset=0;
+            bw_zero(r.writes[0].sha256,sizeof(r.writes[0].sha256));
+            bw_sha256(p,n,r.package_sha256);bw_copy(out,&r,sizeof(r));return 0;
+        }
         if(layout==BW_LAYOUT_SG350H_STOCK)
             /* The vendor table is understood and the uploaded DTB has been
              * checked against it, but restoring the stock firmware means

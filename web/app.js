@@ -39,16 +39,17 @@ if(v==='whole'&&!wholeAvail())v='parts';
 view=v;
 $('restoreSel').classList.toggle('hidden',!isSG()||v!=='parts');
 $('viewWhole').classList.toggle('hidden',!isSG()||v!=='whole');
+$('viewSys').classList.toggle('hidden',!isSG()||v!=='sys');
 $('viewTools').classList.toggle('hidden',!isSG()||v!=='tools');
 $('viewDiag').classList.toggle('hidden',!isSG()||v!=='diag');
 $('pnav').hidden=v!=='parts';
 $('vWhole').classList.toggle('hidden',!wholeAvail());
-$('vParts').classList.toggle('on',v==='parts');$('vWhole').classList.toggle('on',v==='whole');$('vTools').classList.toggle('on',v==='tools');$('vDiag').classList.toggle('on',v==='diag');
+$('vParts').classList.toggle('on',v==='parts');$('vWhole').classList.toggle('on',v==='whole');$('vSys').classList.toggle('on',v==='sys');$('vTools').classList.toggle('on',v==='tools');$('vDiag').classList.toggle('on',v==='diag');
 if(v==='tools')loadBootcmd();}
 /* The self test never runs by itself. It reads the NAND twice and it is the
  * only page that talks to hardware without the operator having asked, so the
  * run always comes from the button. */
-$('vParts').onclick=()=>showView('parts');$('vWhole').onclick=()=>showView('whole');$('vTools').onclick=()=>showView('tools');$('vDiag').onclick=()=>showView('diag');
+$('vParts').onclick=()=>showView('parts');$('vWhole').onclick=()=>showView('whole');$('vSys').onclick=()=>showView('sys');$('vTools').onclick=()=>showView('tools');$('vDiag').onclick=()=>showView('diag');
 /* Read-only self test. The device returns level 2/1/0 per item; this function
  * only paints them, so a message change can never turn a red row green. */
 async function runDiag(){
@@ -240,7 +241,11 @@ const a=document.createElement('a');a.href='#pc-'+p.name;
 const [mi,mn]=mtdOf(id,p.name),k=document.createElement('b'),sn=document.createElement('span');
 k.textContent=mi<0?'':'mtd'+mi;sn.textContent=mi<0?mn:'（'+mn+'）';a.append(k,sn);
 if(lock)a.className='off';const t=document.createElement('i');t.textContent=(lock?'锁 · ':'')+(p.size/1048576)+' MiB';a.appendChild(t);nav.appendChild(a);}
-if(ubiAvail()){$('ubiCard').classList.remove('hidden');$('ubiSz').textContent=tableParts().filter(p=>p.name.startsWith('ubiconcat')).map(p=>(p.size/1048576).toFixed(1)+' MiB @ '+hex(p.offset)).join(' + ');}else $('ubiCard').classList.add('hidden');
+if(ubiAvail()){$('ubiCard').classList.remove('hidden');$('ubiSz').textContent=tableParts().filter(p=>p.name.startsWith('ubiconcat')).map(p=>(p.size/1048576).toFixed(1)+' MiB @ '+hex(p.offset)).join(' + ');
+ $('ubiReset').textContent=ubiConvert()?'转为 ZWRT（重建 UBI）':'重建 UBI';
+ $('ubiDesc').textContent=ubiConvert()?'把两个拼接半区格式化成空 UBI，等于转成 ZWRT 布局：原厂 kernel0（0x200000）与 usercfg/middleware/wlan/osgi0/osgi1/plugin_data 全部丢弃。kernel1 需事先刷成 ZWRT；bootcmd 保持 zxboot 也能进系统（kernel0 校验失败会自动切 kernel1），改成链式命令则保留本页入口。':'擦除后写入空 UBI（等价 ubiformat + 首启重建 rootfs_data）：overlay、配置、插件全部清空且不可恢复；kernel1 的系统不受影响。';
+ $('ubiNote').textContent=ubiConvert()?'原厂表下这是不可逆的转布局操作（原厂数据需另行整片恢复）':'';
+}else $('ubiCard').classList.add('hidden');
 buttons();}
 /* Whole-flash restore now lives on its own page and is fixed to the VENDOR
  * table; it no longer ticks the per-partition cards. Those cards take their
@@ -266,7 +271,18 @@ buttons();}
  * empty UBI. It stays on screen even when the device cannot run it, so the
  * reason (wrong layout / RAM build) is visible instead of the card vanishing. */
 const NO_WRITE='当前构建不能写（RAM 版），请用 --vendor-write 版本';
-const ubiAvail=()=>tableNow()==='zwrt';
+/* The card exists on BOTH SG350H tables. On ZWRT it rebuilds the overlay; on
+ * the vendor table the same two halves are kernel0 + usercfg..plugin_data, so
+ * the same erase is the one-step conversion to ZWRT. The server enforces the
+ * split: /api/ubi-reset (ZWRT only) vs /api/ubi-reset/convert (vendor only),
+ * and the convert route flips the live table on success -- the boot-time probe
+ * reads 0x200000 for a UBI# header, which this very write creates, so waiting
+ * for a reboot could never make the plain route legal. */
+/* Both SG350H tables describe the same flash and the concat halves sit at the
+ * same offsets, so this card is always offered: the operator picks the table
+ * on the left and owns the outcome. "stock" only changes the wording. */
+const ubiAvail=()=>isSG();
+const ubiConvert=()=>tableNow()==='stock';
 
 /* A whole-flash dump is a picture of the VENDOR 14-partition table (that is
  * what the factory tool dumps, and what the offsets in the file mean). On the
@@ -325,21 +341,17 @@ const was=c.bwBlank;c.bwBlank=r==='blank';c.bw.hidden=!c.bwBlank;
 if(c.bwBlank){c.bwLine.textContent='镜像在 bootweb 窗口（0x4300000–0x4700000）里没有内容：刷写会把 bootweb 刷掉。本页不受影响（服务跑在 RAM 里），重启后回不到这里，到左侧「bootweb 与 env」页重刷一次即可。';
  if(!was)log('检查 '+c.p.name+'：bootweb 窗口（0x4300000–0x4700000）无内容——写入会清掉 bootweb，可在「bootweb 与 env」页重刷，或勾选「同时恢复 bootcmd」');}
 return r;}
-/* The value "恢复 bootcmd" writes: the current command with the bootweb chain
- * cut out, or the table's own system command when nothing is left. The read and
- * its bootm go together -- keeping "bootm 0x93000000" alone would jump into
- * whatever happens to be in RAM. */
+/* What "恢复 bootcmd" writes: the vendor default command, always. On ZWRT the
+ * kernel0 slot was wiped by the UBI conversion, and zxboot falls through to
+ * kernel1 on its own ("kernel0 is not valid, switch to kernel1"), so an
+ * explicit "mtd read kernel1 ...; bootm" chain is never required -- and a
+ * hand-built chain can go stale, while zxboot always follows the live slot.
+ * Chaining is an opt-in extra (keep the recovery page reachable); this button
+ * is the way back to the plain default. */
 async function systemBootcmd(){let cur='';
 try{const r=await fetch('/api/bootcmd',{cache:'no-store'});const v=await r.json();
  if(r.ok)cur=(v.bootcmd||'').trim();}catch(e){}
-const segs=cur.split(';').map(s=>s.trim()).filter(Boolean),out=[];
-for(let i=0;i<segs.length;i++){
- if(/4300000/.test(segs[i])&&/93000000/.test(segs[i])){
-  if(segs[i+1]&&/^bootm\b/i.test(segs[i+1])&&/93000000/.test(segs[i+1]))i++;
-  continue;}
- out.push(segs[i]);}
-const text=out.join('; ');
-return {text:text||(tableNow()==='stock'?'zxboot':'mtd read kernel1 0x88000000 0 0x2000000; bootm 0x88000000'),cur:cur};}
+return {text:'zxboot',cur:cur};}
 async function restoreBootcmd(){const v=await systemBootcmd();
 if(v.text===v.cur)return log('bootcmd 已经是系统启动命令，未改动：'+v.cur);
 try{await post('/api/bootcmd',v.text);log('bootcmd 已恢复为系统启动命令：'+v.text);await loadBootcmd();}
@@ -369,7 +381,17 @@ $('upload').disabled=sending||!state||state.state!=='idle';$('cancel').disabled=
 $('upgrade').disabled=sending||!canUpg||!$('upgfile').files[0]||!!upgradeTarget().error;
 $('upgNote').textContent=!isSG()?'':(!state||!state.can_upgrade?NO_WRITE:'');
 $('advBox').hidden=!(isSG()&&tableNow()==='zwrt');
-$('restoreSel').classList.toggle('hidden',!isSG()||view!=='parts');$('viewWhole').classList.toggle('hidden',!isSG()||view!=='whole');$('viewTools').classList.toggle('hidden',!isSG()||view!=='tools');$('viewDiag').classList.toggle('hidden',!isSG()||view!=='diag');
+$('restoreSel').classList.toggle('hidden',!isSG()||view!=='parts');$('viewWhole').classList.toggle('hidden',!isSG()||view!=='whole');$('viewSys').classList.toggle('hidden',!isSG()||view!=='sys');$('viewTools').classList.toggle('hidden',!isSG()||view!=='tools');$('viewDiag').classList.toggle('hidden',!isSG()||view!=='diag');
+/* Both install cards need the real write path; on a READ-ONLY build the
+ * buttons stay greyed out instead of failing after the upload. */
+{const canSys=!!(state&&state.can_whole_write)&&rIdle&&!sending;
+ $('sysRamGo').disabled=!canSys||!$('sysRamFile').files[0]||!!(sysPick.ram&&sysPick.ram.error);
+ $('sysFullGo').disabled=!canSys||!$('sysFullFile').files[0]||!!(sysPick.full&&sysPick.full.error);
+ if(!isSG()){$('sysRamGo').disabled=$('sysFullGo').disabled=true;}
+ /* A read-only build must say why the buttons are grey, not just grey them. */
+ if(isSG()&&state&&!state.can_whole_write){
+  if(!sysPick.ram)$('sysRamNote').textContent=NO_WRITE;
+  if(!sysPick.full)$('sysFullNote').textContent=NO_WRITE;}}
 /* The device layout can change under us (a restore reboots into another
  * table), so re-check the whole-flash page here too. */
 $('vWhole').classList.toggle('hidden',!wholeAvail());if(view==='whole'&&!wholeAvail())showView('parts');
@@ -382,7 +404,7 @@ $('side').classList.toggle('hidden',!isSG());$('shell').classList.toggle('single
 $('bootcmdWrite').disabled=sending||!state||!state.can_env;
 const ef=$('envfile').files[0];$('envWrite').disabled=sending||!state||!state.can_env||!ef||ef.size!==ENV_SIZE;
 $('ubiReset').disabled=sending||!state||!state.can_ubi||!rIdle;
- $('ubiNote').textContent=!state?'':state.can_ubi?(state.ubi_skipped?'上次跳过 '+state.ubi_skipped+' 个坏块':''):(state.layout!=='sg350h'?'设备不是 ZWRT 布局，不能重建':NO_WRITE);
+ $('ubiNote').textContent=!state?'':state.can_ubi?(state.ubi_skipped?'上次跳过 '+state.ubi_skipped+' 个坏块':''):NO_WRITE;
 for(const c of cards){const lock=c.el.classList.contains('locked');
  c.btn.disabled=sending||!rIdle||(!lock&&!c.file.files[0]);}}
 function render(v){const changed=!state||state.state!==v.state;state=v;token=v.token;if(v.upload_capacity)maxUpload=v.upload_capacity;document.title=model()+' 恢复';$('title').textContent=model()+' 轻量恢复';$('boardName').textContent=model();$('notice').textContent=v.notice;$('notice').hidden=!v.notice;
@@ -407,7 +429,12 @@ const line=(states[v.state]||v.state)+(v.error?'：'+v.error:'');
 if(v.result){$('summary').textContent='类型：'+v.result.kind+'\n包 SHA256：'+v.result.sha256+'\n'+v.result.writes.map(s=>s.name+'：'+s.length+' 字节 / 容量 '+s.capacity+' 字节\nSHA256 '+s.sha256).join('\n');}else $('summary').textContent='尚未取得通过校验的包';
 if(changed&&(v.state==='failed'||v.state==='cancelled'))log(line);
 if(v.phase&&v.phase!==lastPhase){lastPhase=v.phase;
- if(v.phase==='ubi-done')log('UBI 重建完成'+(v.ubi_skipped?'，跳过 '+v.ubi_skipped+' 个坏块':'')+'：重启后 overlay 会重新创建');
+ if(v.phase==='ubi-done'){log('UBI 重建完成'+(v.ubi_skipped?'，跳过 '+v.ubi_skipped+' 个坏块':'')+'：重启后 overlay 会重新创建');
+  if(ubiConverted){ubiConverted=false;
+   log('设备已切到 ZWRT 表（无需重启）。kernel0 已被擦除，bootcmd 保持 zxboot 不改也能进系统：');
+   log('zxboot 校验 kernel0 失败会打 "kernel0 is not valid, switch to kernel1" 并直接起 kernel1，不写 BootImageNum、不重启。');
+   log('代价只是下次开机不再自动进本页（zxboot 不会去 boot others 里的 bootweb）。想保留本页入口，再改成链式：');
+   log('nand read 0x93000000 0x4300000 0x80000; bootm 0x93000000; zxboot');}}
  else if(v.phase==='ubi-failed')log('UBI 重建失败：'+(v.error||'见状态'));
  else if(v.phase==='upgrade-done'){log('bootweb 已写入 0x4300000 并回读校验');
   if(autoFix&&bootcmdMissing())autoFixBootcmd();
@@ -479,7 +506,91 @@ $('upgAdv').onchange=()=>{const on=$('upgAdv').checked;
  addrWhy='';if(!on)$('upgAddr').value='4300000';   /* the non-advanced target is always 0x4300000 */
  $('upgAddrLbl').hidden=!on;$('upgAddr').disabled=!on;$('envBox').hidden=!on;upgAddrRefresh();buttons();};
 $('upgAddr').oninput=()=>{addrWhy='';upgAddrRefresh();buttons();};$('upgAddr').onchange=upgAddrFix;
-$('ptable').onchange=()=>{tableId=$('ptable').value;showView(view);drawParts(true);detectWhole();buttons();};
+$('ptable').onchange=()=>{tableId=$('ptable').value;showView(view);drawParts(true);detectWhole();
+/* The slot a RAM image lands in follows the table (kernel0 vs kernel1), so a
+ * picked file has to be re-described instead of keeping stale text. */
+if($('sysRamFile').files[0])sysCheck('ram');if($('sysFullFile').files[0])sysCheck('full');buttons();};
+/* --- 系统刷写：两个入口，一个写入器 ----------------------------------------
+ * 设备本来就靠包本身区分两条路，页面只负责把意图先分开，免得点错把 211 MiB
+ * 擦掉：
+ *   ram  = 带 ZTE 头、没有 squashfs 根的槽镜像 -> 只写启动槽，ubi0 一个字节
+ *          都不动。原厂表写 kernel0（BootImageNum=0 时 zxboot 先起它），ZWRT
+ *          表写 kernel1。
+ *   full = 带根的单槽包或原厂 sysupgrade.bin -> 一律按 ZWRT 布局写，每次整片
+ *          重建 ubi0（旧 overlay 不复用），启动槽最后写。 */
+const SYS_CARDS={ram:{file:'sysRamFile',go:'sysRamGo',note:'sysRamNote',row:'sysRamRow',bar:'sysRamBar',st:'sysRamSt'},
+                 full:{file:'sysFullFile',go:'sysFullGo',note:'sysFullNote',row:'sysFullRow',bar:'sysFullBar',st:'sysFullSt'}};
+const sysPick={ram:null,full:null};
+const SYS_PHASE={'ubi-scan':'扫描坏块','ubi-rebuild':'重建 UBI（整片擦写，配置不保留）',
+                 'ubi':'写 UBI','kernel':'写启动槽','complete':'完成','upgrade-done':'完成','upgrade-failed':'失败'};
+/* Only the 512-byte ZTE header is read: offset 92/84 point at the FIT, 100/108
+ * at the optional squashfs root. A root length of 0 is exactly what makes the
+ * device treat the package as a RAM system. */
+async function slotInfo(file){
+ if(file.size<512)return null;
+ const b=new Uint8Array(await file.slice(0,512).arrayBuffer());
+ const be=o=>((b[o]<<24)|(b[o+1]<<16)|(b[o+2]<<8)|b[o+3])>>>0;
+ const le=o=>(b[o]|(b[o+1]<<8)|(b[o+2]<<16)|(b[o+3]<<24))>>>0;
+ if(be(0)!==0x99999999)return null;
+ return {foff:le(92),fsz:le(84),roff:le(100),rsz:le(108),tot:le(104)};
+}
+function sysProg(kind,pct,txt){
+ const ids=SYS_CARDS[kind],row=$(ids.row),bar=$(ids.bar),st=$(ids.st);
+ row.hidden=false;if(pct!=null)bar.value=Math.max(0,Math.min(100,Math.round(pct)));
+ st.textContent=txt||'';st.className=/失败|超时|取消|中断/.test(txt||'')?'bad':'hint';}
+async function sysCheck(kind){
+ const ids=SYS_CARDS[kind],f=$(ids.file).files[0],note=$(ids.note),slot=tableNow()==='stock'?'kernel0':'kernel1';
+ note.className='hint';note.textContent='';
+ if(!f){sysPick[kind]=null;buttons();return;}
+ const size=(f.size/1048576).toFixed(1)+' MiB';
+ let info=null;try{info=await slotInfo(f);}catch(e){info=null;}
+ let text='',bad=false;
+ if(f.size>maxUpload){text=f.name+' · '+size+'，超过单包上限 '+mb(maxUpload)+' MiB';bad=true;}
+ else if(kind==='ram'){
+  if(!info){text=f.name+' · '+size+'：不是带 480 B ZTE 头的槽镜像，这个入口只收内存系统镜像';bad=true;}
+  else if(info.rsz){text=f.name+' · '+size+'：这个包带 squashfs 根（'+(info.rsz/1048576).toFixed(1)+' MiB），会重写 UBI，请用下面的「刷正式系统」';bad=true;}
+  else {text=f.name+' · '+size+' → 只写 '+slot+'（FIT '+(info.tot/1048576).toFixed(1)+' MiB），UBI 与 overlay 不动';}
+ }else{
+  if(info&&!info.rsz){text=f.name+' · '+size+'：这是内存系统镜像（不带根），不会建 UBI，请用上面的「刷临时内存系统」';bad=true;}
+  else if(info){text=f.name+' · '+size+' → rootfs '+(info.rsz/1048576).toFixed(1)+' MiB 写进 ubi0 + kernel1 槽';}
+  else {text=f.name+' · '+size+' → tar 包：root 成员写进 ubi0，kernel 成员写 kernel1 槽';}
+ }
+ sysPick[kind]=bad?{error:text}:{info};note.textContent=text;note.className=bad?'bad':'hint';buttons();}
+async function waitSys(kind){
+ for(let i=0;i<2400;i++){
+  await new Promise(d=>setTimeout(d,500));
+  let s=null;try{s=await (await fetch('/api/state',{cache:'no-store'})).json();}catch(e){continue;}
+  render(s);if(s.state!=='writing'&&s.state!=='queued'&&s.state!=='validating')return s;
+  const pct=s.total?100*s.done/s.total:0;
+  sysProg(kind,pct,(SYS_PHASE[s.phase]||s.phase||'写入中')+(s.total?' '+Math.round(pct)+'%':''));}
+ throw Error('等待写入完成超时，请刷新页面查看状态');}
+async function runSys(kind){
+ const ids=SYS_CARDS[kind],f=$(ids.file).files[0];
+ if(!f)return log('请先选择镜像');
+ if(sysPick[kind]&&sysPick[kind].error)return log(sysPick[kind].error);
+ const path=kind==='full'?'/api/upload/zwrt':(tableNow()==='stock'?'/api/upload/stock':'/api/upload/zwrt');
+ const act=kind==='ram'?'只写启动槽 '+(tableNow()==='stock'?'kernel0':'kernel1')+'，UBI 不动'
+                      :'写 ubi0（有可用卷表就只换 rootfs，否则整片重建）+ 最后写 kernel1';
+ if(!confirm('即将上传并写入：\n'+f.name+'（'+(f.size/1048576).toFixed(1)+' MiB）\n动作：'+act+'\n\n上传和校验完还要再确认一次才会擦写。继续？'))return;
+ sending=true;buttons();sysProg(kind,0,'上传中…');
+ try{
+  const v=await uploadSlice(path,f,loaded=>sysProg(kind,100*loaded/f.size,'上传 '+((loaded/1048576).toFixed(1))+' / '+(f.size/1048576).toFixed(1)+' MiB'));
+  if(v.state!=='ready')throw Error('设备没有给出可确认状态：'+(v.state||'')+(v.error?'（'+v.error+'）':''));
+  const r=v.result||{},names=(r.writes||[]).map(w=>w.name).join(' + ');
+  if(!confirm('校验通过。\n写入目标：'+names+'\n包 SHA256：'+r.sha256+'\n\n确认后开始擦写，擦除与回读校验需要数分钟，请勿断电。'))throw Error('已取消：没有擦除任何块');
+  await post('/api/confirm',v.id+'\n'+r.sha256+'\n');
+  sysProg(kind,0,'开始擦写…');
+  const s=await waitSys(kind);
+  if(s.state!=='success')throw Error(s.error||('状态 '+s.state));
+  const bytes=((s.result&&s.result.writes)||[]).reduce((a,w)=>a+w.length,0);
+  sysProg(kind,100,'完成：写 '+names+'（'+(bytes/1048576).toFixed(1)+' MiB），重启后验证');
+  log('系统刷写完成：'+names+'；重启验证能否启动');
+ }catch(e){sysProg(kind,null,e.message);log('系统刷写失败：'+e.message);}
+ sending=false;buttons();refresh();}
+$('sysRamFile').onchange=()=>sysCheck('ram');
+$('sysFullFile').onchange=()=>sysCheck('full');
+$('sysRamGo').onclick=()=>runSys('ram');
+$('sysFullGo').onclick=()=>runSys('full');
 $('rpick').onclick=()=>$('rfile').click();
 $('rfile').onchange=()=>{$('wbw').checked=false;$('wbwLine').hidden=true;detectWhole();};
 function showFile(){const f=$('file').files[0];if(!f){$('uploadText').textContent='';$('uploadText').className='';return;}const bad=f.size<1536||f.size>maxUpload;$('uploadText').textContent=f.name+' · '+(f.size/1048576).toFixed(1)+' MiB'+(bad?'（超出上限 '+mb(maxUpload)+' MiB）':'');$('uploadText').className=bad?'bad':'good';buttons();}
@@ -648,6 +759,7 @@ async function loadBootcmd(){if(!isSG())return;
 try{const r=await fetch('/api/bootcmd',{cache:'no-store'});const v=await r.json();
  if(!r.ok)throw Error(v.error||('HTTP '+r.status));
  $('bootcmd').value=v.bootcmd||'';
+ syncBootcmdChoice(v.bootcmd||'');
  $('bootcmdNote').textContent=v.crc_ok?'CRC 正常':'CRC 异常：设备会拒绝写入，请先恢复 env 块';
  $('bootcmdNote').className='hint '+(v.crc_ok?'good':'bad');
  const e=(state&&state.env)||{};
@@ -670,6 +782,34 @@ log('env 块已整块写入并回读校验');await loadBootcmd();}
 catch(e){log('env 块写入失败：'+e.message);}
 sending=false;buttons();refresh();};
 $('bootcmdRead').onclick=loadBootcmd;
+/* 下拉只填文本框，写入仍要点「写入 bootcmd」，误点不会碰 env。系统启动段
+ * 固定 zxboot，页面不提供替代写法：zxboot 自己做 ZTE 头校验、双槽回退和
+ * setenv bootargs；手写 mtd read + bootm 只是省掉 memmove，却丢掉这些步骤，
+ * 换槽或换镜像后就会失效。唯一可选的是开机要不要先停在恢复页。 */
+const BC_SYS='zxboot';
+/* 设备上现有的系统段（不含本页链）。必须原样保留：只加本页入口，绝不能把
+ * 别人的系统命令换成 zxboot。 */
+let bcSysTail=BC_SYS;
+function applyBootcmdChoice(){
+ const en=$('bcEntry').value;
+ $('bootcmd').value=(en?en+' ':'')+bcSysTail;
+ const tail=bcSysTail===BC_SYS?'zxboot':(bcSysTail?'当前系统命令（原样保留）':'空（只有本页入口）');
+ $('bcNote').textContent='已填入：'+(en?'本页入口 + ':'')+tail+'；点「写入 bootcmd」才生效。';}
+$('bcEntry').onchange=applyBootcmdChoice;
+/* 反解当前值：先摘掉本页那两段，剩下的整体作为系统段保存，不再拆解比对。 */
+function syncBootcmdChoice(text){
+ const segs=(text||'').trim().split(';').map(s=>s.trim()).filter(Boolean);
+ const rest=[];let entry=false;
+ for(let i=0;i<segs.length;i++){
+  if(/^nand\s+read\s+0x93000000\b/i.test(segs[i])){
+   entry=true;
+   if(segs[i+1]&&/^bootm\s+0x93000000$/i.test(segs[i+1]))i++;
+   continue;}
+  rest.push(segs[i]);}
+ bcSysTail=rest.join('; ');
+ $('bcEntry').selectedIndex=entry?1:0;
+ $('bcNote').textContent=(bcSysTail&&bcSysTail!==BC_SYS?'当前系统启动段是自定义命令，会原样保留；':'系统启动固定 zxboot，kernel0 坏了会自动切 kernel1；')+
+  '这里只决定开机是否先进本页，点「写入 bootcmd」才生效。';}
 /* One write path for both buttons: validate, confirm with the exact text, then
  * let the device rewrite the single variable and read the block back. */
 async function writeBootcmd(text){const t=(text||'').trim();
@@ -731,10 +871,12 @@ sending=true;buttons();
 try{await post('/api/bootcmd',t);log('bootcmd 已自动写入并回读校验');await loadBootcmd();}
 catch(e){log('自动写入失败：'+e.message);}
 sending=false;buttons();refresh();}
-$('ubiReset').onclick=async()=>{if(!confirm('重建 UBI：擦除 ubiconcat0 与 ubiconcat1 并写入空 UBI。\n\nZWRT 系统在 kernel1 不受影响；overlay、配置、插件全部丢失且不可恢复。\n\n确认继续？'))return;
-sending=true;buttons();
-try{await post('/api/ubi-reset');log('已开始重建 UBI（共 211 MiB），进度见下方；完成前请勿断电');}
-catch(e){log('重建失败：'+e.message);}
+let ubiConverted=false;
+$('ubiReset').onclick=async()=>{const conv=ubiConvert();
+if(!confirm(conv?'转为 ZWRT：擦除 ubiconcat0 与 ubiconcat1（211 MiB）并写入空 UBI。\n\n这会丢弃原厂 kernel0（0x200000）以及 usercfg / middleware / wlan / osgi0 / osgi1 / plugin_data，不可恢复。转回原厂需要整片写回原厂备份。\n\n前提：kernel1 已经刷成 ZWRT 系统。bootcmd 保持 zxboot 也能进系统（kernel0 校验失败会自动切 kernel1）；想保留本页入口再改链式命令。\n\n确认继续？':'重建 UBI：擦除 ubiconcat0 与 ubiconcat1 并写入空 UBI。\n\nZWRT 系统在 kernel1 不受影响；overlay、配置、插件全部丢失且不可恢复。\n\n确认继续？'))return;
+sending=true;buttons();ubiConverted=conv;
+try{await post(conv?'/api/ubi-reset/convert':'/api/ubi-reset');log(conv?'已开始转 ZWRT（共 211 MiB），进度见下方；完成前请勿断电':'已开始重建 UBI（共 211 MiB），进度见下方；完成前请勿断电');}
+catch(e){ubiConverted=false;log((conv?'转换':'重建')+'失败：'+e.message);}
 sending=false;buttons();refresh();};
 $('confirm').onclick=async()=>{if(!state||state.state!=='ready')return;const id=state.id,digest=state.result.sha256;const ok=confirm('确认写入 '+state.result.kind+'？\nSHA256 '+digest+'\n请勿断电。');if(!ok)return;$('confirm').disabled=true;try{render(await post('/api/confirm',id+'\n'+digest+'\n'));}catch(e){log(e.message);refresh();}};
 $('upgrade').onclick=async()=>{const f=$('upgfile').files[0];if(!f)return log('请先选择 bootweb 镜像（.img）');if(f.size>1024*1024+64)return log('镜像超过 1 MiB 上限');

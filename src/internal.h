@@ -46,7 +46,21 @@ struct bw_ubi_plan {
 };
 int bw_ubi_plan_init(struct bw_ubi_plan *, const void *, size_t, uint32_t,
                      size_t *, char error[BW_ERROR_SIZE]);
+/* `reserve` is the number of good PEBs deliberately left free. SG350H passes
+ * its measured bad-block count (usually 0) so rootfs_data takes every
+ * remaining good PEB and preinit never sees avail_eraseblocks >= 32. */
+int bw_ubi_plan_init_ex(struct bw_ubi_plan *, const void *, size_t, uint32_t,
+                        uint32_t reserve, size_t *, char error[BW_ERROR_SIZE]);
 void bw_ubi_plan_peb(const struct bw_ubi_plan *, uint32_t, void *);
+/* SG350H whole-system install: writes ubi0 across ubiconcat0/ubiconcat1 and
+ * kernel1 last. r->writes[0] is the raw squashfs root (root_generated=1),
+ * r->writes[1] is the pure-FIT kernel1 slot. Reuses an existing volume table
+ * (replacing only rootfs and keeping rootfs_data) when the new rootfs fits;
+ * otherwise rebuilds layout + rootfs + rootfs_data and writes an EC header to
+ * every remaining good PEB. */
+int bw_sg350h_install(const void *, size_t, const struct bw_result *,
+                      const struct bw_port *, void *, size_t,
+                      char error[BW_ERROR_SIZE]);
 int bw_hex64(const char *);
 /* True when base is in the known whitelist for this layout. F7005 accepts the
  * field U-Boot builds N19 and N22; other layouts keep the single build base. */

@@ -342,7 +342,7 @@ class SG350HServiceTests(unittest.TestCase):
         return system(sys_parts_sg350h_stock(), prefix=SG350H_PREFIX,
                       metadata=meta_sg350h_stock())
 
-    def test_state_reports_layout2_and_refuses_default_upload(self):
+    def test_state_reports_layout2_and_validates_a_default_upload(self):
         transport = MemoryHTTP(self.lib, layout="sg350h")
         transport.add("GET", "/api/state")
         transport.add("POST", "/api/upload", self.zwrt())
@@ -350,8 +350,8 @@ class SG350HServiceTests(unittest.TestCase):
         first, second = transport.responses
         self.assertEqual(first["body"]["layout"], "sg350h")
         self.assertEqual(first["body"]["board"], "star_sg350h")
-        self.assertEqual(second["status"], 409)
-        self.assertIn("writer is not implemented", second["body"]["error"])
+        self.assertEqual(second["status"], 200)
+        self.assertEqual(second["body"]["state"], "ready")
         self.assertEqual(transport.nand.events, [])
 
     def test_diag_is_read_only_and_covers_every_item(self):
@@ -413,16 +413,17 @@ class SG350HServiceTests(unittest.TestCase):
 
     def test_cross_target_switches_validation_table_both_ways(self):
         transport = MemoryHTTP(self.lib, layout="sg350h")
-        transport.add("POST", "/api/upload/stock", self.stock())   # gates pass -> refuse
+        transport.add("POST", "/api/upload/stock", self.stock())   # layout 3: still refuses a write
         transport.add("GET", "/api/state")                         # layout now sg350h-stock
-        transport.add("POST", "/api/upload/zwrt", self.zwrt())     # back to layout 2
+        transport.add("POST", "/api/upload/zwrt", self.zwrt())     # back to layout 2: plan accepted
         transport.add("GET", "/api/state")
         transport.add("POST", "/api/cancel")
         self.assertEqual(transport.run(), 0)
         r = transport.responses
         self.assertIn("14-partition restore writer is not implemented", r[0]["body"]["error"])
         self.assertEqual(r[1]["body"]["layout"], "sg350h-stock")
-        self.assertIn("concat UBI/root writer is not implemented", r[2]["body"]["error"])
+        self.assertEqual(r[2]["status"], 200)
+        self.assertEqual(r[2]["body"]["state"], "ready")
         self.assertEqual(r[3]["body"]["layout"], "sg350h")
         self.assertEqual(r[4]["status"], 200)
         self.assertEqual(transport.nand.events, [])
@@ -1088,6 +1089,45 @@ class SG350HEnvUbiServiceTests(unittest.TestCase):
         self.assertEqual(transport.nand.read(0x4c00000, 4), b"UBI#")
         self.assertEqual(transport.nand.read(0x4c00000 + 0x800, 4), b"\xff\xff\xff\xff",
                          "the layout volume lives only at the head of the concat range")
+
+    def test_ubi_reset_runs_on_the_vendor_layout(self):
+        """No layout gate: both SG350H tables describe the same flash and the
+        concat halves sit at identical offsets, so the vendor table can be
+        formatted into ZWRT with the plain route. The live table follows the
+        fresh UBI# header without a power cycle."""
+        transport = self.transport()
+        polled = []
+        def progress(phase, done, total):
+            if done == total and not polled:
+                polled.append(1)
+                transport.add("GET", "/api/state")
+        transport.on_progress = progress
+        # A stock package switches the validation table without writing.
+        transport.add("POST", "/api/upload/stock",
+                      system(sys_parts_sg350h_stock(), prefix=SG350H_PREFIX,
+                             metadata=meta_sg350h_stock()))
+        transport.add("GET", "/api/state")
+        transport.add("POST", "/api/ubi-reset")
+        self.assertEqual(transport.run(), 0)
+        r = transport.responses
+        self.assertEqual(r[1]["body"]["layout"], "sg350h-stock")
+        self.assertEqual(r[2]["status"], 202)
+        self.assertEqual(r[2]["body"]["ubi"], "accepted")
+        done = r[-1]["body"]
+        self.assertEqual(done["phase"], "ubi-done")
+        self.assertEqual(done["layout"], "sg350h",
+                         "the live table must follow the UBI# header it just wrote")
+        self.assertEqual(transport.nand.read(0x200000, 4), b"UBI#")
+        self.assertEqual(transport.nand.read(0x4c00000, 4), b"UBI#")
+
+    def test_ubi_reset_convert_is_only_an_alias(self):
+        """Kept for pages cached before the gate was removed. On an already
+        ZWRT unit it does the same erase as /api/ubi-reset instead of 409."""
+        transport = self.transport()
+        transport.add("POST", "/api/ubi-reset/convert")
+        self.assertEqual(transport.run(), 0)
+        self.assertEqual(transport.responses[0]["status"], 202)
+        self.assertEqual(transport.responses[0]["body"]["ubi"], "accepted")
 
     def test_bootcmd_rejects_oversized_and_wrong_layout(self):
         transport = self.transport()

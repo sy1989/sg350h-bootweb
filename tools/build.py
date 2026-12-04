@@ -221,10 +221,11 @@ def main():
                         str(build / (name + ".bin"))], check=True)
     if args.vendor_write:
         if args.sg350h:
-            print("Built C core. WRITE build: single-partition restore, the bootcmd editor and the "
-                  "UBI rebuild are live above 0x180000 (only the U-Boot code region 0x0..0x180000 "
-                  "stays closed; the bootweb window is writable now); the package writer and "
-                  "stage2/recovery stay locked. No device was contacted.")
+            print("Built C core. WRITE build: single-partition restore, the bootcmd editor, the "
+                  "UBI rebuild and the whole-system install (ubi0 across both concat halves + "
+                  "kernel slot) are live above 0x180000 (only the U-Boot code region 0x0..0x180000 "
+                  "stays closed; the bootweb window is writable now); stage2/recovery stay "
+                  "locked. No device was contacted.")
         else:
             print("Built C core. WRITE build: erase/page-write/reset are live for root+kernel "
                   "(D840N also dtb), plus the gated env-repair block; stage2/recovery stay locked. "

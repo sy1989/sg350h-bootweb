@@ -29,7 +29,7 @@ from fixtures import (BOARD, F7005_BOARD, F7005_PREFIX, PREFIX, SG350H_BOARD,
                       meta_sg350h, meta_sg350h_stock, nand_seed, nand_seed_f7005,
                       root, squashfs, sys_parts_f7005, sys_parts_d840nubi,
                       sys_parts_sg350h, sys_parts_sg350h_stock, system, tar,
-                      trailer, ubi, uimage, bootweb_uimage)
+                      trailer, ubi, uimage, bootweb_uimage, zte_slot)
 
 
 class ValidatorTests(unittest.TestCase):
@@ -63,14 +63,21 @@ class ValidatorTests(unittest.TestCase):
         self.assertEqual(self.core.validate(system()).layout, 0)
 
     def test_sg350h_table_is_registered(self):
-        # Layout 2 publishes the measured BTL fingerprint by default, recognises
-        # a star,sg350h package and stops at the missing concat writer.
+        # Layout 2 publishes the measured BTL fingerprint by default and plans
+        # both real targets: ubi0 (mapped across the two concat halves) and the
+        # kernel1 slot. The root stays raw squashfs and is streamed as UBI.
         self.assertEqual(LAYOUTS["sg350h"], 2)
         self.assertRegex(self.core.base_for("sg350h"), r"^[0-9a-f]{64}$")
-        with self.assertRaises(ValidationError) as raised:
-            self.core.validate(system(sys_parts_sg350h(), prefix=SG350H_PREFIX),
-                               layout="sg350h")
-        self.assertIn("concat UBI/root writer is not implemented", str(raised.exception))
+        result = self.core.validate(system(sys_parts_sg350h(), prefix=SG350H_PREFIX),
+                                    layout="sg350h")
+        self.assertEqual(result.count, 2)
+        self.assertEqual([s.name for s in result.writes[:result.count]],
+                         [b"rootfs.ubi", b"kernel1"])
+        self.assertEqual([s.offset for s in result.writes[:result.count]],
+                         [0x200000, 0x2200000])
+        self.assertEqual([s.capacity for s in result.writes[:result.count]],
+                         [0xd300000, 0x2000000])
+        self.assertTrue(result.root_generated)
 
     def test_accepts_upstream_root_member_alias(self):
         # sysupgrade-tar.sh names the root member "root"; bootweb must accept it
@@ -723,12 +730,12 @@ class F7005Tests(EngineHarness, unittest.TestCase):
 
 
 class SG350HTests(EngineHarness, unittest.TestCase):
-    """Layout 2: the ZWRT 7-partition table of star,sg350h. The table, the FDT
-    gate and the package checks exist; the concat(ubiconcat0,ubiconcat1) writer
-    does not, so a package that passes every gate is still refused before any
-    erase can be reached."""
+    """Layout 2: the ZWRT 7-partition table of star,sg350h. A package that
+    passes the CONTROL/metadata/FIT/DTB gates produces a two-target plan: the
+    concat ubi0 (written PEB by PEB across ubiconcat0/ubiconcat1) and the
+    kernel1 slot."""
 
-    WRITER = "concat UBI/root writer is not implemented"
+    WRITER = ""
 
     def package(self, replace=None, **kwargs):
         parts = sys_parts_sg350h()
@@ -736,7 +743,7 @@ class SG350HTests(EngineHarness, unittest.TestCase):
         return system(parts, prefix=SG350H_PREFIX, **kwargs)
 
     def kernel(self, **kwargs):
-        return {"kernel": fit(dtb=fdt_sg350h(**kwargs))}
+        return {"kernel": zte_slot(fit(dtb=fdt_sg350h(**kwargs)))}
 
     def reject(self, data, message, **kwargs):
         with self.assertRaises(ValidationError) as raised:
@@ -745,14 +752,17 @@ class SG350HTests(EngineHarness, unittest.TestCase):
             self.assertIn(message, str(raised.exception))
         return raised.exception
 
-    def test_recognises_the_table_then_refuses_to_write(self):
-        # Reaching the refusal proves CONTROL, metadata, the FIT container and
-        # the embedded 7-partition DTB all passed their gates.
-        self.reject(self.package(), self.WRITER)
+    def test_recognises_the_table_and_plans_both_targets(self):
+        result = self.core.validate(self.package(), layout="sg350h")
+        self.assertEqual(result.count, 2)
+        self.assertEqual([s.name for s in result.writes[:result.count]],
+                         [b"rootfs.ubi", b"kernel1"])
+        self.assertTrue(result.root_generated)
         # The installed DTB publishes the same table twice (one per controller).
-        self.reject(self.package(self.kernel(tables=2)), self.WRITER)
-        # A raw squashfs root is still parsed as a rootfs.ubi source.
-        self.reject(self.package({"rootfs.ubi": squashfs(300000)}), self.WRITER)
+        self.core.validate(self.package(self.kernel(tables=2)), layout="sg350h")
+        # A raw squashfs root is accepted as the ubi0 source.
+        self.core.validate(self.package({"rootfs.ubi": squashfs(300000)}),
+                           layout="sg350h")
 
     def test_rejects_wrong_board_or_wrong_table(self):
         self.reject(self.package(self.kernel(board="skyworth,sk-d840n")), "wrong FDT board")
@@ -793,18 +803,83 @@ class SG350HTests(EngineHarness, unittest.TestCase):
 
     def test_capacities_follow_the_measured_table(self):
         # kernel1 is one 32 MiB slot; the embedded DTB must stay under 1 MiB.
-        self.reject(self.package({"kernel": fit(payload=b"x" * 0x2000001,
-                                                dtb=fdt_sg350h())}), "capacity")
+        self.reject(self.package({"kernel": zte_slot(
+            fit(payload=b"x" * 0x2000001, dtb=fdt_sg350h()))}), "capacity")
 
     def test_uboot_packages_are_rejected_on_layout_two(self):
         self.reject(boot(self.core.base_for("sg350h")), "U-Boot updates are not supported")
 
-    def test_execute_refuses_the_layout_before_touching_nand(self):
-        nand = SparseNand(b"B" * 0x200000, layout="sg350h")
+    def test_execute_requires_the_verified_nand_evidence(self):
+        nand = SparseNand(b"B" * 0x200000, layout="sg350h", capabilities=0)
         rc, error = self.execute(self.package(), nand, "sg350h")
         self.assertNotEqual(rc, 0)
-        self.assertIn("validation-only", error)
+        self.assertIn("evidence gates are locked", error)
         self.assertEqual(nand.events, [])
+
+    def test_execute_builds_ubi0_across_both_concat_halves(self):
+        # End-to-end on the sparse NAND: layout lands in ubiconcat0, the rootfs
+        # PEBs and the EC-only tail continue into ubiconcat1, and kernel1 is
+        # written last with the ZTE slot header intact.
+        nand = SparseNand(b"B" * 0x200000, layout="sg350h", capabilities=0x1ff,
+                          sg350h_restore=True)
+        rc, error = self.execute(self.package(), nand, "sg350h")
+        self.assertEqual(rc, 0, error)
+        self.assertEqual(nand.read(0x200000, 4), b"UBI#")
+        self.assertEqual(nand.read(0x4c00000, 4), b"UBI#")
+        vtbl = nand.read(0x200000 + 0x1000, 2 * 172)
+        self.assertIn(b"rootfs\x00", vtbl[:172])
+        self.assertIn(b"rootfs_data\x00", vtbl[172:])
+        # Two layout PEBs first (128 KiB each), so the rootfs starts at the
+        # third PEB, 0x240000.
+        self.assertEqual(nand.read(0x240000 + 0x1000, 4), b"hsqs")
+
+    def test_second_install_rebuilds_ubi0_instead_of_keeping_the_old_overlay(self):
+        nand = SparseNand(b"B" * 0x200000, layout="sg350h", capabilities=0x1ff,
+                          sg350h_restore=True)
+        rc, error = self.execute(self.package(), nand, "sg350h")
+        self.assertEqual(rc, 0, error)
+        # A free PEB after the rootfs carries overlay data on the real device.
+        # Re-flashing must NOT keep it: an overlay from another build shadows
+        # new files of the same path and replays stale libraries, so bootweb
+        # always builds a clean ubi0 and leaves preserving settings to
+        # sysupgrade's whitelist.
+        marker = b"OVERLAY!" + b"\xff" * (0x20000 - 8)
+        nand.place(0x2a0000, marker)
+        before = len(nand.events)
+        rc, error = self.execute(self.package(), nand, "sg350h")
+        self.assertEqual(rc, 0, error)
+        erases = sum(1 for e in nand.events[before:] if e[0] == "erase")
+        # Every good PEB of both halves is erased, so this cannot be mistaken
+        # for the old in-place rootfs swap.
+        self.assertGreater(erases, 1500, f"{erases} erases means a partial rewrite")
+        self.assertNotEqual(nand.read(0x2a0000, 8), b"OVERLAY!")
+
+    def test_initramfs_image_writes_only_the_slot(self):
+        # A ZTE slot with no squashfs member is the RAM system: kernel1 is
+        # written and ubi0 is left exactly as it was.
+        image = zte_slot(fit(dtb=fdt_sg350h()))
+        nand = SparseNand(b"B" * 0x200000, layout="sg350h", capabilities=0x1ff,
+                          sg350h_restore=True)
+        rc, error = self.execute(image, nand, "sg350h")
+        self.assertEqual(rc, 0, error)
+        self.assertEqual(nand.read(0x2200000, 4), b"\x99\x99\x99\x99")
+        # ubi0 is never touched: both concat halves stay erased.
+        self.assertEqual(nand.read(0x200000, 4), b"\xff\xff\xff\xff")
+        erases = [e[1] for e in nand.events if e[0] == "erase"]
+        self.assertTrue(erases)
+        self.assertTrue(all(0x2200000 <= off < 0x2400000 for off in erases))
+
+    def test_initramfs_image_on_the_vendor_table_writes_kernel0(self):
+        # BootImageNum=0 makes zxboot start kernel0 first, so on the vendor
+        # table the RAM image must go there instead of kernel1.
+        image = zte_slot(fit(dtb=fdt_sg350h_stock()))
+        nand = SparseNand(b"B" * 0x200000, layout="sg350h", capabilities=0x1ff,
+                          sg350h_restore=True)
+        rc, error = self.execute(image, nand, "sg350h-stock")
+        self.assertEqual(rc, 0, error)
+        self.assertEqual(nand.read(0x200000, 4), b"\x99\x99\x99\x99")
+        # kernel1 keeps whatever it had; only the first slot was rewritten.
+        self.assertEqual(nand.read(0x2200000, 4), b"\xff\xff\xff\xff")
 
 
 class SG350HStockTests(EngineHarness, unittest.TestCase):
@@ -825,7 +900,7 @@ class SG350HStockTests(EngineHarness, unittest.TestCase):
                       else metadata, **kwargs)
 
     def kernel(self, **kwargs):
-        return {"kernel": fit(dtb=fdt_sg350h_stock(**kwargs))}
+        return {"kernel": zte_slot(fit(dtb=fdt_sg350h_stock(**kwargs)))}
 
     def reject(self, data, message, **kwargs):
         with self.assertRaises(ValidationError) as raised:
@@ -870,7 +945,7 @@ class SG350HStockTests(EngineHarness, unittest.TestCase):
         with self.assertRaises(ValidationError) as raised:
             self.core.validate(system(
                 {"CONTROL": ("BOARD=" + SG350H_BOARD + "\n").encode(),
-                 "kernel": fit(dtb=fdt_sg350h()), "rootfs.ubi": ubi()},
+                 "kernel": zte_slot(fit(dtb=fdt_sg350h())), "rootfs.ubi": squashfs()},
                 prefix=SG350H_PREFIX, metadata=meta_sg350h_stock()),
                 layout="sg350h-stock")
         self.assertIn("FDT", str(raised.exception))
@@ -902,11 +977,11 @@ class SG350HStockTests(EngineHarness, unittest.TestCase):
         self.reject(boot(self.core.base_for("sg350h-stock")),
                     "U-Boot updates are not supported")
 
-    def test_execute_refuses_the_layout_before_touching_nand(self):
+    def test_execute_refuses_the_tar_package_before_touching_nand(self):
         nand = SparseNand(b"B" * 0x200000, layout="sg350h-stock")
         rc, error = self.execute(self.package(), nand, "sg350h-stock")
         self.assertNotEqual(rc, 0)
-        self.assertIn("validation-only", error)
+        self.assertIn("14-partition restore writer is not implemented", error)
         self.assertEqual(nand.events, [])
 
 

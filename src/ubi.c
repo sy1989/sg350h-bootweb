@@ -99,20 +99,25 @@ size_t bw_ubi_length(size_t root_len,uint32_t peb_count) {
     if(pebs+UBI_LAYOUT_PEBS>peb_count)return 0;
     return (UBI_LAYOUT_PEBS+pebs)*UBI_PEB_SIZE;
 }
-int bw_ubi_plan_init(struct bw_ubi_plan *pl,const void *root,size_t root_len,
-                     uint32_t peb_count,size_t *stream_len,char error[BW_ERROR_SIZE]) {
+int bw_ubi_plan_init_ex(struct bw_ubi_plan *pl,const void *root,size_t root_len,
+                        uint32_t peb_count,uint32_t reserve,size_t *stream_len,
+                        char error[BW_ERROR_SIZE]) {
     uint32_t i;
     if(error)error[0]=0;
     if(stream_len)*stream_len=0;
     if(!pl||!root||!stream_len||root_len<4)return bw_fail(error,"empty squashfs root");
     if(!bw_equal(root,"hsqs",4))return bw_fail(error,"root is not a squashfs image");
-    if(!peb_count||peb_count<=UBI_LAYOUT_PEBS+UBI_RESERVE_PEBS+1)
+    if(!peb_count||peb_count<=UBI_LAYOUT_PEBS+reserve+1)
         return bw_fail(error,"UBI partition is too small");
     pl->root=root;pl->root_len=root_len;
     pl->rootfs_pebs=(uint32_t)((root_len+UBI_LEB_SIZE-1)/UBI_LEB_SIZE);
-    if(pl->rootfs_pebs>peb_count-UBI_LAYOUT_PEBS-UBI_RESERVE_PEBS-1)
+    if(pl->rootfs_pebs>peb_count-UBI_LAYOUT_PEBS-reserve-1)
         return bw_fail(error,"rootfs does not fit the UBI partition");
-    pl->data_pebs=peb_count-UBI_LAYOUT_PEBS-pl->rootfs_pebs-UBI_RESERVE_PEBS;
+    /* SG350H passes its measured bad-block count as `reserve`, so
+     * rootfs_data takes every remaining good PEB. That keeps
+     * avail_eraseblocks at 0 and stops 05_zte_ubi_overlay_prepare from
+     * deleting and recreating the volume on first boot. */
+    pl->data_pebs=peb_count-UBI_LAYOUT_PEBS-pl->rootfs_pebs-reserve;
     if(!pl->data_pebs)return bw_fail(error,"no space left for rootfs_data");
     /*
      * Derive the image sequence from the payload: a reflash of a different
@@ -129,6 +134,11 @@ int bw_ubi_plan_init(struct bw_ubi_plan *pl,const void *root,size_t root_len,
     vtbl_record(pl->vtbl+1*UBI_VTBL_RECORD,pl->data_pebs,UBI_DYNAMIC,"rootfs_data",0);
     *stream_len=((size_t)UBI_LAYOUT_PEBS+pl->rootfs_pebs)*UBI_PEB_SIZE;
     return 0;
+}
+int bw_ubi_plan_init(struct bw_ubi_plan *pl,const void *root,size_t root_len,
+                     uint32_t peb_count,size_t *stream_len,char error[BW_ERROR_SIZE]) {
+    return bw_ubi_plan_init_ex(pl,root,root_len,peb_count,UBI_RESERVE_PEBS,
+                               stream_len,error);
 }
 void bw_ubi_plan_peb(const struct bw_ubi_plan *pl,uint32_t index,void *out) {
     uint8_t *dst=out;
@@ -247,5 +257,217 @@ int bw_ubi_reset(const struct bw_port *p,uint32_t *skipped,void *work,
     /* No final progress here: the service sets "ubi-done" first, then wakes
      * the server, so a poll served by that callback sees the finished phase. */
     if(skipped)*skipped=bad;
+    return 0;
+}
+
+
+/* ---- SG350H: kernel1 + ubi0 over the two concat halves -------------------
+ * ubi0 is concat(ubiconcat0 32M @0x200000, ubiconcat1 179M @0x4c00000) with
+ * kernel1 sitting in the hole between them, so every erase/write/read has to
+ * translate a logical PEB number first. One mode only: always build a fresh
+ * layout + rootfs + rootfs_data, with rootfs_data taking every remaining good
+ * PEB so that 05_zte_ubi_overlay_prepare does not recreate it on first boot.
+ *
+ * A previous UBI is never reused. Keeping the old rootfs_data would keep an
+ * overlay written by a different build: its upper layer shadows new files of
+ * the same path, its stale libraries from installed packages sit on top of
+ * the new /usr/lib, and /etc/config can hold options the new build rejects.
+ * Preserving settings is sysupgrade's job -- it copies a whitelist
+ * (/etc/sysupgrade.conf, /lib/upgrade/keep.d) onto a fresh volume instead of
+ * replaying the whole overlay. bootweb only flashes a clean system; whoever
+ * needs their config edits it back from a backup.
+ *
+ * kernel1 is written LAST: if the UBI phase fails, the old slot still boots
+ * something. Nothing here touches the U-Boot region. */
+#define SG_UBI_PEBS      (BW_SG350H_UBI_SIZE / UBI_PEB_SIZE)
+#define SG_CONCAT0_PEBS  (BW_SG350H_UBICONCAT0_SIZE / UBI_PEB_SIZE)
+#define SG_BAD_BYTES     ((SG_UBI_PEBS + 7u) / 8u)
+
+static uint32_t sg_peb_at(uint32_t k) {
+    if(k<SG_CONCAT0_PEBS)return BW_SG350H_UBICONCAT0_OFFSET+k*UBI_PEB_SIZE;
+    return BW_SG350H_UBICONCAT1_OFFSET+(k-SG_CONCAT0_PEBS)*UBI_PEB_SIZE;
+}
+static int sg_is_bad(const uint8_t *map,uint32_t k) {
+    return (map[k>>3]&(uint8_t)(1u<<(k&7u)))!=0;
+}
+static void sg_step(const struct bw_port *p,uint32_t done,const char *phase) {
+    if(p->watchdog)p->watchdog(p->context);
+    if(p->progress)p->progress(p->context,phase,done,SG_UBI_PEBS);
+}
+static int sg_read_peb(const struct bw_port *p,uint32_t at,uint8_t *buf,
+                       char error[BW_ERROR_SIZE]) {
+    if(p->read(p->context,at,buf,UBI_PEB_SIZE))
+        return bw_fail(error,"UBI PEB read/ECC failed");
+    return 0;
+}
+static int sg_erase(const struct bw_port *p,uint32_t at,char error[BW_ERROR_SIZE]) {
+    if(p->erase(p->context,at))return bw_fail(error,"UBI PEB erase failed");
+    return 0;
+}
+static int sg_vid_ok(const uint8_t *vid) {
+    return bw_be32(vid)==0x55424921u&&bw_crc32_ubi(vid,60)==bw_be32(vid+60);
+}
+static int sg_scan(const struct bw_port *p,uint8_t *map,uint32_t *good,
+                   char error[BW_ERROR_SIZE]) {
+    uint32_t k;*good=0;bw_zero(map,SG_BAD_BYTES);
+    for(k=0;k<SG_UBI_PEBS;k++) {
+        int b=p->is_bad(p->context,sg_peb_at(k));
+        if(b<0)return bw_fail(error,"UBI bad-block query failed");
+        if(b)map[k>>3]|=(uint8_t)(1u<<(k&7u));else (*good)++;
+        if((k&255u)==0)sg_step(p,k,"ubi-scan");
+    }
+    return 0;
+}
+/* Build the whole device: layout (2 PEBs) + rootfs, then one EC header for
+ * every remaining good PEB. A single image_seq covers all of them, so attach
+ * never mixes a previous image in. */
+static int sg_build(const uint8_t *root,size_t root_len,const struct bw_port *p,
+                    uint8_t *buf,const uint8_t *map,uint32_t good,
+                    char error[BW_ERROR_SIZE]) {
+    struct bw_ubi_plan pl;size_t need=0;uint32_t i,k=0,wrote=0;
+    if(bw_ubi_plan_init_ex(&pl,root,root_len,good,0,&need,error))return -1;
+    for(i=0;i<(uint32_t)(need/UBI_PEB_SIZE);i++) {
+        uint32_t phys;
+        while(k<SG_UBI_PEBS&&sg_is_bad(map,k))k++;
+        if(k>=SG_UBI_PEBS)return bw_fail(error,"not enough good PEBs for the UBI image");
+        phys=sg_peb_at(k++);
+        bw_ubi_plan_peb(&pl,i,buf);
+        if(sg_erase(p,phys,error))return -1;
+        if(write_pages(p,phys,buf,UBI_PEB_SIZE/UBI_PAGE_SIZE,error))return -1;
+        wrote++;
+        if((wrote&7u)==0)sg_step(p,wrote,"ubi-rebuild");
+    }
+    for(;k<SG_UBI_PEBS;k++) {
+        uint32_t phys;unsigned j;
+        if(sg_is_bad(map,k))continue;
+        phys=sg_peb_at(k);
+        if(sg_erase(p,phys,error))return -1;
+        for(j=0;j<UBI_PAGE_SIZE;j++)buf[j]=0xff;
+        ec_header(buf,pl.image_seq);
+        if(write_pages(p,phys,buf,1,error))return -1;
+        wrote++;
+        if((wrote&31u)==0)sg_step(p,wrote,"ubi-rebuild");
+    }
+    sg_step(p,SG_UBI_PEBS,"ubi-rebuild");
+    return 0;
+}
+/* Layout volume lookup: VID names 0x7fffefff; ubiformat writes the two copies
+ * into the first good blocks. 0 = found, 1 = not found, -1 = read error. */
+static int sg_find_layout(const struct bw_port *p,const uint8_t *map,uint8_t *buf,
+                          uint32_t *phys_out,uint32_t *seq_out,int which,
+                          char error[BW_ERROR_SIZE]) {
+    uint32_t k;
+    for(k=0;k<SG_UBI_PEBS&&k<8;k++) {
+        uint32_t phys=sg_peb_at(k);
+        if(sg_is_bad(map,k))continue;
+        if(sg_read_peb(p,phys,buf,error))return -1;
+        if(bw_be32(buf)!=0x55424923u)continue;
+        if(!sg_vid_ok(buf+UBI_VID_OFFSET))continue;
+        if(bw_be32(buf+UBI_VID_OFFSET+8)!=UBI_LAYOUT_ID)continue;
+        if(bw_be32(buf+UBI_VID_OFFSET+12)!=(uint32_t)which)continue;
+        *phys_out=phys;*seq_out=bw_be32(buf+24);
+        return 0;
+    }
+    return 1;
+}
+static int sg_vtbl_find(const uint8_t *vtbl,const char *name) {
+    uint32_t i;size_t n=0;
+    while(name[n])n++;
+    for(i=0;i<UBI_MAX_VOLUMES;i++) {
+        const uint8_t *rec=vtbl+(size_t)i*UBI_VTBL_RECORD;
+        if(!bw_be32(rec))continue;
+        if(((uint32_t)rec[14]<<8|rec[15])!=n)continue;
+        if(!bw_equal(rec+16,name,n))continue;
+        if(bw_crc32_ubi(rec,168)!=bw_be32(rec+168))continue;
+        return (int)i;
+    }
+    return -1;
+}
+/* Compact slot write: logical block k into the k-th good block from `base`,
+ * exactly what `nand read` walks back. Spare blocks keep their old content. */
+static int sg_kernel(const struct bw_port *p,uint32_t base,const uint8_t *d,size_t n,
+                     uint8_t *scratch,char error[BW_ERROR_SIZE]) {
+    uint32_t blocks,off,placed=0,guard=0,page;
+    if(n<512||n>(uint32_t)BW_SG350H_KERNEL1_SIZE)
+        return bw_fail(error,"kernel slot image length invalid");
+    blocks=(uint32_t)((n+BW_ERASE_SIZE-1)/BW_ERASE_SIZE);
+    off=base;
+    while(placed<blocks&&guard++<(BW_SG350H_KERNEL1_SIZE/BW_ERASE_SIZE)) {
+        int b=p->is_bad(p->context,off);
+        size_t at;
+        if(b<0)return bw_fail(error,"kernel1 bad-block query failed");
+        if(b){off+=BW_ERASE_SIZE;continue;}
+        at=(size_t)placed*BW_ERASE_SIZE;
+        if(p->erase(p->context,off))return bw_fail(error,"kernel1 erase failed");
+        for(page=0;page<BW_ERASE_SIZE;page+=BW_PAGE_SIZE) {
+            size_t o=at+page,z=o<n?n-o:0;unsigned j;
+            if(z>BW_PAGE_SIZE)z=BW_PAGE_SIZE;
+            if(z==BW_PAGE_SIZE) {
+                if(p->write_page(p->context,off+page,d+o))
+                    return bw_fail(error,"kernel1 write failed");
+            } else {
+                for(j=0;j<BW_PAGE_SIZE;j++)scratch[j]=0xff;
+                bw_copy(scratch,d+o,z);
+                if(p->write_page(p->context,off+page,scratch))
+                    return bw_fail(error,"kernel1 write failed");
+            }
+        }
+        placed++;off+=BW_ERASE_SIZE;
+        if((placed&7u)==0) {
+            if(p->watchdog)p->watchdog(p->context);
+            if(p->progress)p->progress(p->context,"kernel",placed,blocks);
+        }
+    }
+    if(placed<blocks)return bw_fail(error,"kernel1 has too few good blocks");
+    if(p->progress)p->progress(p->context,"kernel",blocks,blocks);
+    return 0;
+}
+int bw_sg350h_install(const void *pkg,size_t pkg_len,const struct bw_result *r,
+                      const struct bw_port *p,void *work,size_t work_bytes,
+                      char error[BW_ERROR_SIZE]) {
+    const uint8_t *root;
+    const struct bw_span *kr;
+    uint8_t bad[SG_BAD_BYTES];
+    uint8_t *buf=work;
+    uint32_t good=0,phys=0,seq=0;
+    int rc;
+    (void)pkg_len;
+    if(error)error[0]=0;
+    if(!pkg||!r||!p||!buf||work_bytes<UBI_PEB_SIZE)
+        return bw_fail(error,"SG350H install needs a 128 KiB work buffer");
+    /* RAM-only image (no squashfs member): write the slot and leave ubi0
+     * untouched, so the unit reboots into the initramfs and its own
+     * sysupgrade builds the UBI once, on the device, with ubiformat. */
+    if(!r->root_generated) {
+        if(r->count<1)return bw_fail(error,"SG350H slot plan is empty");
+        kr=&r->writes[0];
+        if(sg_kernel(p,kr->offset,(const uint8_t *)pkg+kr->data_offset,
+                     (size_t)kr->length,buf,error))return -1;
+        if(p->progress)p->progress(p->context,"complete",1,1);
+        return 0;
+    }
+    if(r->count<2||r->root_source_length<4)
+        return bw_fail(error,"SG350H plan is incomplete/has no raw squashfs root");
+    root=(const uint8_t *)pkg+r->root_source_offset;
+    kr=&r->writes[1];
+    if(!bw_equal(root,"hsqs",4))return bw_fail(error,"root is not a squashfs image");
+    if(sg_scan(p,bad,&good,error))return -1;
+    if((uint32_t)((r->root_source_length+UBI_LEB_SIZE-1)/UBI_LEB_SIZE)+2>=good)
+        return bw_fail(error,"rootfs does not fit the good PEBs of ubi0");
+    /* Always a fresh ubi0: a previous rootfs_data is NOT carried over (see the
+     * header comment). sg_build refuses nothing here, it just erases every
+     * good PEB in both halves and writes the new table. */
+    if(sg_build(root,(size_t)r->root_source_length,p,buf,bad,good,error))
+        return -1;
+    /* Readback: the layout volume must parse and name both volumes. */
+    rc=sg_find_layout(p,bad,buf,&phys,&seq,0,error);
+    if(rc)return bw_fail(error,"ubi0 readback failed: layout volume missing");
+    if(sg_read_peb(p,phys,buf,error))return -1;
+    if(sg_vtbl_find(buf+UBI_DATA_OFFSET,"rootfs")!=0||
+       sg_vtbl_find(buf+UBI_DATA_OFFSET,"rootfs_data")<0)
+        return bw_fail(error,"ubi0 readback failed: volume table mismatch");
+    if(sg_kernel(p,kr->offset,(const uint8_t *)pkg+kr->data_offset,
+                 (size_t)kr->length,buf,error))return -1;
+    if(p->progress)p->progress(p->context,"complete",1,1);
     return 0;
 }

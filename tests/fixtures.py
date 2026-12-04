@@ -355,6 +355,33 @@ def squashfs(length=300000):
     return bytes(data)
 
 
+def zte_slot(fit_bytes, rootfs=b"", rootfs_ofs=None):
+    """480-byte ZTE slot container: header + FIT (+ optional squashfs).
+    Mirrors `zte-onu-kernel-slot` / `zte-onu-firmware`: FIT at +0x1e0, the
+    rootfs at a 1 MiB boundary from there, both sizes recorded little-endian."""
+    if rootfs:
+        if rootfs_ofs is None:
+            rootfs_ofs = (480 + len(fit_bytes) + 0xFFFFF) & ~0xFFFFF
+        total = rootfs_ofs + len(rootfs)
+    else:
+        rootfs_ofs = 0
+        total = 480 + len(fit_bytes)
+    hdr = bytearray(480)
+    struct.pack_into(">IIII", hdr, 0, 0x99999999, 0x44444444, 0x55555555, 0xAAAAAAAA)
+    hdr[48:60] = b"ImmortalWrt "
+    struct.pack_into("<I", hdr, 20, 1)
+    struct.pack_into("<I", hdr, 84, len(fit_bytes))
+    struct.pack_into("<I", hdr, 88, len(fit_bytes))
+    struct.pack_into("<I", hdr, 92, 480)
+    struct.pack_into("<I", hdr, 100, rootfs_ofs)
+    struct.pack_into("<I", hdr, 104, total)
+    struct.pack_into("<I", hdr, 108, len(rootfs))
+    body = bytes(hdr) + fit_bytes
+    if rootfs:
+        body += bytes(rootfs_ofs - len(body)) + rootfs
+    return body
+
+
 def tar(items, *, directory=None, format=tarfile.USTAR_FORMAT):
     output = io.BytesIO()
     with tarfile.open(fileobj=output, mode="w", format=format) as archive:
@@ -408,16 +435,18 @@ def sys_parts_d840nubi():
 
 def sys_parts_sg350h(**dtb):
     """No dtb member: ZWRT ships the partition DTB inside the kernel1 FIT, so
-    bootweb extracts it from the FIT exactly like a stock sysupgrade.bin."""
+    bootweb extracts it from the FIT exactly like a stock sysupgrade.bin. The
+    kernel member carries the 480-byte ZTE container and the root member is a
+    raw squashfs, which is what the concat UBI writer consumes."""
     return {"CONTROL": ("BOARD=" + SG350H_BOARD + "\n").encode(),
-            "kernel": fit(dtb=fdt_sg350h(**dtb)), "rootfs.ubi": ubi()}
+            "kernel": zte_slot(fit(dtb=fdt_sg350h(**dtb))), "rootfs.ubi": squashfs()}
 
 
 def sys_parts_sg350h_stock(**dtb):
     """Vendor firmware: the DTB is one image inside the kernel0 FIT, so the
     package carries kernel+root only and bootweb extracts the map."""
     return {"CONTROL": ("BOARD=" + SG350H_BOARD + "\n").encode(),
-            "kernel": fit(dtb=fdt_sg350h_stock(**dtb)), "rootfs.ubi": ubi()}
+            "kernel": zte_slot(fit(dtb=fdt_sg350h_stock(**dtb))), "rootfs.ubi": squashfs()}
 
 
 def system(parts=None, *, metadata=None, metadata_raw=None,

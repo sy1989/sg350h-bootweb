@@ -85,7 +85,7 @@ zig 0.14.1 从 PyPI 的 `ziglang` 包取（wheel 内就是官方编译器）：`
 | bootweb 自身窗口 | 0x4300000..0x4700000 | 可写* | 服务从 RAM 运行；覆盖后重启就回不到本页，需重刷 |
 | 其余分区 | — | 可写* | kernel0/kernel1/osgi/usercfg/… |
 
-\* 「可写」指校验层不阻止。写版固件（`--vendor-write`）已通过发现式擦写路径实现这些分区的裸分区恢复、bootcmd 编辑与重建 UBI；只读版（`--vendor-ram`）只做校验与读。
+\* 「可写」指校验层不阻止。写版固件（`--vendor-write`）已通过发现式擦写路径实现这些分区的裸分区恢复、bootcmd 编辑、重建 UBI 与整包系统写入（`系统刷写` 页）；只读版（`--vendor-ram`）只做校验与读。
 
 页面恢复时这些范围是**按分区**发布给浏览器的（`/api/state` 的 `partitions[].writable` 与
 `protected`）：单个分区仍用 `/api/upload/restore/<分区名>/...`；整片写则用新增的绝对地址路由
@@ -108,7 +108,7 @@ zig 0.14.1 从 PyPI 的 `ziglang` 包取（wheel 内就是官方编译器）：`
 名称后标 mtd 编号（`whole（mtd0）` 整片视图 … `GN25L95_datas（mtd14）`），编号取自
 `src/fdt.c:366` 的校验表；卡片进度条显示当前写入的绝对地址落在哪张卡，顶部进度条是整片总量。
 env 是 boot 尾部子区、不单独占 mtd，也不随整片写：整块读写在「bootweb 与 env」页的「高级模式」里。
-选中 ZWRT 表时这一页不出现（它固定按原厂表切片），左栏只剩「分区刷写」「bootweb 与 env」与「自检」。默认跳过整个 boot 分区（0x0..0x200000，含 BTL、U-Boot 代码与 env）；
+选中 ZWRT 表时这一页不出现（它固定按原厂表切片），左栏剩「分区刷写」「系统刷写」「bootweb 与 env」与「自检」。默认跳过整个 boot 分区（0x0..0x200000，含 BTL、U-Boot 代码与 env）；
 「同时写入 boot 分区」勾选框仅在固件报 `can_uboot_write=true` 时可用，否则灰色禁用——勾选才把这段一起写。
 
 需要真正解锁 U-Boot 代码区的人自行编译（放开后才会在 `/api/state` 报告 `can_uboot_write`）：
@@ -397,10 +397,153 @@ bootweb 与固件包都不写它。
 
 - others 分区没有任何校验，重新 `nand erase 0x4300000 0x400000` 即可移除 bootweb。
 - bootcmd 改坏进不了系统：TTL 打断后 `setenv bootcmd zxboot; saveenv` 即还原。
-- ZWRT 系统起不来又不想动 kernel1：页面（ZWRT 表）`kernel1` 下面那张「重建 UBI」卡把 ubiconcat0/ubiconcat1
-  重新格式化成空 UBI（1688 个好块、跳过坏块、卷表只在拼接区头部），重启后由首启 `ubimkvol` 建
-  `rootfs_data`，得到一个干净的空系统。它**不碰** kernel1，也不碰 `others`/`tags`/`vid`。
+- ZWRT 系统起不来：在「系统刷写」页重刷正式包，整片重建 ubi0，得到一个干净系统
+  （配置不保留；要留配置得在原系统里用 `sysupgrade`）。
+  只想清 overlay、不换系统才用「分区刷写」页那张「重建 UBI」卡。
 - 本安装流程完全不触碰 boot/kernel/others 头部/parameter tags/GN25L95 之外的分区。
+
+## 装系统：`系统刷写` 页的两条路
+
+左栏「系统刷写」有两张卡，区别只有一个：擦不擦 UBI。
+
+| 卡 | 收什么包 | 写什么 | UBI |
+|---|---|---|---|
+| 刷临时内存系统 | 带 480 B ZTE 头的 FIT，**没有** squashfs 根（`sg350h-initramfs-zteheader.bin`，约 19.7 MiB） | 只写启动槽：原厂表 `kernel0`、ZWRT 表 `kernel1` | 一个字节都不动 |
+| 刷正式系统 | 原厂 `immortalwrt-…-squashfs-sysupgrade.bin`（tar：kernel + root），或带根的单槽包 | `ubi0` + 最后写 `kernel1` | 每次都整片重建（211 MiB，几分钟），旧 overlay 与配置不保留 |
+
+两张卡都先完整上传、逐项校验（CONTROL/BOARD、FIT、内嵌 DTB 对表、容量、ZTE 头），
+再单独确认（`/api/confirm` 带 token + 包 SHA256），**确认前不擦除任何一块**。
+
+### 为什么首次装 ZWRT 建议先走左边
+
+内存系统自己能建 UBI：它里面的 `sysupgrade` 走 `nand_do_upgrade` → `nand_attach_ubi`，
+先 `ubiattach`，失败才 `ubiformat`（唯一一次整片擦），然后 `ubimkvol -N rootfs` +
+`ubimkvol -N rootfs_data -m`，再 `ubiupdatevol` 把 squashfs 灌进 `rootfs`。
+内核首启挂载空的 `rootfs_data` 时会自己 `create_default_filesystem()` 写好 UBIFS。
+
+所以 `原厂 → ZWRT` 最短路径是：
+
+```text
+1. 系统刷写 → 刷临时内存系统（写 kernel0，原厂表下 zxboot 先起它）
+2. 重启进内存系统，用它的 sysupgrade 刷正式包（建 UBI + 写 kernel1）
+3. 再重启，进 ZWRT
+```
+
+代价是两次重启、一次人工上传；换来的是 UBI 全程由设备端 `ubiformat` 建，坏块表、
+BBT、image_seq 都由 mtd-utils 负责，bootweb 不参与判断。
+
+### 一条命令刷完：右边那张卡
+
+「刷正式系统」把上面第 1、2 步合成一次：bootweb 自己生成 UBI 流（layout 2 个 PEB +
+`rootfs` 静态卷 + 其余好块 EC 头），**不按包里的 UBI 镜像搬运**，而是从 `root` 成员的
+squashfs 现算 LEB。
+
+判定与顺序固定：
+
+1. 扫 1688 个 PEB 记坏块，`reserved_pebs` 按**好块数**算（不是总块数），`rootfs_data`
+   吃掉剩余全部 PEB——留空会命中首启 `avail>=32` 的 `ubirmvol + ubimkvol` 分支，白擦一次；
+2. 整片重建：擦掉两段里每一个好块，写 2 个 layout PEB、`rootfs` 静态卷、其余好块的
+   EC 头，全部使用同一个新 `image_seq`（`phase` = `ubi-rebuild`，211 MiB，几分钟）；
+3. 回读校验卷表里 `rootfs`/`rootfs_data` 都在，**最后**才写 `kernel1` 并回读。
+
+**已有的 UBI 一律不复用。** 不保留旧 `rootfs_data`，也不做「只换 rootfs」的就地替换。
+
+第 3 步放最后是有意的：UBI 阶段失败时 `kernel1` 还是原来那个（原厂或内存版），设备
+还能起；只有最后一步失败才会失去引导，而那时 UBI 已经是好的。
+
+### 为什么不保留 `rootfs_data`
+
+先分清三层：原厂配置在裸分区 `usercfg`/`middleware`/`wlan`/`osgi0`/`osgi1`/`plugin_data`
+（ZWRT 表下就是 `ubiconcat1`，**必然丢弃**）；`rootfs` 卷是只读根（squashfs）；
+`rootfs_data` 是 ZWRT 的 overlay（UBIFS，挂 `/overlay`）。
+
+保留 overlay 看着很划算，实际是拿一个**别的版本写出来的 upper 层**去盖新系统：
+
+- overlay 里同路径的文件会盖住新固件的文件。用户以前用 `vi` 改过 `/etc/init.d/xxx`、
+  换过 `/usr/lib/lua/...`，新固件里这些文件升级了，但运行的还是旧内容；
+- 装过的 ipk 留在 `/usr/lib`、`/usr/bin` 里，`opkg` 数据库却对不上新固件的依赖树，
+  库版本不匹配时表现为服务起不来或内核模块加载失败；
+- `/etc/config` 里的旧选项新版本可能已经不认，甚至直接拒绝启动（如 `network` 的
+  `proto` 变更）；
+- 官方 `sysupgrade` **从不整卷保留**：它先把 `rootfs_data` 重建成空卷，再按
+  `/etc/sysupgrade.conf` 与 `/lib/upgrade/keep.d` 白名单把配置文件拷回来。旧库、已删包
+  的残留、废弃选项都不会跟着走。
+
+在 bootweb 里复刻官方语义需要**读写 UBIFS**（解析索引 B-tree、处理 LZO/zstd 压缩节点、
+写回 inode），这是几千行的活，写错就是直接把用户的 overlay 写坏。所以这里只做最稳的
+一件事：**每次刷出干净的 ubi0**，`rootfs_data` 交给内核首启
+`create_default_filesystem()` 新建空卷。要保留配置，在原系统里用 `sysupgrade` 做——那是
+它本来的职责，而且它有备份校验和失败回滚。
+
+### 只清 overlay 的「重建 UBI」卡
+
+「分区刷写」页那张卡仍然保留，做的是另一件事：把两个拼接半区擦成**空 UBI**（2 个
+layout PEB + 每个好块一条 EC 头，无任何卷），等价于 `ubiformat` 的产物，用来把 ZWRT
+恢复成干净状态。它不碰 `kernel1`，也不碰 `others`/`tags`/`vid`。
+
+注意它**不等于**装系统：擦完没有 `rootfs` 卷，内核 `root=ubi0:rootfs` 打不开，必须再走
+上面任一条路把系统写进去；而且首启脚本看不到 `rootfs_data` 会再 `ubiformat` 一遍
+（多一次整片擦除）。无布局门槛——两张表指同一片 flash，`/api/ubi-reset` 与
+`/api/ubi-reset/convert` 是同一条路由的别名。
+
+**刷完重启不需要改 bootcmd。** `zxboot` 会挨个校验两个槽（`mtd1_boot.bin` 里
+`0x880420d0` 起的 `for (i=0;i<2;i++)` 循环）：kernel0 被 UBI 擦掉后 ZTE 头校验失败，
+打印 `header crc failed` → `[WARN] kernel0 is not valid, switch to kernel1`
+（`0x8804211f` / `0x8804213e`），随后用 kernel1 那份 FIT 直接 `bootm`。
+这条路径**不写 `BootImageNum`、不重启**，所以每次开机都会先试一次 kernel0 再切过去，
+大约多一次读头 + CRC 的时间。只有 `bootm` 本身返回失败时才会停在提示符
+（`failed to boot kernel`，`0x88042628`，不重试）——校验失败不在此列。
+
+### 回到原厂
+
+最稳的是把原厂整片 dump 写回去（`padbad` 或 `oob`，覆盖 0x0–0x10000000），
+它同时包含 `boot`（含 env，所以 `bootcmd` 自动回到 `zxboot`）、`kernel0` 和
+`usercfg…plugin_data`，等于一次回到出厂。写完后 bootweb 已不在 flash 里，重启即进原厂；
+需要恢复页时再重装一次。只按分区写回也可以，但别忘了 `kernel0`（0x200000，32 MiB）
+和 `parameter tags`，否则原厂照样起不来。
+
+### 关于 bootcmd
+
+默认就是 `zxboot`，**不要为了进系统去改它**。页面的「恢复系统启动命令」写回的值固定是
+`zxboot`——不拼 `mtd read kernel1 …` 的链式命令，因为 `zxboot` 自己会跟着可用槽位走，
+手写的链反而会在换镜像后过期。
+
+页面只提供一个可选项：**开机要不要先停在恢复页**。
+
+```text
+zxboot
+nand read 0x93000000 0x4300000 0x80000; bootm 0x93000000; zxboot
+```
+
+第一行是默认，不进本页；第二行开机多 5 秒等待，超时回系统。不想等就随时点
+「恢复系统启动命令」退回 `zxboot`。
+
+下拉只把结果填进文本框，还要再点「写入 bootcmd」才落盘。系统启动段固定 `zxboot`，
+页面不提供「直接读 kernel1」之类的替代写法（原因见下一节）。如果设备上现有的系统段
+是自定义命令，页面会原样保留它，只在前面加/去掉本页链，不会改写成 `zxboot`。
+
+### `zxboot` 到底做了什么（反编译结论）
+
+`zxboot` 不是「一条 `mtd read` + 一条 `bootm`」，它按 `kernel0`、`kernel1` 两槽依次做：
+
+1. `mtd read <part> <addr> <off> <size>` 读分区（格式串在 `0x88082f6b`）；
+2. 校验 ZTE 头四个 magic（`99999999 44444444 55555555 aaaaaaaa`）与头部 CRC32，失败就清该槽、试下一槽；
+3. 两槽都过一遍后，把 FIT 从 `+0x1e0` **memmove 前移到 `0x88000000`**（`0x8804213c` / `0x88042158`）；
+4. `env_set("bootargs", …)`，里面带 `kernel%d`、`rootfs%d` 等槽位相关字段（`0x880424c0`）；
+5. `bootm 0x88000000#conf@133`（格式串 `bootm 0x%x%s`，地址常量 `0x88000000`；conf 名由 VID 决定，可能是 `131/132/133/133E`，`0x88042524..0x880425e0`）。
+
+所以 `mtd read kernel1 …; bootm …` 不能当 zxboot 的替代：
+
+```text
+mtd read kernel1 0x88000000 0 0x2000000; bootm 0x88000000            ← 错，0x88000000 仍是 ZTE 头
+mtd read kernel1 0x88000000 0 0x2000000; bootm 0x880001e0#conf@133   ← 能启动，但缺第 4 步
+```
+
+`kernel1` 分区的 `0x0..0x1df` 是 ZTE 头，`0x1e0` 起才是 `d00dfeed` 的 FIT。直接
+`bootm 0x88000000` 会拿 `0x99999999` 当镜像 magic，报 `Wrong Image Format`。写成
+`+0x1e0` 虽然能启动，但绕过了第 2 步的头校验与双槽回退，也没有第 4 步的
+`setenv bootargs`，换槽或换镜像后就失效——它只是同一件事的残缺复制，没有独立用途，
+所以页面不把它做成选项。
 
 ## 首次真机 bring-up 检查单
 

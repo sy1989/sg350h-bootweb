@@ -222,10 +222,12 @@ static void state(struct server *s,int fd,int code) {
     append(&o,",\"can_whole_write\":");
     append(&o,((s->task.layout==BW_LAYOUT_SG350H||s->task.layout==BW_LAYOUT_SG350H_STOCK)&&
                (s->writer.capabilities&BW_REQUIRED)==BW_REQUIRED)?"true":"false");
-    /* Rebuilding ubi0 is only legal on a unit ALREADY running ZWRT: on the
-     * vendor table 0x200000 is kernel0 and 0x4c00000.. is the live system. */
+    /* Both SG350H tables describe the same flash and the concat halves sit at
+     * identical offsets, so the card is offered on either layout; which table
+     * is live only changes the wording. */
     append(&o,",\"can_ubi\":");
-    append(&o,(s->task.layout==BW_LAYOUT_SG350H&&
+    append(&o,((s->task.layout==BW_LAYOUT_SG350H||
+                s->task.layout==BW_LAYOUT_SG350H_STOCK)&&
                (s->writer.capabilities&BW_REQUIRED)==BW_REQUIRED)?"true":"false");
     append(&o,",\"ubi_skipped\":");number(&o,s->ubi_skipped);
     append(&o,",\"can_reboot\":");append(&o,s->task.state==BW_QUEUED||s->task.state==BW_WRITING||
@@ -732,11 +734,22 @@ static void serve_one(struct server *s,int fast) {
             reject(s,fd,error);goto close;}
         bootcmd_probe(s);
         state(s,fd,200);
-    } else if(bw_string(r.path,"/api/ubi-reset")&&r.length==0) {
-        /* Reset the ZWRT overlay: erase ubiconcat0+ubiconcat1 and lay down a
-         * fresh empty UBI. Runs after the reply (progress via /api/state). */
-        if(s->task.layout!=BW_LAYOUT_SG350H) {
-            reject(s,fd,"UBI rebuild requires a unit already running the ZWRT layout");goto close;}
+    } else if((bw_string(r.path,"/api/ubi-reset")||
+               bw_string(r.path,"/api/ubi-reset/convert"))&&r.length==0) {
+        /* Format the two ZWRT concat halves (ubiconcat0 32 MiB @0x200000 +
+         * ubiconcat1 179 MiB @0x4C00000) as an empty UBI. Runs after the reply
+         * (progress via /api/state).
+         *
+         * No layout gate: both SG350H tables describe the SAME flash, and the
+         * two halves sit at identical offsets in each (stock kernel0 is
+         * ubiconcat0, stock usercfg..plugin_data is ubiconcat1). Whether the
+         * unit is currently vendor or ZWRT is a policy question, not a
+         * safety one -- the operator picks the table and owns the outcome.
+         * This is how you go vendor -> ZWRT in one step, and how you wipe a
+         * ZWRT overlay. The plain and /convert paths are kept as aliases so
+         * an older page still works; both do exactly the same erase. */
+        if(s->task.layout!=BW_LAYOUT_SG350H&&s->task.layout!=BW_LAYOUT_SG350H_STOCK) {
+            reject(s,fd,"UBI reset targets the SG350H concat halves");goto close;}
         if((s->writer.capabilities&BW_REQUIRED)!=BW_REQUIRED) {
             reject(s,fd,"write gate is locked");goto close;}
         if(s->task.state==BW_RECEIVING||s->task.state==BW_QUEUED||
@@ -979,6 +992,12 @@ int bw_serve(struct bw_platform *p) {
                  s.task.error[j]=0;}
             } else {
                 s.ubi_skipped=skipped;s.phase="ubi-done";s.done=s.total;
+                /* ubiconcat0 page 0 now holds a UBI# EC header -- the exact
+                 * bytes the boot-time probe looks for. Adopt the ZWRT table in
+                 * place so /api/state switches the page (partitions, env gate,
+                 * bootcmd editor) without a reboot; otherwise the install
+                 * would need one more power cycle just to re-read four bytes. */
+                if(s.task.layout==BW_LAYOUT_SG350H_STOCK) s.task.layout=BW_LAYOUT_SG350H;
                 report_progress(&s,"ubi-done",s.total,s.total);
             }
         }

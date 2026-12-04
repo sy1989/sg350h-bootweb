@@ -259,10 +259,27 @@ int bw_execute(const void *v,size_t n,const char *base,uint32_t layout,const str
     /* Layout 2 is recognised (partition table, FDT gate, package validation)
      * but has no writer yet: its root is concat(ubiconcat0,ubiconcat1), which
      * needs a PEB mapper across two physical ranges separated by kernel1. */
-    if(layout==BW_LAYOUT_SG350H)
-        return bw_fail(error,"SG350H layout is validation-only; the concat UBI writer is not implemented");
-    if(layout==BW_LAYOUT_SG350H_STOCK)
+    /* SG350H whole-system install: ubi0 is split by kernel1, so the generic
+     * span loop cannot describe it. bw_sg350h_install owns the PEB mapping,
+     * reuses an existing volume table when it can, and writes kernel1 last. */
+    if(layout==BW_LAYOUT_SG350H) {
+        if(!(p->capabilities&BW_CAP_NATIVE_LAYOUT))
+            return bw_fail(error,"native layout gate is locked");
+        if(bw_validate_runtime(data,n,layout,&r,error))return -1;
+        return bw_sg350h_install(data,n,&r,p,work,work_bytes,error);
+    }
+    if(layout==BW_LAYOUT_SG350H_STOCK) {
+        /* The vendor table only accepts the RAM-image case: one kernel0 slot,
+         * no root member, ubi0 untouched. Everything else (the 14-partition
+         * restore) still has no writer. */
+        if(!(p->capabilities&BW_CAP_NATIVE_LAYOUT))
+            return bw_fail(error,"native layout gate is locked");
+        if(bw_validate_runtime(data,n,layout,&r,error))return -1;
+        if(r.count==1&&!r.root_generated&&
+           bw_string(r.writes[0].name,"kernel0"))
+            return bw_sg350h_install(data,n,&r,p,work,work_bytes,error);
         return bw_fail(error,"SG350H vendor layout is validation-only; the 14-partition restore writer is not implemented");
+    }
     if(!(p->capabilities&BW_CAP_NATIVE_LAYOUT))
         return bw_fail(error,"native layout gate is locked");
     if(bw_validate_runtime(data,n,layout,&r,error))return -1;

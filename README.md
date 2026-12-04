@@ -14,7 +14,7 @@
 | TCP 网络栈 | 实际 lwIP 代码通过内存以太网测试；设备网口 DMA 未实测 |
 | 厂商适配（SG350H） | 运行时发现 mtd/eth/RX hook + BTL 指纹门禁；只做映像范围校验，写 ABI 偏移待板级确认 |
 | 裸分区恢复 / 整片恢复 / bootcmd 编辑 / 重建 UBI / 自升级 | 已实现；用设备真实备份在本机执行器上验证，未做首次真机写入 |
-| 整包 sysupgrade 写入器 | 未实现：两套 SG350H 布局的 `bw_execute()` 一律返回 validation-only |
+| 整包 sysupgrade 写入器 | ZWRT 布局已实现：吃原厂 `…squashfs-sysupgrade.bin`（tar）或带根的 ZTE 单槽包，每次整片重建 ubi0（旧 overlay 不复用）后写 kernel1；原厂 14 分区整片还原仍未实现 |
 | 写保护 | 唯一锁定区是 BTL + U-Boot 代码 `0x0..0x180000`（BTL `0x0..0x20000`、U-Boot `0x20000..0x180000`）；其余分区（含 bootweb 自身、env、tags、vid）在写版固件中可写 |
 
 除页面显式确认的操作外，本程序不修改设备分区、不刷机、不重启。构建产物不能当作 `uboot.bin`、串口救援镜像或 Linux 内核使用。
@@ -220,10 +220,38 @@ env 是 `0x180000` 起的 512 KiB 单副本（CRC 覆盖整块、无 envver、�
 
 `POST /api/upgrade`：校验 uImage 头（magic/头 CRC/长度/load=ep=`0x93000000`/数据 CRC/type）→ 从目标地址起**紧凑写入**（坏块跳过）→ 按同样好块顺序整块回读 SHA256。默认目标是 `0x4300000`（bootcmd 默认加载的地址）；高级模式勾选框在「bootweb 与 env」页右上角，勾上才显示目标地址输入框、并打开 env 块备份与刷写；`POST /api/upgrade/<十进制地址>` 可选窗口内任意地址，未对齐自动**向上**取整到下一个 128 KiB 块首（页面地址框显示的就是实际写入值；低于下限、超出上限或不是十六进制时同样改到最近的合法值，并在括号里说明原因），下限 `0x4300000`，**上限按所选镜像动态算**（`0x4700000 − 镜像占用块数×128 KiB`），未选镜像时不显示上限；写入本身不动 bootcmd，窗口内好块不够时拒绝并提示换地址。没有暂存副本：写失败或中途断电后目标 unusable，须 TTL + tftp 恢复（见 `docs/INSTALL-SG350H.md`）。执行放在服务主循环里，浏览器断开不中断；阶段 `upgrade` → `complete` → `upgrade-done`，失败为 `upgrade-failed`。页面「升级后自动检查并补上 bootcmd」**默认勾选**：升级完成会读当前 bootcmd，链不存在就按目标地址前置、链地址不同则只替换偏移、地址相同则一个字节都不写——本浏览器**第一次真正要写时会把完整命令弹出来确认一次**（`localStorage` 记住已确认，之后直接写；取消则只记日志、env 不动），CRC 异常时一律拒写。
 
+### kernel0 引导替代方案（bootcmd 保持 `zxboot`）
+
+除默认的 `others` + 改 bootcmd 方案外，仓库另带一条**不改 env** 的打包路径。`tools/mk_sg350h_kernel0_img.py` 把 bootweb 打成 `ZTE 480B 头 + FIT`，load/entry 仍是 `0x93000000`，并同时发布 `conf@133`、`conf@00080002` 等 10 个配置名，zxboot 按板型 VID 拼出的 `#conf@...` 都能命中同一载荷。FIT 节点用 `type=firmware` + `os=u-boot`：原厂 bootm 的 `fit_image_load()` 只接受 kernel/firmware/kernel_noload，随后按 `os=u-boot` 分派到 `do_bootm_standalone()` 跳到入口。产物填满 kernel0 前 2 MiB 或 4 MiB，ZTE 头的 kernel CRC 覆盖整段填充区。
+
+```bash
+python3 tools/mk_sg350h_kernel0_img.py --reserve 2m   # out/bootweb-sg350h-kernel0-2m.img
+python3 tools/mk_sg350h_kernel0_img.py --reserve 4m   # out/bootweb-sg350h-kernel0-4m.img
+```
+
+kernel0 与 ZWRT 的 `ubiconcat0` 重叠，必须先让位。`tools/patch_sg350h_dtb_reserve.py` 原地改 `sg350h-inner.dtb`（SPI 与 NAND 两套分区、两处 concat 都改，文件大小不变）：
+
+```bash
+python3 tools/patch_sg350h_dtb_reserve.py --reserve 2m
+python3 tools/patch_sg350h_dtb_reserve.py --reserve 4m
+# 2m: ubiconcat0 = 0x400000/0x1e00000, ubi size = 0xd100000
+# 4m: ubiconcat0 = 0x600000/0x1a00000, ubi size = 0xcf00000
+```
+
+刷入 DTB 后必须重建 UBI（分区几何变了），再把镜像写到 kernel0 头部：
+
+```text
+nand erase 0x200000 <0x200000 或 0x400000>
+tftpboot 0x93000000 bootweb-sg350h-kernel0-<2m|4m>.img
+nand write 0x93000000 0x200000 <0x200000 或 0x400000>
+```
+
+`bootcmd` 保持原厂 `zxboot`，`BootImageNum` 必须为 0。当前 bootweb 在无恢复请求时只是返回；若由 zxboot 直接拉起，返回后 bootcmd 已结束，会停在 U-Boot 提示符。因此这条路径要真正可用，还需要让 bootweb 在超时后自行引导 kernel1 的 ZWRT（或把 FIT 配置改成按顺序执行 bootweb → kernel1 的 script）；本仓库当前提供的是**打包与让位工具**，不含该启动链改造。
+
 ## 已知限制
 
 1. **真机 bring-up 未做**：`gd` 是否落在 `0x9E000000..0xA0000000`、RX hook 结构扫描是否命中、`mtd_info` 的 `_erase(0x70)` / `_write_oob(0xa0)` 偏移，只能在板上首次刷写时用串口确认。
-2. **整包 sysupgrade 写入器未实现**：两套 SG350H 布局的 `bw_execute()` 仍拒绝（validation-only）；恢复走裸分区路径，不是整包。
+2. **原厂 14 分区整片还原未实现**：`sg350h-stock` 表只接受「无根的 ZTE 单槽包」（内存系统，写 kernel0）；原厂固件本身由 14 个独立分区镜像组成，这套还原格式和写入器还没有。ZWRT 布局的整包写入已经实现。
 3. **并口 NAND 写路径待真机复验**：读路径两家语义一致，但 `nand_base` 的 ECC 放置与 SPI-NAND 的片内 ECC 不同。
 4. **未接受的形状**：4 KiB 页/256 KiB 块、128 MiB SKU。
 5. 原厂 kernel0 的整机 FIT 内嵌 6 个 flat_dt，包级 DTB 提取只接受单个 flat_dt，这类 FIT 暂不能直接作包成员。
