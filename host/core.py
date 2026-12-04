@@ -33,7 +33,7 @@ class Result(C.Structure):
                 ("restore_bad", C.c_uint32),
                 ("restore_oob", C.c_uint32), ("restore_offset", C.c_uint32),
                 ("restore_truncated", C.c_uint32), ("restore_truncated_ff", C.c_uint32),
-                ("restore_pad", C.c_uint32)]
+                ("restore_pad", C.c_uint32), ("restore_range", C.c_uint32)]
 
     def report(self):
         return {"kind": "system" if self.kind == 1 else "uboot", "layout": list(LAYOUTS)[self.layout],
@@ -54,6 +54,7 @@ class Task(C.Structure):
                 ("restore", C.c_uint32), ("restore_mode", C.c_uint32),
                 ("restore_offset", C.c_uint32), ("restore_chunked", C.c_uint32),
                 ("restore_pad_tail", C.c_uint32), ("restore_layout", C.c_uint32),
+                ("restore_range", C.c_uint32),
                 ("chip_oob", C.c_uint32), ("partition", C.c_char * 16),
                 ("id", C.c_uint64),
                 ("expected", C.c_size_t), ("received", C.c_size_t), ("capacity", C.c_size_t),
@@ -117,6 +118,9 @@ class Core:
             "bw_restore_validate": ([C.c_void_p, C.c_size_t, C.c_uint32, C.c_char_p, C.c_uint32,
                                      C.c_uint32, C.c_int, C.c_int, C.c_uint32,
                                      C.POINTER(Result), C.c_void_p], C.c_int),
+            "bw_restore_validate_range": ([C.c_void_p, C.c_size_t, C.c_uint32, C.c_uint32,
+                                           C.c_uint32, C.c_int, C.c_uint32,
+                                           C.POINTER(Result), C.c_void_p], C.c_int),
             "bw_span_writable": ([C.c_uint32, C.c_uint32, C.c_uint32], C.c_int),
             "bw_protected_ranges": ([C.c_uint32, C.c_void_p, C.c_uint], C.c_uint),
             "bw_task_release": ([C.POINTER(Task)], C.c_int),

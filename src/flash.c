@@ -395,13 +395,18 @@ int bw_restore_execute(const void *data,size_t n,uint32_t layout,struct bw_resul
        r->restore_mode!=BW_RESTORE_OOB)
         return bw_fail(error,"restore mode was not resolved by validation");
     s=&r->writes[0];
-    for(i=0;i<count;i++)if(name_is(parts[i].name,s->name)) {part=&parts[i];break;}
-    if(!part||s->offset!=part->offset||s->capacity!=part->size)
-        return bw_fail(error,"restore target changed after validation");
+    /* A whole-flash range names no partition: the validated span IS the
+     * absolute target. The named-partition path still cross-checks the name
+     * and the full partition geometry before touching anything. */
+    if(!r->restore_range) {
+        for(i=0;i<count;i++)if(name_is(parts[i].name,s->name)) {part=&parts[i];break;}
+        if(!part||s->offset!=part->offset||s->capacity!=part->size)
+            return bw_fail(error,"restore target changed after validation");
+    }
     if(n!=s->length||n<BW_ERASE_SIZE)
         return bw_fail(error,"restore image length does not match the validated plan");
     absolute=r->restore_mode==BW_RESTORE_PADBAD||r->restore_mode==BW_RESTORE_OOB;
-    if(r->restore_offset%BW_ERASE_SIZE||r->restore_offset>=s->capacity)
+    if(!r->restore_range&&(r->restore_offset%BW_ERASE_SIZE||r->restore_offset>=s->capacity))
         return bw_fail(error,"restore offset does not match the validated plan");
     if(oob) {
         /* One OOB slice: the image is a whole number of erase blocks of
@@ -424,14 +429,20 @@ int bw_restore_execute(const void *data,size_t n,uint32_t layout,struct bw_resul
         span_cap=absolute?(uint32_t)(n+r->restore_pad):s->capacity;
         if(absolute&&(uint32_t)(n+r->restore_pad)%BW_ERASE_SIZE)
             return bw_fail(error,"restore image length does not match the validated plan");
-        if(span_cap>s->capacity-r->restore_offset)
+        if(r->restore_range) {
+            if((uint64_t)s->offset+span_cap>BW_FLASH_SIZE)
+                return bw_fail(error,"restore range runs past the end of flash");
+        } else if(span_cap>s->capacity-r->restore_offset)
             return bw_fail(error,"restore slice runs past the end of the partition");
     }
     /* The executor works on the SLICE, never on the whole partition: a
      * whole-flash dump restores one partition at a time and, above the upload
      * buffer, one block run at a time, so every block outside this span --
-     * including a partition's protected hole -- stays untouched. */
-    tgt=*s;tgt.offset=s->offset+r->restore_offset;tgt.capacity=span_cap;
+     * including a partition's protected hole -- stays untouched. A range
+     * restore is already absolute; it must not add restore_offset again. */
+    tgt=*s;
+    if(!r->restore_range)tgt.offset=s->offset+r->restore_offset;
+    tgt.capacity=span_cap;
     if(tgt.capacity%BW_ERASE_SIZE)return bw_fail(error,"restore slice is not erase-block sized");
     pb=tgt.capacity/BW_ERASE_SIZE;
     limit=(uint32_t)n;

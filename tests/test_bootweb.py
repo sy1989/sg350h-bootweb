@@ -1296,8 +1296,13 @@ class SourceTests(unittest.TestCase):
         code = "\n".join(line for line in source.splitlines()
                          if not line.lstrip().startswith(("*", "/*", "//")))
         self.assertNotIn("run_command", code)  # the only mention is the warning comment
-        # The F7005 buffer also holds the generated UBI; D840N keeps 24 MiB.
+        # F7005 keeps 120 MiB (package + UBI); SG350H gets 144 MiB so a whole
+        # dump with 128-byte spare fits exactly two requests; D840N keeps 24.
+        # #if, not #ifdef -- the macros are defined to 0 when absent.
+        self.assertIn("#if BW_PLATFORM_F7005", source)
+        self.assertIn("#elif BW_PLATFORM_SG350H", source)
         self.assertIn("BW_UPLOAD_BYTES (120u * 1024u * 1024u)", source)
+        self.assertIn("BW_UPLOAD_BYTES (144u * 1024u * 1024u)", source)
         self.assertIn("BW_UPLOAD_BYTES (24u * 1024u * 1024u)", source)
         self.assertIn("D4 per-boot random token", source)
         self.assertIn("p->upload_capacity = sizeof(bw_upload);", source)
@@ -2076,11 +2081,14 @@ class WholeFlashSliceTests(unittest.TestCase):
     module the page loads -- is run under node against the real partition table
     and checked for alignment, coverage and protected holes."""
 
-    def plan(self, upload_capacity=24 * 1024 * 1024, oob_bytes=64):
+    def plan(self, upload_capacity=144 * 1024 * 1024, oob_bytes=64, layout="sg350h"):
+        # Whole-flash restore is only exposed for the stock table (the page
+        # hides the whole view on ZWRT), so whole-dump tests must use the stock
+        # partition list -- not the 8-run ZWRT list.
         state = {"flash_bytes": 0x10000000, "page_bytes": 0x800, "erase_bytes": 0x20000,
                  "oob_bytes": oob_bytes,
                  "upload_capacity": upload_capacity,
-                 "partitions": Core().partitions("sg350h")}
+                 "partitions": Core().partitions(layout)}
         with tempfile.TemporaryDirectory() as tmp:
             source = Path(tmp) / "state.json"
             source.write_text(json.dumps(state), encoding="utf-8")
@@ -2112,7 +2120,7 @@ class WholeFlashSliceTests(unittest.TestCase):
         self.assertEqual(w["oobOthers"]["len"], 0x400000 // 0x800 * (0x800 + 64))
 
     def test_pad_plan_covers_every_writable_block_once(self):
-        state, out = self.plan()
+        state, out = self.plan(layout="sg350h-stock")
         self.assertEqual(out["kinds"]["pad"], {"oob": 0, "stride": 0x800})
         self.assertEqual(out["kinds"]["partition"], None)      # not a whole dump
         pad = out["pad"]
@@ -2124,7 +2132,7 @@ class WholeFlashSliceTests(unittest.TestCase):
             start = part["offset"] + q["offset"]
             self.assertEqual(q["offset"] % 0x20000, 0)
             self.assertEqual(q["len"] % 0x20000, 0)
-            self.assertLessEqual(q["len"], 16 * 1024 * 1024)
+            self.assertLessEqual(q["len"], state["upload_capacity"])
             # A whole dump: the file offset IS the flash offset.
             self.assertEqual(q["imgStart"], start)
             self.assertEqual(q["imgLen"], q["len"])
@@ -2140,7 +2148,7 @@ class WholeFlashSliceTests(unittest.TestCase):
         self.assertNotIn("env", names)          # already inside boot's writable tail
 
     def test_oob_plan_keeps_the_page_stride(self):
-        state, out = self.plan()
+        state, out = self.plan(layout="sg350h-stock")
         self.assertEqual(out["kinds"]["oob64"], {"oob": 0x40, "stride": 0x840})
         self.assertEqual(out["oob"]["total"], out["pad"]["total"] // 0x800 * 0x840)
         parts = {p["name"]: p for p in state["partitions"]}
@@ -2186,7 +2194,7 @@ class WholeFlashSliceTests(unittest.TestCase):
                          "the field kernel FIT (0x6ea800) pads to a whole block")
 
     def test_single_partition_file_uses_file_relative_offsets(self):
-        _, out = self.plan()
+        _, out = self.plan(upload_capacity=16 * 1024 * 1024)
         single = out["single"]
         self.assertEqual(single["total"], 0x2000000)          # kernel1, 32 MiB
         self.assertEqual([q["offset"] for q in single["requests"]], [0, 0x1000000])
@@ -2205,14 +2213,86 @@ class WholeFlashSliceTests(unittest.TestCase):
         self.assertEqual(fw["last"]["pad"], 0x15800)
         self.assertEqual(fw["last"]["imgLen"], 0x6ea800)
         self.assertEqual(fw["last"]["len"], 0x700000, "the tail block is padded, not skipped")
-        self.assertEqual(fw["count"], 1, "7.25 MiB fits one 16 MiB request")
+        self.assertEqual(fw["count"], 1, "7.25 MiB fits one upload-buffer request")
         self.assertTrue(all(q["mode"] == "padbad" for q in fw["requests"][:-1]),
                         "only the tail request carries padding")
+
+    def test_whole_dump_with_spare_never_exceeds_the_buffer(self):
+        """A whole dump WITH 128-byte spare is 270.41 MiB on the wire. The
+        device route is per-partition, so one request per writable run -- 8
+        here -- is the floor; the buffer cannot merge runs across partitions.
+        What the wire-sized maxBlocks guarantees is that NO request exceeds
+        the buffer: sizing by flash bytes alone would send 144 MiB of flash
+        as 153 MiB with 128-byte spare and fail on the device."""
+        cap = 144 * 1024 * 1024
+        _, out = self.plan(upload_capacity=cap, oob_bytes=128, layout="sg350h-stock")
+        plan = out["oob"]                      # the 128-byte chip in this state
+        self.assertGreater(sum(q["imgLen"] for q in plan["requests"]), 270 * 1024 * 1024)
+        self.assertLessEqual(plan["maxImg"], cap)
+        for q in plan["requests"]:
+            self.assertLessEqual(q["imgLen"], cap)
+        # Whole-flash is the STOCK table only (the page hides it on ZWRT).
+        # The largest stock run is plugin (99 MiB flash = 105 MiB with spare),
+        # which fits one request at 144 MiB.
+        biggest = [q for q in plan["requests"] if q["name"] == "plugin"]
+        self.assertEqual(len(biggest), 1)
+        self.assertLessEqual(biggest[0]["imgLen"], cap)
+
+    def test_absolute_range_plan_merges_the_writable_tail_into_two_slices(self):
+        """The /api/upload/whole route names a flash address, so a whole dump
+        is no longer split at partition boundaries. With 128-byte spare the
+        wire data is 264 MiB; at the 144 MiB buffer it is exactly TWO requests,
+        each within the buffer, covering one contiguous run from 0x200000
+        (boot/env left alone) to the end of flash."""
+        cap = 144 * 1024 * 1024
+        state, out = self.plan(upload_capacity=cap, oob_bytes=128, layout="sg350h-stock")
+        plan = out["rawOob"]
+        self.assertEqual(plan["count"], 2)
+        self.assertGreater(sum(q["imgLen"] for q in plan["requests"]), 260 * 1024 * 1024)
+        self.assertLessEqual(plan["maxImg"], cap)
+        q0, q1 = plan["requests"]
+        for q in (q0, q1):
+            self.assertLessEqual(q["imgLen"], cap)
+            self.assertEqual(q["addr"] % state["erase_bytes"], 0)
+            self.assertEqual(q["addr"] + q["len"] <= state["flash_bytes"], True)
+            self.assertEqual(q["imgStart"], q["addr"] // state["page_bytes"] * (state["page_bytes"] + 128))
+            self.assertEqual(q["mode"], "oob")
+        self.assertEqual(q0["addr"], 0x200000)
+        self.assertEqual(q1["addr"], q0["addr"] + q0["len"])
+        self.assertEqual(q1["addr"] + q1["len"], state["flash_bytes"])
+
+    def test_absolute_range_plan_without_spare_is_also_two_slices(self):
+        cap = 144 * 1024 * 1024
+        state, out = self.plan(upload_capacity=cap, oob_bytes=0, layout="sg350h-stock")
+        plan = out["rawPad"]
+        self.assertEqual(plan["count"], 2)
+        self.assertLessEqual(plan["maxImg"], cap)
+        self.assertEqual(plan["requests"][0]["addr"], 0x200000)
+        self.assertEqual(plan["requests"][-1]["addr"] + plan["requests"][-1]["len"],
+                         state["flash_bytes"])
+        # At a smaller buffer the same arithmetic produces more slices; the
+        # count always follows the device's advertised capacity, never 16 MiB.
+        _, narrow = self.plan(upload_capacity=64 * 1024 * 1024, oob_bytes=0,
+                              layout="sg350h-stock")
+        self.assertEqual(narrow["rawPad"]["count"], 4)
 
     def test_chunk_size_follows_the_advertised_buffer(self):
         _, out = self.plan(upload_capacity=4 * 1024 * 1024)
         self.assertEqual(out["pad"]["maxLen"], 4 * 1024 * 1024)
         self.assertGreater(out["pad"]["count"], out["pad"]["total"] // (8 * 1024 * 1024))
+
+    def test_largest_stock_partition_fits_one_request(self):
+        """plugin_data is 99 MiB. At 144 MiB (the device buffer) the page must
+        send it in ONE slice; the removed fixed 16 MiB cap would have split it
+        into seven. At 24 MiB it must still split, so the arithmetic follows
+        the advertised capacity in both directions."""
+        _, wide = self.plan()
+        self.assertEqual(wide["plugin"]["total"], 0x6300000)
+        self.assertEqual(wide["plugin"]["count"], 1)
+        self.assertEqual(wide["plugin"]["maxLen"], 0x6300000)
+        _, narrow = self.plan(upload_capacity=24 * 1024 * 1024)
+        self.assertGreater(narrow["plugin"]["count"], 1)
+        self.assertLessEqual(narrow["plugin"]["maxLen"], 24 * 1024 * 1024)
 
 
 class Sg350hImagePackTests(unittest.TestCase):

@@ -704,7 +704,7 @@ class SG350HRestoreServiceTests(unittest.TestCase):
         self.assertEqual(r[0]["body"]["result"]["writes"][0]["offset"], 0x180000)
         self.assertEqual(r[1]["body"]["restore"], {"partition": "env", "mode": "padbad", "skipped": 0, "bad": 0,
                                           "truncated": 0, "truncated_ff": False,
-                                          "pad": 0})
+                                          "pad": 0, "range": False, "offset": 0})
         self.assertTrue(r[1]["body"]["can_confirm"])
         self.assertEqual(r[2]["status"], 202)
         final = transport.responses[-1]
@@ -828,7 +828,7 @@ class SG350HRestoreServiceTests(unittest.TestCase):
         self.assertEqual(r[0]["body"]["restore"],
                          {"partition": "env", "mode": "padbad", "skipped": 0, "bad": 0,
                                           "truncated": 0, "truncated_ff": False,
-                                          "pad": 0})
+                                          "pad": 0, "range": False, "offset": 0x20000})
         self.assertEqual(r[1]["status"], 202)
         self.assertEqual(transport.nand.read(0x1a0000, es), image)
         self.assertEqual(transport.nand.read(0x180000, 2), b"\xff\xff")
@@ -874,6 +874,106 @@ class SG350HRestoreServiceTests(unittest.TestCase):
         self.assertIn("larger than the partition", r["body"]["error"])
         self.assertIn("OOB", r["body"]["error"])
         self.assertEqual(transport.nand.events, [])
+
+    def test_absolute_range_crosses_partition_boundaries(self):
+        """The whole-flash page posts ONE address-named slice, which may span
+        two partitions. The device writes [addr, addr+len) verbatim and reports
+        range=true with the absolute address, not a partition name."""
+        es = 0x20000
+        # kernel0 ends at 0x2200000, kernel1 starts there: this slice straddles
+        # the boundary, which the old per-partition route could never do.
+        addr = 0x21e0000
+        image = b"\x5a" * (2 * es)
+        transport = self.transport()
+        appended = []
+        # "complete" fires inside the executor while the task is still WRITING.
+        # Queue two polls from that callback so the last one sees SUCCESS.
+        transport.on_progress = lambda phase, done, total: (
+            appended.append(True) or (transport.add("GET", "/api/state"),
+                                      transport.add("GET", "/api/state"))
+            if phase == "complete" and not appended else None)
+        transport.add("POST", "/api/upload/whole/0x%x/padbad" % addr, image)
+        transport.add("GET", "/api/state")
+        transport.add("POST", "/api/confirm", "1\n" + hashlib.sha256(image).hexdigest() + "\n")
+        self.assertEqual(transport.run(), 0)
+        r = transport.responses
+        self.assertEqual(r[0]["status"], 200)
+        self.assertEqual(r[0]["body"]["result"]["writes"][0]["name"], "whole")
+        self.assertEqual(r[0]["body"]["result"]["writes"][0]["offset"], addr)
+        self.assertEqual(r[1]["body"]["restore"]["range"], True)
+        self.assertEqual(r[1]["body"]["restore"]["offset"], addr)
+        self.assertEqual(r[1]["body"]["restore"]["mode"], "padbad")
+        final = transport.responses[-1]
+        self.assertEqual(final["body"]["state"], "success")
+        self.assertEqual(transport.nand.read(addr, len(image)), image)
+        self.assertEqual([off for kind, off in transport.nand.events if kind == "erase"],
+                         [addr, addr + es])
+
+    def test_absolute_range_oob_uses_the_chip_stride(self):
+        """An OOB range is sized by (page+oob), and the spare bytes are never
+        written -- the data pages land at their absolute addresses."""
+        es, page, oob = 0x20000, 0x800, 64
+        stride = page + oob
+        addr = 0x200000
+        blocks = 2
+        image = b"".join(bytes([i & 0xff]) * page + b"\xff" * oob
+                         for i in range(blocks * (es // page)))
+        transport = self.transport()
+        transport.add("POST", "/api/upload/whole/%d/oob" % addr, image)
+        transport.add("POST", "/api/confirm", "1\n" + hashlib.sha256(image).hexdigest() + "\n")
+        self.assertEqual(transport.run(), 0)
+        r = transport.responses
+        self.assertEqual(r[0]["status"], 200)
+        self.assertEqual(r[0]["body"]["restore"]["mode"], "oob")
+        self.assertEqual(r[1]["status"], 202)
+        expected = b"".join(bytes([i & 0xff]) * page for i in range(blocks * (es // page)))
+        self.assertEqual(transport.nand.read(addr, len(expected)), expected)
+
+    def test_absolute_range_rejects_protected_and_bad_shapes(self):
+        es = 0x20000
+        image = b"\xff" * es
+        transport = self.transport()
+        transport.add("POST", "/api/upload/whole/0/padbad", image)            # protected
+        transport.add("POST", "/api/upload/whole/0x200000/skipbad", image)    # no absolute skipbad
+        transport.add("POST", "/api/upload/whole/4096/padbad", image)         # misaligned
+        transport.add("POST", "/api/upload/whole/xyz/padbad", image)          # not a number
+        transport.add("POST", "/api/upload/whole/0xff000000/padbad", image)   # past flash
+        self.assertEqual(transport.run(), 0)
+        r = transport.responses
+        self.assertEqual(len(r), 5)
+        self.assertTrue(all(x["status"] == 409 for x in r))
+        self.assertIn("protected", r[0]["body"]["error"])
+        self.assertIn("padbad or oob", r[1]["body"]["error"])
+        self.assertIn("aligned", r[2]["body"]["error"])
+        self.assertIn("invalid whole-flash address", r[3]["body"]["error"])
+        self.assertIn("inside flash", r[4]["body"]["error"])
+        self.assertEqual(transport.nand.events, [])
+
+    def test_absolute_range_pad_suffix_and_two_consecutive_slices(self):
+        """A non-block-aligned tail is accepted only with _pad, and a finished
+        range task is released so the next slice can be posted without cancel."""
+        es = 0x20000
+        image = b"\x33" * (es - 0x100)
+        digest = hashlib.sha256(image).hexdigest()
+        transport = self.transport()
+        transport.add("POST", "/api/upload/whole/0x200000/padbad", image)
+        transport.add("POST", "/api/upload/whole/0x200000/padbad_pad", image)
+        transport.add("GET", "/api/state")
+        transport.add("POST", "/api/confirm", "2\n" + digest + "\n")
+        transport.add("POST", "/api/upload/whole/0x220000/padbad", b"\x44" * es)
+        transport.add("POST", "/api/confirm", "3\n" +
+                      hashlib.sha256(b"\x44" * es).hexdigest() + "\n")
+        self.assertEqual(transport.run(), 0)
+        r = transport.responses
+        self.assertEqual(r[0]["status"], 409)
+        self.assertIn("not erase-block aligned", r[0]["body"]["error"])
+        self.assertEqual(r[1]["status"], 200)
+        self.assertEqual(r[2]["body"]["restore"]["pad"], 0x100)
+        self.assertEqual(transport.nand.read(0x200000 + es - 0x100, 0x100), b"\xff" * 0x100)
+        self.assertEqual(r[3]["status"], 202)
+        self.assertEqual(r[4]["status"], 200, "a finished range task must be released")
+        self.assertEqual(r[5]["status"], 202)
+        self.assertEqual(transport.nand.read(0x220000, es), b"\x44" * es)
 
 class SG350HEnvUbiServiceTests(unittest.TestCase):
     """bootcmd editing and the UBI reset route (the reset is also covered at

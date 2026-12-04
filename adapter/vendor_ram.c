@@ -145,10 +145,17 @@
 #define BW_ETH_DEV_MAC   0x14u
 
 #define BW_MAX_FRAME 1536u
-/* The F7005 window starts at 0x93000000, so it can hold the package plus the
- * generated UBI. D840N keeps its measured 24 MiB buffer. */
-#ifdef BW_PLATFORM_F7005
+/* The buffer starts at 0x93000000 inside the free RAM window. F7005 keeps 120
+ * MiB (package + generated UBI). SG350H gets 144 MiB: a whole 256 MiB dump
+ * WITH 128-byte spare is 270.41 MiB on the wire, so 144 MiB makes it exactly
+ * two requests. One request would need 270.41 MiB -- past the 0xA0000000 DRAM
+ * top from 0x93000000, so it is not possible. D840N keeps its measured 24 MiB.
+ * Use #if, NOT #ifdef -- the platform macros are defined to 0 when absent, so
+ * #ifdef would make every build take the F7005 branch. */
+#if BW_PLATFORM_F7005
 #define BW_UPLOAD_BYTES (120u * 1024u * 1024u)
+#elif BW_PLATFORM_SG350H
+#define BW_UPLOAD_BYTES (144u * 1024u * 1024u)
 #else
 #define BW_UPLOAD_BYTES (24u * 1024u * 1024u)
 #endif

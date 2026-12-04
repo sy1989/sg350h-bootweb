@@ -12,7 +12,9 @@ const path = require('path');
 const api = require(path.join(__dirname, '..', 'web', 'core.js'));
 const state = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
 const g = api.geom(state);
-const cap = Math.min(state.upload_capacity || 16 * 1024 * 1024, 16 * 1024 * 1024);
+// The slice size is the device's advertised upload buffer; the page no longer
+// clamps it to a fixed 16 MiB. The harness state carries the real value.
+const cap = state.upload_capacity || 16 * 1024 * 1024;
 const flash = state.flash_bytes;
 
 const kinds = {
@@ -26,11 +28,24 @@ const pad = api.plan(parts, kinds.pad, true, g, cap);
 const oobKind = kinds.oob64 || kinds.oob128;
 const oob = oobKind ? api.plan(parts, oobKind, true, g, cap) : [];
 const single = api.plan([parts.find(p => p.name === 'kernel1')], {oob: 0, stride: g.page}, false, g, cap);
+// The largest stock partition is plugin_data (0x6300000 = 99 MiB). With the
+// device's 120 MiB buffer it must fit ONE request: that is why the old fixed
+// 16 MiB slice cap was removed.
+const pluginData = {name: 'plugin_data', offset: 0x9c00000, size: 0x6300000,
+                    protected: [], writable: true};
+const plugin = api.plan([pluginData], {oob: 0, stride: g.page}, false, g, cap, 0x6300000);
 // A custom firmware that stops part-way into its last block (the field kernel
 // FIT, 0x6ea800): the page must ask for exactly the bytes that exist and mark
 // that last request "_pad" so the device is allowed to fill the block tail.
 const firmware = api.plan([parts.find(p => p.name === 'kernel1')], {oob: 0, stride: g.page},
                           false, g, cap, 0x6ea800);
+// The absolute-address route cuts the writable tail of the chip into ONE run
+// per buffer, crossing partition boundaries. 0x200000 leaves the whole boot
+// partition (U-Boot + env) alone; with a 144 MiB buffer an OOB dump is two
+// requests, not one per partition.
+const rawPad = api.wholeRawPlan(g, cap, flash, 0, 0x200000);
+const rawSpare = state.oob_bytes || 128;
+const rawOob = api.wholeRawPlan(g, cap, flash / g.page * (g.page + rawSpare), rawSpare, 0x200000);
 
 function summary(plan) {
   return {
@@ -38,6 +53,7 @@ function summary(plan) {
     total: plan.reduce((a, q) => a + q.imgLen, 0),
     data: plan.reduce((a, q) => a + q.len, 0),
     maxLen: plan.reduce((a, q) => Math.max(a, q.len), 0),
+    maxImg: plan.reduce((a, q) => Math.max(a, q.imgLen), 0),
     requests: plan,
   };
 }
@@ -84,6 +100,7 @@ const windows = {
 console.log(JSON.stringify({
   geometry: g, kinds, files, blanks, windows,
   runs: Object.fromEntries(parts.map(p => [p.name, api.writableRuns(p, g)])),
-  pad: summary(pad), oob: summary(oob), single: summary(single),
+  pad: summary(pad), oob: summary(oob), single: summary(single), plugin: summary(plugin),
+  rawPad: summary(rawPad), rawOob: summary(rawOob),
   firmware: Object.assign(summary(firmware), {last: firmware[firmware.length - 1]}),
 }));

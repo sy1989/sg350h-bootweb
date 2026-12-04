@@ -66,7 +66,12 @@
    * check. */
   function plan(parts, kind, whole, g, cap, fileBytes) {
     const es = g.erase;
-    const maxBlocks = Math.max(1, Math.floor(cap / es));
+    /* The device limits the UPLOADED bytes, not the flash bytes. In oob mode
+     * each erase block is sent as es/page * stride bytes (page + spare), so
+     * sizing by es alone would push a slice past the buffer -- e.g. 120 MiB
+     * cap with 128-byte spare sends 127.5 MiB. Size by the wire length. */
+    const wirePerBlock = kind.oob ? (es / g.page) * kind.stride : es;
+    const maxBlocks = Math.max(1, Math.floor(cap / wirePerBlock));
     const used = new Uint8Array(Math.ceil(g.flash / es)), out = [];
     for (const p of parts.slice().sort((a, b) => a.offset - b.offset)) {
       for (const r of writableRuns(p, g)) {
@@ -92,6 +97,37 @@
           i += len + pad;
         }
       }
+    }
+    return out;
+  }
+
+  /* Whole dump through the absolute-address route. Unlike plan() this does
+   * NOT split at partition boundaries: the device writes [addr, addr+len) by
+   * flash address, so the whole writable tail of the chip is ONE run cut only
+   * by the upload buffer (and the OOB wire stride). At 144 MiB that is two
+   * requests for a 270 MiB OOB dump instead of one per partition.
+   * floor is the first byte the page is willing to write: 0x200000 by default
+   * (the whole boot partition, including env, is left alone), 0x180000 only
+   * when this build unlocked U-Boot and the operator ticked "include boot". */
+  function wholeRawPlan(g, cap, fileBytes, oob, floor) {
+    const es = g.erase, stride = oob ? g.page + oob : g.page;
+    const wire = (es / g.page) * stride;
+    const maxBlocks = Math.max(1, Math.floor(cap / wire));
+    const out = [];
+    for (let abs = floor || 0; abs < g.flash; ) {
+      const blocks = Math.min(maxBlocks, (g.flash - abs) / es);
+      let len = blocks * es;
+      const imgStart = oob ? Math.floor(abs / g.page) * stride : abs;
+      let imgLen = blocks * wire, pad = 0;
+      if (!oob && fileBytes != null && fileBytes - abs < len) {
+        const left = fileBytes - abs;
+        if (left <= 0) break;
+        len = left; imgLen = left; pad = (es - len % es) % es;
+      }
+      out.push({addr: abs, len: len + pad, pad: pad, imgStart: imgStart,
+                imgLen: imgLen,
+                mode: oob ? 'oob' : (pad ? 'padbad_pad' : 'padbad')});
+      abs += len + pad;
     }
     return out;
   }
@@ -168,7 +204,8 @@
   }
 
   const api = {geom: geom, spares: spares, wholeKind: wholeKind,
-               writableRuns: writableRuns, plan: plan, fileKind: fileKind,
+               writableRuns: writableRuns, plan: plan, wholeRawPlan: wholeRawPlan,
+               fileKind: fileKind,
                blankBytes: blankBytes, windowSlice: windowSlice};
   root.BWCore = api;
   if (typeof module !== 'undefined' && module.exports) module.exports = api;

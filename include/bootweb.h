@@ -337,6 +337,12 @@ struct bw_result {
      * (pad_tail). The executor erases the whole block, programs the file bytes
      * and leaves the rest erased, so the tail reads back as this padding. */
     uint32_t restore_pad;
+    /* Whole-flash range restore (as opposed to a named partition). writes[0]
+     * already carries the ABSOLUTE flash address in offset and the byte length
+     * in capacity; restore_offset is that same address and is NOT a partition
+     * relative offset. The executor skips the partition-name lookup and works
+     * directly on [offset, offset+capacity), still gated by allowed(). */
+    uint32_t restore_range;
 };
 /* Absolute, block-aligned ranges the running image refuses to touch (BTL /
  * U-Boot code, the live bootweb window). Used by the page to decide, per
@@ -450,6 +456,21 @@ BW_API int bw_restore_validate(const void *data, size_t length, uint32_t layout,
                                uint32_t offset, int chunked, int pad_tail,
                                uint32_t chip_oob,
                                struct bw_result *, char error[BW_ERROR_SIZE]);
+/* Whole-flash range restore: the upload names an ABSOLUTE flash address and
+ * covers a contiguous byte range that may cross partition boundaries. This is
+ * the wire-efficient form of a whole dump: the page sends two large slices
+ * instead of one request per partition. address must be erase-block aligned;
+ * the range [address, address+span) is checked with bw_span_writable() so it
+ * can never touch the protected boot/env window or run past the flash.
+ * Only padbad (in-place file blocks) and oob are accepted: a compacted
+ * skipbad dump cannot be placed at absolute offsets. The resulting
+ * result->restore_range=1 tells bw_restore_execute() to skip the partition
+ * lookup and write the range directly. */
+BW_API int bw_restore_validate_range(const void *data, size_t length,
+                                     uint32_t layout, uint32_t address,
+                                     uint32_t mode, int pad_tail,
+                                     uint32_t chip_oob,
+                                     struct bw_result *, char error[BW_ERROR_SIZE]);
 /* Executes a validated restore: preflight bad bitmap over the partition, then
  * padbad writes file block i to partition offset + i. Bad blocks are skipped
  * only where the file block is entirely erased (the block was already bad when
@@ -536,6 +557,10 @@ struct bw_task {
      * ranges, so an operator may restore a stock-named partition on a ZWRT
      * unit (or the reverse); only those two ids are accepted as an override. */
     uint32_t restore_layout;
+    /* 1 = this task targets an absolute flash range (/api/upload/whole/...),
+     * validated by bw_restore_validate_range() rather than by partition name.
+     * 0 = the ordinary named-partition restore or a package upload. */
+    uint32_t restore_range;
     /* Spare bytes per page of the part in the socket, copied from the port at
      * init. An OOB upload must use this stride; 0 keeps the 64/128 probe. */
     uint32_t chip_oob;

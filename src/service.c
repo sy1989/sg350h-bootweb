@@ -197,6 +197,12 @@ static void state(struct server *s,int fd,int code) {
     append(&o,",\"can_uboot_write\":");
     append(&o,((s->task.layout==BW_LAYOUT_SG350H||s->task.layout==BW_LAYOUT_SG350H_STOCK)&&
                BW_ALLOW_UBOOT_WRITE)?"true":"false");
+    /* The absolute-address whole-flash route needs the same real write gate as
+     * a named-partition restore. The page uses it to send a whole dump as a
+     * couple of large slices instead of one request per partition. */
+    append(&o,",\"can_whole_write\":");
+    append(&o,((s->task.layout==BW_LAYOUT_SG350H||s->task.layout==BW_LAYOUT_SG350H_STOCK)&&
+               (s->writer.capabilities&BW_REQUIRED)==BW_REQUIRED)?"true":"false");
     /* Rebuilding ubi0 is only legal on a unit ALREADY running ZWRT: on the
      * vendor table 0x200000 is kernel0 and 0x4c00000.. is the live system. */
     append(&o,",\"can_ubi\":");
@@ -225,6 +231,8 @@ static void state(struct server *s,int fd,int code) {
             append(&o,",\"truncated\":");number(&o,s->task.result.restore_truncated);
             append(&o,",\"truncated_ff\":");append(&o,s->task.result.restore_truncated_ff?"true":"false");
             append(&o,",\"pad\":");number(&o,s->task.result.restore_pad);
+            append(&o,",\"range\":");append(&o,s->task.result.restore_range?"true":"false");
+            append(&o,",\"offset\":");number(&o,s->task.result.restore_offset);
             append(&o,"}");
         }
     }
@@ -518,7 +526,51 @@ static void serve_one(struct server *s,int fast) {
     if(fast||s->task.state==BW_QUEUED||s->task.state==BW_WRITING) {reject(s,fd,"task busy");goto close;}
     if(!bw_equal(r.token,s->task.token,65)) {reject(s,fd,"invalid request token");goto close;}
     if(bw_string(r.path,"/api/upload")||bw_string(r.path,"/api/upload/stock")||
-       bw_string(r.path,"/api/upload/zwrt")||prefix(r.path,"/api/upload/restore/")) {
+       bw_string(r.path,"/api/upload/zwrt")||prefix(r.path,"/api/upload/restore/")||
+       prefix(r.path,"/api/upload/whole/")) {
+        if(prefix(r.path,"/api/upload/whole/")) {
+            /* Absolute-address whole-flash slice: /whole/<hex addr>/<padbad|oob>[_pad].
+             * The address is a byte offset in flash (decimal or 0x hex), so a
+             * single request may cross partition boundaries. The validator
+             * refuses protected blocks; the executor re-checks every page. */
+            const char *a=r.path+sizeof("/api/upload/whole/")-1;
+            const char *m;char mbuf[16];uint64_t v=0;unsigned q=0,k=0;
+            int hex=0,pad_tail=0;uint32_t mode=0;
+            if(a[0]=='0'&&(a[1]=='x'||a[1]=='X')) {hex=1;q=2;}
+            for(;a[q];q++) {
+                unsigned d;
+                if(a[q]>='0'&&a[q]<='9')d=(unsigned)(a[q]-'0');
+                else if(hex&&a[q]>='a'&&a[q]<='f')d=(unsigned)(a[q]-'a'+10);
+                else if(hex&&a[q]>='A'&&a[q]<='F')d=(unsigned)(a[q]-'A'+10);
+                else break;
+                v=v*(hex?16u:10u)+d;
+                if(v>0xffffffffu)break;
+            }
+            if(a[q]!='/'||v>0xffffffffu||(uint32_t)v%BW_ERASE_SIZE) {
+                reject(s,fd,"invalid whole-flash address (128 KiB aligned, inside flash)");goto close;}
+            m=a+q+1;
+            for(;m[k]&&m[k]!='/'&&k<sizeof(mbuf)-1;k++)mbuf[k]=m[k];
+            mbuf[k]=0;
+            if(m[k]) {reject(s,fd,"invalid whole-flash path");goto close;}
+            {unsigned len=k;
+             if(len>4&&bw_equal(mbuf+len-4,"_pad",4)) {pad_tail=1;mbuf[len-4]=0;}}
+            if(bw_string(mbuf,"padbad"))mode=BW_RESTORE_PADBAD;
+            else if(bw_string(mbuf,"oob"))mode=BW_RESTORE_OOB;
+            else {reject(s,fd,"whole-flash mode must be padbad or oob");goto close;}
+            if(s->task.state==BW_RECEIVING||s->task.state==BW_QUEUED||
+               s->task.state==BW_WRITING) {
+                reject(s,fd,"another task exists; explicit cancel required");goto close;}
+            if((s->task.state==BW_SUCCESS||s->task.state==BW_FAILED)&&s->task.restore)
+                bw_task_release(&s->task);
+            s->task.restore=1;s->task.restore_range=1;s->task.restore_mode=mode;
+            s->task.restore_offset=(uint32_t)v;s->task.restore_pad_tail=(uint32_t)pad_tail;
+            s->task.restore_chunked=0;s->task.restore_layout=0;s->task.partition[0]=0;
+            {int z=receive_task(s,fd,r.length);
+             if(z==1)reject(s,fd,s->task.error);
+             if(z)goto close;
+             state(s,fd,s->task.state==BW_READY?200:409);}
+            goto close;
+        }
         if(prefix(r.path,"/api/upload/restore/")) {
             /* Raw single-partition restore (SG350H layouts): the path picks
              * the partition and optionally the mode. The JS preview picks by

@@ -154,3 +154,60 @@ int bw_restore_validate(const void *v,size_t n,uint32_t layout,const char *parti
      bw_copy(s->sha256,out->package_sha256,65);}
     return 0;
 }
+
+/* Whole-flash range: the upload names an absolute flash address, not a
+ * partition. It may cross partition boundaries -- that is the point, one
+ * contiguous request instead of one per partition. The same policy gate as a
+ * partition restore applies: block aligned, inside flash, and no overlap with
+ * the protected boot/env window (bw_span_writable). A compacted dump is
+ * refused: without a partition roster its blocks cannot be re-placed at
+ * absolute offsets. */
+int bw_restore_validate_range(const void *v,size_t n,uint32_t layout,
+                              uint32_t address,uint32_t mode,int pad_tail,
+                              uint32_t chip_oob,struct bw_result *out,
+                              char error[BW_ERROR_SIZE]) {
+    uint32_t cand[2];unsigned c,nc=0,oob=0;size_t span=0,pad=0;
+    if(!error)return -1;error[0]=0;
+    if(!v||!out)return bw_fail(error,"invalid restore request");
+    if(!bw_layout_info(layout))return bw_fail(error,"range restore requires an SG350H layout");
+    if(mode!=BW_RESTORE_PADBAD&&mode!=BW_RESTORE_OOB)
+        return bw_fail(error,"a whole-flash range supports only padbad and oob (skipbad has no absolute offsets)");
+    if(chip_oob>BW_PAGE_SIZE)return bw_fail(error,"implausible NAND spare size");
+    if(chip_oob)cand[nc++]=chip_oob;
+    else {cand[nc++]=0x40;cand[nc++]=0x80;}
+    if(address%BW_ERASE_SIZE||address>=BW_FLASH_SIZE)
+        return bw_fail(error,"range address must be erase-block aligned and inside flash");
+    if(mode==BW_RESTORE_OOB) {
+        for(c=0;c<nc;c++) {
+            size_t stride=BW_PAGE_SIZE+cand[c];
+            size_t wire=(size_t)(BW_ERASE_SIZE/BW_PAGE_SIZE)*stride;
+            if(n%wire)continue;
+            oob=cand[c];span=n/wire*BW_ERASE_SIZE;break;
+        }
+        if(!oob)return bw_fail(error,"OOB range must hold whole erase blocks of (page+spare) bytes for this chip");
+    } else {
+        if(n%BW_ERASE_SIZE) {
+            if(!pad_tail)
+                return bw_fail(error,"range image is not erase-block aligned (128 KiB); enable 0xFF padding to write it anyway");
+            pad=BW_ERASE_SIZE-n%BW_ERASE_SIZE;
+        }
+        span=n+pad;
+    }
+    if(!span)return bw_fail(error,"restore covers no whole erase block");
+    if((uint64_t)address+span>BW_FLASH_SIZE)
+        return bw_fail(error,"restore range runs past the end of flash");
+    if(!bw_span_writable(layout,address,(uint32_t)span))
+        return bw_fail(error,"restore range touches a protected or overflowing block");
+    bw_zero(out,sizeof(*out));
+    out->kind=BW_SYSTEM;out->layout=layout;out->count=1;
+    out->package_bytes=n;out->restore_mode=mode;out->restore_oob=oob;
+    out->restore_offset=address;out->restore_pad=(uint32_t)pad;
+    out->restore_range=1;
+    bw_sha256(v,n,out->package_sha256);
+    {struct bw_span *s=&out->writes[0];
+     bw_copy(s->name,"whole",6);
+     s->offset=address;s->capacity=(uint32_t)span;
+     s->data_offset=0;s->length=n;
+     bw_copy(s->sha256,out->package_sha256,65);}
+    return 0;
+}

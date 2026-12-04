@@ -88,7 +88,12 @@ zig 0.14.1 从 PyPI 的 `ziglang` 包取（wheel 内就是官方编译器）：`
 \* 「可写」指校验层不阻止。写版固件（`--vendor-write`）已通过发现式擦写路径实现这些分区的裸分区恢复、bootcmd 编辑与重建 UBI；只读版（`--vendor-ram`）只做校验与读。
 
 页面恢复时这些范围是**按分区**发布给浏览器的（`/api/state` 的 `partitions[].writable` 与
-`protected`）：整片 dump 被切成 ≤16 MiB 的片，`boot` 默认整段跳过（BTL + U-Boot 代码 + env），
+`protected`）：单个分区仍用 `/api/upload/restore/<分区名>/...`；整片写则用新增的绝对地址路由
+`/api/upload/whole/<十六进制地址>/<padbad|oob>[_pad]`，设备按 flash 地址写 `[addr, addr+len)`，
+可以跨分区边界。整片页把 0x200000..0x10000000 的连续可写区按设备上报的 `upload_capacity`
+（当前 144 MiB）切成片，切片按**上传字节数**计（含 spare），所以带 128 字节 spare 的整片 dump
+恰好 2 片，不带 spare 也是 2 片（旧协议每个分区至少一片，原厂表至少要 14 片）。
+设备端 `bw_span_writable()` 逐块核对，永不触碰 0x0..0x180000 保护区；整片页在 ZWRT 表下隐藏。
 `others` 整段 6 MiB 都可写，包括 0x4300000 处的 bootweb（页面在选文件时会检查这 4 MiB：没有内容就提示会刷掉 bootweb、
 提示到「bootweb 与 env」页重刷，并可选同时恢复 bootcmd）。只有含 BTL/U-Boot 代码区的请求在擦除前被拒绝，
 不会写一半再失败。
@@ -97,8 +102,11 @@ zig 0.14.1 从 PyPI 的 `ziglang` 包取（wheel 内就是官方编译器）：`
 解锁后仍是逐张刷写、一张卡片一次，没有勾选也没有批量恢复——批量只有「整片写」一页（按原厂表升序、失败即停）。
 进度就写在这张卡片刷写按钮下面一行，页面没有全局状态条。
 
-「整片写」是左栏独立的一页，固定按**原厂分区表**切片，与当前选中的表无关：分区按原厂 DTB 顺序列出，名称后标 mtd 编号（`whole（mtd0）` 整片视图 … `GN25L95_datas（mtd14）`），
-编号取自 `src/fdt.c:366` 的校验表，不是内部表行号；
+「整片写」是左栏独立的一页，只在原厂表下出现。整片 dump 不再按分区逐张发布：页面用
+`BWCore.wholeRawPlan()` 算出连续地址片，每片一次 `/api/upload/whole/0x.../padbad|oob` 请求
+（可跨分区边界，144 MiB 缓冲下整片恰好 2 片），任一片失败即停。分区卡片仍按原厂表列出、
+名称后标 mtd 编号（`whole（mtd0）` 整片视图 … `GN25L95_datas（mtd14）`），编号取自
+`src/fdt.c:366` 的校验表；卡片进度条显示当前写入的绝对地址落在哪张卡，顶部进度条是整片总量。
 env 是 boot 尾部子区、不单独占 mtd，也不随整片写：整块读写在「bootweb 与 env」页的「高级模式」里。
 选中 ZWRT 表时这一页不出现（它固定按原厂表切片），左栏只剩「分区刷写」「bootweb 与 env」与「自检」。默认跳过整个 boot 分区（0x0..0x200000，含 BTL、U-Boot 代码与 env）；
 「同时写入 boot 分区」勾选框仅在固件报 `can_uboot_write=true` 时可用，否则灰色禁用——勾选才把这段一起写。

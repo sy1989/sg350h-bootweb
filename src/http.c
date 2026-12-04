@@ -32,7 +32,9 @@ int bw_http_parse(const void *v,size_t n,struct bw_request *r,char error[BW_ERRO
          (b-a-1>sizeof("/api/upgrade/")-1&&
           bw_equal(p+a+1,"/api/upgrade/",sizeof("/api/upgrade/")-1))||
          (b-a-1>sizeof("/api/upload/restore/")-1&&
-          bw_equal(p+a+1,"/api/upload/restore/",sizeof("/api/upload/restore/")-1))))
+          bw_equal(p+a+1,"/api/upload/restore/",sizeof("/api/upload/restore/")-1))||
+         (b-a-1>sizeof("/api/upload/whole/")-1&&
+          bw_equal(p+a+1,"/api/upload/whole/",sizeof("/api/upload/whole/")-1))))
         return bw_fail(error,"route not allowed");
     at=e+2;
     while(at+2<n) {

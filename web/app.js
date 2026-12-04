@@ -1,5 +1,5 @@
 'use strict';
-const $=id=>document.getElementById(id);let state=null,token='',sending=false,polling=false,maxUpload=120*1024*1024;
+const $=id=>document.getElementById(id);let state=null,token='',sending=false,polling=false,maxUpload=144*1024*1024;
 const models={'skyworth_sk-d840n':'SK-D840N','zte_f7005mv3':'F7005MV3','star_sg350h':'SG350H'};
 const model=()=>state&&(state.model||models[state.board]||state.board)||'设备';
 const themeKey='bootweb-theme';
@@ -104,8 +104,10 @@ const hex=n=>'0x'+n.toString(16);
 const geom=()=>BWCore.geom(state);
 const wholeKind=size=>BWCore.wholeKind(size,geom());
 const writableRuns=p=>BWCore.writableRuns(p,geom());
-const buildPlan=(parts,kind,whole,fileBytes)=>BWCore.plan(parts,kind,whole,geom(),
-  Math.min((state&&state.upload_capacity)||16*1024*1024,16*1024*1024),fileBytes);
+/* Slice size follows the device's advertised upload buffer, not a fixed cap:
+ * at 120 MiB the largest stock partition (plugin_data, 99 MiB) fits in one
+ * request. maxUpload is refilled from /api/state on every render. */
+const buildPlan=(parts,kind,whole,fileBytes)=>BWCore.plan(parts,kind,whole,geom(),maxUpload,fileBytes);
 /* Both SG350H tables, fetched once: the left column switches between the
  * vendor 14-partition table and the ZWRT concat table without a page reload. */
 let tables=null,tableTried=false,tableId='',drawnSig='',cards=[],opened={},whole=null;
@@ -172,7 +174,7 @@ opened[p.name]=1;log('已解锁 '+p.name+'：仅本次页面会话有效');drawP
 async function cardPick(c){const f=c.file.files[0];
 if(!f){c.note.textContent='';c.note.className='pd';
  if(c.bw){c.bw.hidden=true;c.bwBlank=false;}buttons();return;}
-const k=BWCore.fileKind(f.size,c.p,geom(),Math.min((state&&state.upload_capacity)||16*1024*1024,maxUpload));c.kind=k;
+const k=BWCore.fileKind(f.size,c.p,geom(),maxUpload);c.kind=k;
 /* Follow the detected shape until the operator locks a mode by hand. */
 if(!c.modeTouched&&k.ok&&k.mode)c.mode.value=k.mode;
 c.note.textContent=f.name+' · '+(f.size/1048576).toFixed(2)+' MiB — '+k.note+(c.mode.value&&c.mode.value!==k.mode?'（手动'+c.mode.value+'）':'');c.note.className='pd '+(k.ok?'good':'bad');buttons();
@@ -510,13 +512,38 @@ if(doneState&&doneState.state!=='success')throw Error(q.name+'：'+(doneState.er
 $('uploadText').textContent=(sent/1048576).toFixed(1)+' / '+(total/1048576).toFixed(1)+' MiB · 完成';
 cardProg(card,100,'完成：写 '+(sent/1048576).toFixed(1)+' MiB');
 log('恢复结束：共写入 '+(sent/1048576).toFixed(1)+' MiB');}
+/* Whole-flash slices via the absolute-address route. The device names the
+ * target by flash address, so one request can cross partition boundaries; the
+ * per-card progress follows the address currently being written, and the
+ * header bar carries the total. */
+async function runRawPlan(plan,file){const g=geom(),total=plan.reduce((a,q)=>a+q.imgLen,0);let sent=0;
+for(let i=0;i<plan.length;i++){const q=plan[i];
+ const mode=q.mode.replace('_pad','');
+ wholeNow='整片写 '+(i+1)+'/'+plan.length+'：'+hex(q.addr);
+ cardProg(cards.find(c=>q.addr>=c.p.offset&&q.addr<c.p.offset+c.p.size),0,
+          '写入 '+hex(q.addr)+' · 分片 '+(i+1)+'/'+plan.length);
+ const v=await uploadSlice('/api/upload/whole/'+hex(q.addr)+'/'+mode+
+   (q.mode.endsWith('_pad')?'_pad':''),file.slice(q.imgStart,q.imgStart+q.imgLen),loaded=>{
+ $('up').value=100*(sent+loaded)/total;
+ $('uploadText').textContent=((sent+loaded)/1048576).toFixed(1)+' / '+(total/1048576).toFixed(1)+' MiB · 分片 '+(i+1)+'/'+plan.length;
+ const at=q.addr+Math.min(q.len,Math.floor(loaded/(q.imgLen/q.len)/g.erase)*g.erase);
+ const c=cards.find(c=>at>=c.p.offset&&at<c.p.offset+c.p.size);
+ cardProg(c,100*(sent+loaded)/total,'整片写 '+hex(at)+' · '+(at/1048576).toFixed(1)+' MiB');});
+ sent+=q.imgLen;
+ const doneState=await confirmSlice(v);
+ log('已写整片 '+hex(q.addr)+' + '+(q.len/1048576).toFixed(1)+' MiB（'+mode+'）'+
+     (q.pad?'，末尾补 '+q.pad+' 字节 0xFF':'')+
+     (doneState&&doneState.restore&&doneState.restore.skipped?'，跳过 '+doneState.restore.skipped+' 个坏块':''));
+ if(doneState&&doneState.state!=='success')throw Error('整片 '+hex(q.addr)+'：'+(doneState.error||('状态 '+doneState.state)));}
+$('uploadText').textContent=(sent/1048576).toFixed(1)+' / '+(total/1048576).toFixed(1)+' MiB · 完成';
+log('整片写结束：共写入 '+(sent/1048576).toFixed(1)+' MiB');}
 /* Per-partition cards only take their OWN file. Whole-flash dumping moved to
  * the dedicated page, so a card never borrows the dump selected over there. */
 async function restoreOne(c){const file=c.file&&c.file.files[0];
 if(file)return restoreFile(c,file);
 throw Error(c.p.name+' 没有镜像：请在该分区卡片里选择文件（整片写请到「整片写」页）');}
 async function restoreFile(c,file){const p=c.p;
-const g=geom(),cap=Math.min((state&&state.upload_capacity)||16*1024*1024,maxUpload);
+const g=geom(),cap=maxUpload;
 const k=BWCore.fileKind(file.size,p,g,cap),pick=c.mode.value,mode=pick||k.mode;
 /* A file that ends part-way into an erase block is normal for a custom
  * firmware; the tail block is erased and only the file bytes are programmed,
@@ -585,25 +612,25 @@ return src.filter(p=>p.name!=='env').map(p=>{
 async function restoreWholeAll(){const file=$('rfile').files[0];
 if(!wholeVisible())return log('整片写只适用于 SG350H');
 if(!file||!whole)return log('请先选择整片备份文件');
-const list=wholeSliceParts();
-const withUboot=!!(state&&state.can_uboot_write)&&$('includeUboot').checked;
-const prefix='stock/';
-const blank=(await bootwebScan(file,BOOTWEB_AT,whole.oob?whole.stride:geom().page))==='blank';
+if(state&&state.can_whole_write===false)return log('此设备未开放整片绝对地址写入');
+const g=geom(),withUboot=!!(state&&state.can_uboot_write)&&$('includeUboot').checked;
+/* The device route writes by ABSOLUTE address, so the dump is one contiguous
+ * run cut only by the buffer -- not one request per partition. The default
+ * floor leaves the whole boot partition (U-Boot + env) alone; only an unlocked
+ * build with the tick actually rewrites 0x180000..0x200000. */
+const floor=withUboot?0x180000:0x200000;
+const plan=BWCore.wholeRawPlan(g,maxUpload,file.size,whole.oob?whole.oob:0,floor);
+if(!plan.length)return log('整片文件没有可写区间');
+const blank=(await bootwebScan(file,BOOTWEB_AT,whole.oob?whole.stride:g.page))==='blank';
 $('wbwLine').hidden=!blank;
 const want=blank&&$('wbw').checked;
-if(!confirm('一键刷写整片：按原厂表写回 '+list.length+' 个分区，boot 分区（0x0–0x200000：BTL + U-Boot + env）'+(withUboot?'一并写入（已勾选解锁）':'除外，env 不写')+'。会覆盖 kernel0/kernel1/usercfg…plugin、parameter tags 与 VID 校准块（每机不同）。'+
+if(!confirm('一键刷写整片：按绝对地址从 '+hex(floor)+' 写起，共 '+plan.length+' 片（每片最多 '+(maxUpload/1048576).toFixed(0)+' MiB，带 OOB 时按线上字节计）。'+
+ (withUboot?'包含 U-Boot 与 env（已勾选解锁）':'boot 分区（0x0–0x200000：BTL + U-Boot + env）除外，env 不写')+'。会覆盖 kernel0/kernel1/usercfg…plugin、parameter tags 与 VID 校准块（每机不同）。'+
  (blank?'\n\n备份里 bootweb 窗口是空的：写完 bootweb 就没了，重启回不到本页——结束后到「bootweb 与 env」页重刷。'+(want?'\n已勾选同时恢复 bootcmd。':'\n未勾选：若 bootcmd 指向 0x4300000，重启前必须先重刷 bootweb。'):'')+
- '\n\n任一分区失败即停止，不回滚。确认继续？'))return;
+ '\n\n任一片失败即停止，不回滚。确认继续？'))return;
 sending=true;buttons();
-try{let done=0;
-for(let i=0;i<list.length;i++){const p=list[i],c=cards.find(x=>x.p.name===p.name);
- wholeNow='整片写 '+(i+1)+'/'+list.length+'：'+p.name;buttons();
- const plan=buildPlan([p],whole,true,file.size);
- if(!plan.length){log(p.name+'：没有可写分片，跳过');cardProg(c,0,'跳过：无可写分片');continue;}
- cardProg(c,0,'等待写入');
- await runPlan(plan,file,prefix,c);
- done++;log('已完成 '+p.name+'（'+(i+1)+'/'+list.length+'）');}
- log('整片写结束：'+done+'/'+list.length+' 个分区。'+(blank?'bootweb 已不在，重启前到「bootweb 与 env」页重刷。':''));
+try{await runRawPlan(plan,file);
+ log('整片写结束：'+plan.length+' 片。'+(blank?'bootweb 已不在，重启前到「bootweb 与 env」页重刷。':''));
  if(want)await restoreBootcmd();}
 catch(e){log('整片写停止：'+e.message+'（已完成的保持，未开始的未动）');}
 wholeNow='';sending=false;buttons();refresh();}
