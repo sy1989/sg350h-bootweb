@@ -409,7 +409,7 @@ bootweb 与固件包都不写它。
 | 卡 | 收什么包 | 写什么 | UBI |
 |---|---|---|---|
 | 刷临时内存系统 | 带 480 B ZTE 头的 FIT，**没有** squashfs 根（`sg350h-initramfs-zteheader.bin`，约 19.7 MiB） | 只写启动槽：原厂表 `kernel0`、ZWRT 表 `kernel1` | 一个字节都不动 |
-| 刷正式系统 | 原厂 `immortalwrt-…-squashfs-sysupgrade.bin`（tar：kernel + root），或带根的单槽包 | `ubi0` + 最后写 `kernel1` | 每次都整片重建（211 MiB，几分钟），旧 overlay 与配置不保留 |
+| 刷正式系统 | 原厂 `immortalwrt-…-squashfs-sysupgrade.bin`（tar：kernel + root），或带根的单槽包 | `ubi0` + 最后写 `kernel1` | 每次都整片重建（211 MiB，十几到几十秒），旧 overlay 与配置不保留 |
 
 两张卡都先完整上传、逐项校验（CONTROL/BOARD、FIT、内嵌 DTB 对表、容量、ZTE 头），
 再单独确认（`/api/confirm` 带 token + 包 SHA256），**确认前不擦除任何一块**。
@@ -443,7 +443,7 @@ squashfs 现算 LEB。
 1. 扫 1688 个 PEB 记坏块，`reserved_pebs` 按**好块数**算（不是总块数），`rootfs_data`
    吃掉剩余全部 PEB——留空会命中首启 `avail>=32` 的 `ubirmvol + ubimkvol` 分支，白擦一次；
 2. 整片重建：擦掉两段里每一个好块，写 2 个 layout PEB、`rootfs` 静态卷、其余好块的
-   EC 头，全部使用同一个新 `image_seq`（`phase` = `ubi-rebuild`，211 MiB，几分钟）；
+   EC 头，全部使用同一个新 `image_seq`（`phase` = `ubi-rebuild`，211 MiB，十几到几十秒）；
 3. 回读校验卷表里 `rootfs`/`rootfs_data` 都在，**最后**才写 `kernel1` 并回读。
 
 **已有的 UBI 一律不复用。** 不保留旧 `rootfs_data`，也不做「只换 rootfs」的就地替换。
@@ -474,6 +474,22 @@ squashfs 现算 LEB。
 一件事：**每次刷出干净的 ubi0**，`rootfs_data` 交给内核首启
 `create_default_filesystem()` 新建空卷。要保留配置，在原系统里用 `sysupgrade` 做——那是
 它本来的职责，而且它有备份校验和失败回滚。
+
+### 擦除量和 ZWRT 官方升级的差别
+
+| 场景 | ZWRT 官方 | bootweb |
+|---|---|---|
+| 原厂 → ZWRT 首次 | `nand_attach_ubi` attach 失败 → `ubiformat` **整片 211 MiB** | 整片 211 MiB（一样） |
+| ZWRT → 新 ZWRT | `ubirmvol` + `ubimkvol` + `ubiupdatevol`，只擦 `rootfs` 卷约 **96 个 PEB（11.6 MB）** | 整片 211 MiB（多） |
+| 只清 overlay | `factoryreset` 删文件，不擦 PEB | 「重建 UBI」卡整片 211 MiB（多） |
+
+官方能省，是因为它已经有健康 UBI，走 `ubirmvol`/`ubimkvol` 让内核重新分配 LEB；bootweb
+在裸 flash 上只有擦/写两个原语，没有卷管理，也不该去猜旧 overlay 的 PEB 能不能安全复用。
+所以「原厂转 ZWRT」这个主场景双方成本相同，只有「已经是 ZWRT 再重刷」时官方更快——那种
+情况本来就该进系统用 `sysupgrade`，不需要动 bootweb。
+
+时间上不要被 211 MiB 吓到：TC58BVG1S3HTA00 是 SLC、128 KiB 块，`tBERS` 约 2 ms、
+`tPROG` 约 300 µs，1688 块擦除加写 EC 头是**十几到几十秒**量级，不是几分钟。
 
 ### 只清 overlay 的「重建 UBI」卡
 
