@@ -368,7 +368,7 @@ enum bw_caps {
     BW_CAP_BOOT_CONTAINER = 1u << 4,
     BW_CAP_NATIVE_LAYOUT = 1u << 5,
     /* D5: this phase installs kernel+dtb only. Root stays closed even when the
-     * write build opens the RAM/ECC/backup gates. */
+     * device build opens the RAM/ECC/backup gates. */
     BW_CAP_ROOT_WRITE = 1u << 7,
     /* Rewrite the 128 KiB U-Boot env at 0x180000 when its CRC/envver is broken.
      * Kept separate from bw_execute: that path audits 0x180000 as immutable. */

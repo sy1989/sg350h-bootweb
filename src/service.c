@@ -205,7 +205,7 @@ static void state(struct server *s,int fd,int code) {
     append(&o,",\"max_squashfs_package\":");number(&o,(uint32_t)s->p->upload_capacity);
     append(&o,",\"can_confirm\":");append(&o,enabled(s)?"true":"false");
     /* Self-upgrade needs a REAL write path (capabilities carry BW_REQUIRED
-     * only on --vendor-write builds) and the SG350H window. */
+     * only when the attach published write callbacks) and the SG350H window. */
     append(&o,",\"can_upgrade\":");
     append(&o,(s->task.layout==BW_LAYOUT_SG350H||s->task.layout==BW_LAYOUT_SG350H_STOCK)&&
               (s->writer.capabilities&BW_REQUIRED)==BW_REQUIRED?"true":"false");

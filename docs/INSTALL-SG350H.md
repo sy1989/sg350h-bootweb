@@ -15,17 +15,16 @@ bootweb 的 SG350H 镜像落在 **others 分区空闲尾部 0x4300000..0x4700000
 ```
 # Windows（zig 已解到 .build/toolchain/）
 python tools/build.py --zig .build/toolchain/zig-x86_64-windows-0.14.1/zig.exe \
-    --sg350h --vendor-write
+    --sg350h --vendor-ram
 python tools/mk_sg350h_img.py            # -> out/bootweb-sg350h.img
 
 # WSL / Linux（同一份产物，sha256 必须一致）
-python3 tools/build.py --sg350h --vendor-write --zig ~/zig0141/zig
+python3 tools/build.py --sg350h --vendor-ram --zig ~/zig0141/zig
 python3 tools/mk_sg350h_img.py
 ```
 
-镜像只有写版这一种。只读构建（`--vendor-ram`）没有擦写回调，装到设备上不能恢复分区、
-不能改 bootcmd、也不能自升级，所以不再打包；它只作为本机只读探针，或给
-`tools/sg350h-kexec/` 塞 initramfs 时显式 `--bin .build/bootweb-ram-sg350h.bin` 使用。
+只有这一种构建和一个镜像：擦写回调始终编译进去，能不能写由保护区、写窗口和运行时指纹
+门禁决定，不由编译开关决定。产物是 `.build/bootweb-sg350h.bin`，没有只读版。
 
 zig 0.14.1 从 PyPI 的 `ziglang` 包取（wheel 内就是官方编译器）：`ziglang-0.14.1-py3-none-win_amd64.whl`
 解压后是 `zig.exe` + `lib/`，`lib/` 必须放在 `zig.exe` 同级目录，否则报
@@ -43,8 +42,8 @@ zig 0.14.1 从 PyPI 的 `ziglang` 包取（wheel 内就是官方编译器）：`
   卡片按所选表列出每个分区的信息、镜像、模式与刷写按钮）；受保护的 boot/others/tags/vid
   默认灰显，点卡片确认危险提示后才解锁。跨表恢复的 URL 带表名：
   `/api/upload/restore/<stock|zwrt>/<分区>/<模式>[/<偏移>]`。
-- **所有写入 fail-closed**：镜像由 `--vendor-write` 构建，擦写回调才存在；没有打开的
-  档位或区间一律拒绝，erase/write 返回 -1。保护区策略见下。
+- **所有写入 fail-closed**：没有打开的档位、区间或未通过门禁时一律拒绝，erase/write
+  返回 -1。保护区策略见下。
 
 ## 两种 NAND 载体（SPI-NAND / 并行 NAND）
 
@@ -92,7 +91,7 @@ zig 0.14.1 从 PyPI 的 `ziglang` 包取（wheel 内就是官方编译器）：`
 | bootweb 自身窗口 | 0x4300000..0x4700000 | 可写* | 服务从 RAM 运行；覆盖后重启就回不到本页，需重刷 |
 | 其余分区 | — | 可写* | kernel0/kernel1/osgi/usercfg/… |
 
-\* 「可写」指校验层不阻止。写版固件（`--vendor-write`）已通过发现式擦写路径实现这些分区的裸分区恢复、bootcmd 编辑、重建 UBI 与整包系统写入（`系统刷写` 页）；只读版（`--vendor-ram`）只做校验与读。
+\* 「可写」指校验层不阻止。设备构建（`--vendor-ram`）通过发现式擦写路径实现这些分区的裸分区恢复、bootcmd 编辑、重建 UBI 与整包系统写入（`系统刷写` 页）；未适配构建只做校验与读。
 
 页面恢复时这些范围是**按分区**发布给浏览器的（`/api/state` 的 `partitions[].writable` 与
 `protected`）：单个分区仍用 `/api/upload/restore/<分区名>/...`；整片写则用新增的绝对地址路由
@@ -105,8 +104,13 @@ zig 0.14.1 从 PyPI 的 `ziglang` 包取（wheel 内就是官方编译器）：`
 提示到「bootweb 与 env」页重刷，并可选同时恢复 bootcmd）。只有含 BTL/U-Boot 代码区的请求在擦除前被拒绝，
 不会写一半再失败。
 
+镜像覆盖到受保护区时（例如 `code` 档恢复 2 MiB 的 `boot` 整分区备份），页面先列出要跳过的区间
+（`0x0-0x20000`）并说明「不擦不写、保持设备原样」，确认后才从保护区之后切请求：BTL 留设备的，
+U-Boot 主体与 env 取镜像里的。设备端对任何包含保护块的请求整段拒绝，且是在第一次擦除之前。
+
 每张分区卡片带 mtd 编号：灰显分区的「解锁」只解除界面门闩（点击卡片本身，不再有全局「一键解锁」），
 解锁后仍是逐张刷写、一张卡片一次，没有勾选也没有批量恢复——批量只有「整片写」一页（按原厂表升序、失败即停）。
+解锁只放行该档实际开放的块：默认档的 boot 分区仍只有 env 可写，`code` 档多出 `0x20000..0x180000`，`all` 档整段可写。
 进度就写在这张卡片刷写按钮下面一行，页面没有全局状态条。
 
 「整片写」是左栏独立的一页，只在原厂表下出现。整片 dump 不再按分区逐张发布：页面用
@@ -116,7 +120,8 @@ zig 0.14.1 从 PyPI 的 `ziglang` 包取（wheel 内就是官方编译器）：`
 `src/fdt.c:366` 的校验表；卡片进度条显示当前写入的绝对地址落在哪张卡，顶部进度条是整片总量。
 env 是 boot 尾部子区、不单独占 mtd，也不随整片写：整块读写在「bootweb 与 env」页的「高级模式」里。
 选中 ZWRT 表时这一页不出现（它固定按原厂表切片），左栏剩「分区刷写」「系统刷写」「bootweb 与 env」与「自检」。默认跳过整个 boot 分区（0x0..0x200000，含 BTL、U-Boot 代码与 env）；
-「同时写入 boot 分区」勾选框仅在固件报 `can_uboot_write=true` 时可用，否则灰色禁用——勾选才把这段一起写。
+「同时写入 boot 分区」勾选框仅在固件报 `can_uboot_write=true` 时可用，否则灰色禁用。勾选后的起点按档位取：
+`code` 档从 0x20000 开始（BTL 那 128 KiB 不写），`all` 档从 0x0 开始。
 
 需要写 `0x0..0x180000` 的人自行编译，三档只能选一档，默认（不加参数）是锁死档，也是唯一随仓库发布的：
 
@@ -127,15 +132,15 @@ env 是 boot 尾部子区、不单独占 mtd，也不随整片写：整块读写
 | 整段全开 | `--allow-uboot-write all` | 2 | 无 |
 
 ```
-python tools/build.py --zig <zig> --sg350h --vendor-write --allow-uboot-write code
-python tools/build.py --zig <zig> --sg350h --vendor-write --allow-uboot-write all
+python tools/build.py --zig <zig> --sg350h --vendor-ram --allow-uboot-write code
+python tools/build.py --zig <zig> --sg350h --vendor-ram --allow-uboot-write all
 ```
 
-必须带 `--vendor-write`（只读版没有擦写回调，解锁也不会有任何效果，构建会直接报错）。产物是
-`bootweb-write-sg350h-ubootcode.bin` / `bootweb-write-sg350h-ubootwrite.bin`，还要自己包成 uImage：
+两档都是在 `--vendor-ram` 设备构建上加解锁参数。产物是
+`bootweb-sg350h-ubootcode.bin` / `bootweb-sg350h-ubootwrite.bin`，还要自己包成 uImage：
 
 ```
-python tools/mk_sg350h_img.py --bin .build/bootweb-write-sg350h-ubootcode.bin \
+python tools/mk_sg350h_img.py --bin .build/bootweb-sg350h-ubootcode.bin \
     --out out/bootweb-sg350h-ubootcode.img
 ```
 指纹门禁只校验 `0x0..0x20000`：`code` 档改的是这个窗口之外的 U-Boot 主体，写完仍能进页面；
@@ -641,12 +646,12 @@ mtd read kernel1 0x88000000 0 0x2000000; bootm 0x880001e0#conf@133   ← 能启�
 
 | 镜像 | 构建 | 写窗口 | 用途 |
 |---|---|---|---|
-| `out/bootweb-sg350h.img` | `tools/build.py --zig ... --sg350h --vendor-write` | bootweb 窗口 + 裸分区恢复（受保护表限制） | 安装与网页自升级都用它 |
+| `out/bootweb-sg350h.img` | `tools/build.py --zig ... --sg350h --vendor-ram` | bootweb 窗口 + 裸分区恢复（受保护表限制） | 安装与网页自升级都用它 |
 
 写 U-Boot 区的那两档另行打包，产物名带档位（`bootweb-sg350h-ubootcode.img` /
 `bootweb-sg350h-ubootwrite.img`），见上文「三档」。
 
-`--vendor-write` 打开擦/写回调后，SG350H 有两条独立的写路径：**自升级**只碰 0x4300000..0x4700000；**裸分区恢复**（`/api/upload/restore/...`）按分区写，只被 `allowed()` 挡在 BTL/U-Boot 代码区（0x0..0x180000）之外。整包 `bw_execute()` 对两种 SG350H 布局仍然一律拒绝。擦/写入口来自运行时发现的 `mtd->_erase`(0x70)/`_write_oob`(0xa0)，指针只做了映像范围校验——**首次自升级请接好串口并备好 tftp**，写 ABI 偏移不符会让目标写坏，恢复只能靠 TTL + tftp。
+擦/写回调始终存在，SG350H 有两条独立的写路径：**自升级**只碰 0x4300000..0x4700000；**裸分区恢复**（`/api/upload/restore/...`）按分区写，只被 `allowed()` 挡在 BTL/U-Boot 代码区（0x0..0x180000）之外。整包 `bw_execute()` 对两种 SG350H 布局仍然一律拒绝。擦/写入口来自运行时发现的 `mtd->_erase`(0x70)/`_write_oob`(0xa0)，指针只做了映像范围校验——**首次自升级请接好串口并备好 tftp**，写 ABI 偏移不符会让目标写坏，恢复只能靠 TTL + tftp。
 
 自升级流程（POST /api/upgrade，网页「bootweb 自升级」控件）：
 

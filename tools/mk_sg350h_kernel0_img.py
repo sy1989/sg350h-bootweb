@@ -193,7 +193,7 @@ def make_fit(payload, timestamp, load, entry):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--bin", default=os.path.join(ROOT, ".build", "bootweb-ram-sg350h.bin"),
+    ap.add_argument("--bin", default=os.path.join(ROOT, ".build", "bootweb-sg350h.bin"),
                     help="raw bootweb binary, or an existing legacy uImage")
     ap.add_argument("--out", default=None)
     ap.add_argument("--reserve", type=parse_reserve, default=0x200000,

@@ -31,8 +31,8 @@ DEFAULT_TS = 1796086139  # build epoch of the reference image
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--bin", default=os.path.join(ROOT, ".build", "bootweb-write-f7005.bin"))
-    ap.add_argument("--elf", default=os.path.join(ROOT, ".build", "bootweb-write-f7005.elf"))
+    ap.add_argument("--bin", default=os.path.join(ROOT, ".build", "bootweb-f7005.bin"))
+    ap.add_argument("--elf", default=os.path.join(ROOT, ".build", "bootweb-f7005.elf"))
     ap.add_argument("--out", default=os.path.join(ROOT, "out", "bootweb-f7005-ubi.img"))
     ap.add_argument("--load", type=lambda s: int(s, 0), default=LOAD_ADDR)
     ap.add_argument("--entry", type=lambda s: int(s, 0), default=None)

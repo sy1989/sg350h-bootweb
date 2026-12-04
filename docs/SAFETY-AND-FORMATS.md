@@ -20,7 +20,7 @@
 
 以上是 D840N 的重建布局。**SG350H 两套分区表**（`sg350h` ZWRT / `sg350h-stock` 原厂）的 boot 分区是 `0x0..0x200000`：`0x0..0x180000` 是 BTL 与 `u-boot.bin`，`0x180000..0x200000` 的 512 KiB 是 env，可由 bootcmd 编辑器写入（只改一个变量），见本文件最后一节。
 
-`0x0..0x180000` 的保护由编译期 `BW_UBOOT_WRITE_MODE` 决定，只有三个合法值：`0` 锁死 `0x0..0x180000`（**默认，仓库只产出这一档**）、`1` 只锁 BTL 擦除块 `0x0..0x20000`（`--allow-uboot-write code`）、`2` 全开（`--allow-uboot-write all`）。同一个值同时决定 `src/flash.c` 的 `protected_regions()`、`adapter/vendor_ram.c` 的写窗口和 `/api/state` 的 `can_uboot_write` / `uboot_write_mode`，不会出现「校验放行、擦除却 -1」的半解锁状态。解锁档仍需 `--vendor-write`，只读构建带这个参数会直接编译报错。指纹窗口始终是 `0x0..0x20000`：`code` 档改的是它之外的 U-Boot 主体，写完门禁仍过；`all` 档写坏或改写 BTL 后本镜像会被门禁拒绝，只能 TTL 重刷。
+`0x0..0x180000` 的保护由编译期 `BW_UBOOT_WRITE_MODE` 决定，只有三个合法值：`0` 锁死 `0x0..0x180000`（**默认，仓库只产出这一档**）、`1` 只锁 BTL 擦除块 `0x0..0x20000`（`--allow-uboot-write code`）、`2` 全开（`--allow-uboot-write all`）。同一个值同时决定 `src/flash.c` 的 `protected_regions()`、`adapter/vendor_ram.c` 的写窗口和 `/api/state` 的 `can_uboot_write` / `uboot_write_mode`，不会出现「校验放行、擦除却 -1」的半解锁状态。解锁档仍需 `--vendor-ram` 选中设备构建；没有 attach 的构建里这段代码根本不存在，`tools/build.py` 会直接报错。指纹窗口始终是 `0x0..0x20000`：`code` 档改的是它之外的 U-Boot 主体，写完门禁仍过；`all` 档写坏或改写 BTL 后本镜像会被门禁拒绝，只能 TTL 重刷。
 
 后备完整镜像（包括 FIT 封装与 DTB）必须不超过 `0x3C0000`，即 3.75 MiB，另留两个擦除块。`check_recovery_size.py` 只检查体积，不验证它是否真能启动，更不会划分分区。
 

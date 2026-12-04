@@ -4,13 +4,12 @@
 The SG350H install procedure (docs/INSTALL-SG350H.md) loads bootweb with
 `nand read 0x93000000 0x4300000 <len>` and `bootm 0x93000000 serve`, so the
 uImage load address must be 0x93000000. The entry point comes from the ELF
-header produced by tools/build.py --sg350h --vendor-write.
+header produced by tools/build.py --sg350h --vendor-ram.
 
-The default payload is the write build because an image without erase/write
-callbacks can only look at the device: it cannot restore a partition, edit
-bootcmd or upgrade itself, so shipping a read-only image has no use. Build the
-read-only flavour only when packing it into something else (the kexec
-initramfs); pass --bin/--elf explicitly in that case.
+The payload is the one device build (.build/bootweb-sg350h.bin): erase/write
+callbacks are always compiled in, because an image that cannot write cannot
+restore a partition, edit bootcmd or upgrade itself. Point --bin/--elf at
+another binary only when packing something else (e.g. an initramfs copy).
 
 The image is written to the free tail of "others" (0x4300000..0x4700000, a
 4 MiB window that the vendor never touches), so the practical size ceiling is
@@ -42,8 +41,8 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--bin", default=os.path.join(ROOT, ".build", "bootweb-write-sg350h.bin"))
-    ap.add_argument("--elf", default=os.path.join(ROOT, ".build", "bootweb-write-sg350h.elf"))
+    ap.add_argument("--bin", default=os.path.join(ROOT, ".build", "bootweb-sg350h.bin"))
+    ap.add_argument("--elf", default=os.path.join(ROOT, ".build", "bootweb-sg350h.elf"))
     ap.add_argument("--out", default=os.path.join(ROOT, "out", "bootweb-sg350h.img"))
     ap.add_argument("--load", type=lambda s: int(s, 0), default=LOAD_ADDR)
     ap.add_argument("--entry", type=lambda s: int(s, 0), default=None)

@@ -19,7 +19,7 @@ SOURCES = [ROOT / "src" / (name + ".c") for name in
 # booted by the V13 layer2 bootcmd, so the release RAM/write attach verifies
 # against the V13 stage2 fingerprint (0x20000..0x180000 of uboot-layer2.bin,
 # identical to BW_BASE_V13; the V11-era measurement 16e789a3… is retired with
-# the old 0x1e0000 bootweb tail). Used ONLY by --vendor-ram/--vendor-write;
+# the old 0x1e0000 bootweb tail). Used ONLY by --vendor-ram;
 # test builds override with -DBW_TEST_BASE*/-DBW_TEST_BASE_V13.
 INSTALLED_STAGE2 = "0909b96af91909eda0b005cc7bf89712bb60ff9dc38ecb1b0af9b9d801ed6ab7"
 
@@ -46,12 +46,12 @@ def main():
     parser.add_argument("--lwip-dir", type=Path, default=ROOT / ".build/deps/lwip-2.2.0/src",
                         help="pinned BSD lwIP source tree only; no foreign board drivers are used")
     parser.add_argument("--vendor-ram", action="store_true",
-                        help="link the gate-locked read-only attach (BW_VENDOR_RAM_ENABLE=1); "
-                             "default stays the unconditional hard stop")
-    parser.add_argument("--vendor-write", action="store_true",
-                        help="ALSO enable the measured erase/page-write/reset callbacks "
-                             "(BW_VENDOR_WRITE_ENABLE=1; implies --vendor-ram; F7005 root+kernel, "
-                             "D840N root+dtb+kernel+env)")
+                        help="link the real device attach (BW_VENDOR_RAM_ENABLE=1): runtime "
+                             "discovery of mtd/eth/RX plus the measured erase/page-write/reset "
+                             "callbacks (BW_VENDOR_WRITE_ENABLE=1). There is no read-only "
+                             "flavour: writes are always compiled in and stay fail-closed inside "
+                             "the protected regions, the write floor and the runtime probe. "
+                             "Without this flag the build is the unconditional hard stop")
     parser.add_argument("--f7005", action="store_true",
                         help="select the F7005MV3 (layout 1) platform adapter: base window "
                              "0x0..0x20000, kernel/ubi write windows, bootweb in the others "
@@ -74,8 +74,7 @@ def main():
                              "0x20000..0x180000 and keeps the BTL erase block 0x0..0x20000 "
                              "protected, so a bad write is still TTL-recoverable; 'all' (or the "
                              "bare flag) = 2 opens the whole region. The default build is locked "
-                             "(mode 0) and is the only flavour built without this flag; both "
-                             "unlocked flavours need --vendor-write and are opt-in only")
+                             "(mode 0) and is the only flavour built without this flag")
     parser.add_argument("--ip", default="192.168.1.2", metavar="A.B.C.D",
                         help="recovery service IPv4 (default 192.168.1.2). Deliberately outside "
                              "the vendor U-Boot subnet so a laptop can keep both addresses")
@@ -91,15 +90,13 @@ def main():
                              "only an already-erased block "
                              "(BW_F7005_WRITE_TEST=1; requires --vendor-ram --f7005)")
     args = parser.parse_args()
-    if args.vendor_write:
-        args.vendor_ram = True
     if args.f7005_write_test and not (args.vendor_ram and (args.f7005 or args.f7005_base)):
         parser.error("--f7005-write-test requires --vendor-ram --f7005")
     if args.allow_uboot_write and not args.sg350h:
         parser.error("--allow-uboot-write only applies to --sg350h")
-    if args.allow_uboot_write and not args.vendor_write:
-        parser.error("--allow-uboot-write needs --vendor-write: the RAM build has no write "
-                     "callbacks, so an unlocked region there would be dead code")
+    if args.allow_uboot_write and not args.vendor_ram:
+        parser.error("--allow-uboot-write needs --vendor-ram: the flag selects the only "
+                     "device build, and without an attach an unlocked region would be dead code")
     uboot_mode = 0 if not args.allow_uboot_write else (1 if args.allow_uboot_write == "code" else 2)
     zig = args.zig.resolve()
     if not zig.is_file():
@@ -181,7 +178,12 @@ def main():
         # no adapter/DTB probe exists for it yet.
         platform = ["-DBW_PLATFORM_SG350H=1"] if args.sg350h else []
         if args.vendor_ram:
+            # One device build: the measured write callbacks are always compiled
+            # in. What keeps a bad write out is policy, not a missing symbol --
+            # the protected regions, the write floor, the layout/window checks
+            # and the runtime fingerprint gate all stay in the path.
             define = ["-DBW_VENDOR_RAM_ENABLE=1",
+                      "-DBW_VENDOR_WRITE_ENABLE=1",
                       '-DBW_INSTALLED_BASE="' + INSTALLED_STAGE2 + '"',
                       '-DBW_BASE_F7005="' + args.f7005_base + '"', *sg_base, *platform]
             if args.allow_uboot_write and not args.sg350h:
@@ -190,11 +192,7 @@ def main():
                 define.append("-DBW_PLATFORM_F7005=1")
             if uboot_mode:
                 define.append("-DBW_UBOOT_WRITE_MODE=%d" % uboot_mode)
-            if args.vendor_write:
-                define.append("-DBW_VENDOR_WRITE_ENABLE=1")
-                name = "bootweb-write"
-            else:
-                name = "bootweb-ram"
+            name = "bootweb"
             if args.f7005_write_test:
                 define.append("-DBW_F7005_WRITE_TEST=1")
                 name += "-wtest"
@@ -229,7 +227,7 @@ def main():
                         *link, "-o", str(elf)], check=True)
         subprocess.run([str(zig), "objcopy", "--output-target", "binary", str(elf),
                         str(build / (name + ".bin"))], check=True)
-    if args.vendor_write:
+    if args.vendor_ram:
         if args.sg350h:
             if uboot_mode == 2:
                 open_text = ("the whole vendor boot region 0x0..0x180000 (BTL + U-Boot) is "
@@ -242,21 +240,19 @@ def main():
             else:
                 open_text = ("the U-Boot code region 0x0..0x180000 stays closed (the default "
                              "policy; use --allow-uboot-write code|all for an opt-in build)")
-            print("Built C core. WRITE build: single-partition restore, the bootcmd editor, the "
+            print("Built C core. Device build: single-partition restore, the bootcmd editor, the "
                   "UBI rebuild and the whole-system install are live above 0x%06x; "
                   % (0 if uboot_mode == 2 else 0x20000 if uboot_mode == 1 else 0x180000) +
                   open_text + "; the bootweb window inside others is "
                   "writable now; stage2/recovery stay locked. No device was contacted.")
+        elif args.f7005_write_test:
+            print("Built C core. Device build + F7005 WRITE TEST: erase/_write_oob run once on an "
+                  "already-erased block in 0xb00000..0xf00000, then the block is erased again. "
+                  "No other partition is written.")
         else:
-            print("Built C core. WRITE build: erase/page-write/reset are live for root+kernel "
+            print("Built C core. Device build: erase/page-write/reset are live for root+kernel "
                   "(D840N also dtb), plus the gated env-repair block; stage2/recovery stay locked. "
                   "No device was contacted.")
-    elif args.f7005_write_test:
-        print("Built C core. F7005 WRITE TEST build: erase/_write_oob run once on an "
-              "already-erased block in 0xb00000..0xf00000, then the block is erased again. "
-              "No other partition is written.")
-    elif args.vendor_ram:
-        print("Built C core. RAM read-only build: writes/reset stay -1. No device was contacted.")
     else:
         print("Built C core. Native output is UNADAPTED / NOT FLASHABLE; no device was contacted.")
 

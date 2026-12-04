@@ -270,7 +270,7 @@ buttons();}
  * target next to kernel1 -- except it takes no image, it lays down a fresh
  * empty UBI. It stays on screen even when the device cannot run it, so the
  * reason (wrong layout / RAM build) is visible instead of the card vanishing. */
-const NO_WRITE='当前构建不能写（RAM 版），请用 --vendor-write 版本';
+const NO_WRITE='当前固件没有擦写回调（验证/未适配构建）';
 /* The card exists on BOTH SG350H tables. On ZWRT it rebuilds the overlay; on
  * the vendor table the same two halves are kernel0 + usercfg..plugin_data, so
  * the same erase is the one-step conversion to ZWRT. The server enforces the
@@ -381,7 +381,7 @@ $('restoreSel').classList.toggle('hidden',!isSG()||view!=='parts');$('viewWhole'
   * written at all, and never while another job is in flight. */
  $('sysClrGo').disabled=!canSys||!state.can_ubi;
  if(!isSG()){$('sysRamGo').disabled=$('sysFullGo').disabled=$('sysClrGo').disabled=true;}
- /* A read-only build must say why the buttons are grey, not just grey them. */
+ /* A build without write callbacks must say why the buttons are grey. */
  if(isSG()&&state&&!state.can_whole_write){
   if(!sysPick.ram)$('sysRamNote').textContent=NO_WRITE;
   if(!sysPick.full)$('sysFullNote').textContent=NO_WRITE;
@@ -741,6 +741,19 @@ if(mode==='skipbad'){
 const kind=mode==='oob'?{oob:k.oob,stride:k.stride}:{oob:0,stride:g.page};
 if(mode!=='oob'&&!okPad())throw Error('已取消：未写入任何块');
 const blank=p.name==='others'?await othersGuard(c,file,BOOTWEB_AT-p.offset,kind.stride):false;
+/* A dump that covers a protected hole is not refused, it is cut: the hole is
+ * skipped and only the rest lands. Say which bytes stay untouched and make the
+ * user confirm before the first request. The classic case is a 2 MiB `boot`
+ * backup on the "code" tier: the file's U-Boot body + env are written, the BTL
+ * 0x0..0x20000 stays whatever THIS unit has -- restore another unit's dump and
+ * the two halves may not belong together. */
+const holes=BWCore.skippedRuns(p,file.size);
+if(holes.length){
+ const where=holes.map(h=>hex(h.offset)+'-'+hex(h.offset+h.size)).join('、');
+ const kib=Math.round(holes.reduce((a,h)=>a+h.size,0)/1024);
+ if(!confirm('检查：'+p.name+' 镜像里 '+where+'（'+kib+' KiB）落在受保护区。\n这段不会擦也不会写，保持设备原样；镜像里对应内容直接丢弃。\n（boot 分区就是这个情况：BTL 留原来的，U-Boot 主体和 env 用镜像里的。）\n镜像来自别的机器或别的 U-Boot 版本时，两半可能配不上，写坏了只能串口救。\n确认继续？'))
+  throw Error('已取消：未写入任何块');
+ log('跳过受保护区 '+where+'（'+kib+' KiB），文件里这段不写入');}
 const plan=buildPlan([p],kind,false,file.size);
 if(!plan.length)throw Error('该分区全部落在受保护区间，未写入');
 await runPlan(plan,file,prefix,c);
@@ -775,17 +788,23 @@ if(!file||!whole)return log('请先选择整片备份文件');
 if(state&&state.can_whole_write===false)return log('此设备未开放整片绝对地址写入');
 const g=geom(),withUboot=!!(state&&state.can_uboot_write)&&$('includeUboot').checked;
 /* The device route writes by ABSOLUTE address, so the dump is one contiguous
- * run cut only by the buffer -- not one request per partition. The default
- * floor leaves the whole boot partition (U-Boot + env) alone; only an unlocked
- * build with the tick actually rewrites 0x180000..0x200000. */
-const floor=withUboot?0x180000:0x200000;
+ * run cut only by the buffer -- not one request per partition. The floor is
+ * exactly the tier's protected region, so a whole dump writes the same blocks
+ * a single-partition restore would:
+ *   locked (0)  -> 0x200000, the whole boot partition stays as it is
+ *   code   (1)  -> 0x20000, BTL stays, U-Boot body + env come from the dump
+ *   all    (2)  -> 0x0, BTL + U-Boot + env all rewritten
+ * Unticked "include boot" always means 0x200000. */
+const ubootMode=(state&&state.uboot_write_mode)|0;
+const floor=withUboot?(ubootMode>=2?0:0x20000):0x200000;
 const plan=BWCore.wholeRawPlan(g,maxUpload,file.size,whole.oob?whole.oob:0,floor);
 if(!plan.length)return log('整片文件没有可写区间');
 const blank=(await bootwebScan(file,BOOTWEB_AT,whole.oob?whole.stride:g.page))==='blank';
 $('wbwLine').hidden=!blank;
 const want=blank&&$('wbw').checked;
 if(!confirm('一键刷写整片：按绝对地址从 '+hex(floor)+' 写起，共 '+plan.length+' 片（每片最多 '+(maxUpload/1048576).toFixed(0)+' MiB，带 OOB 时按线上字节计）。'+
- (withUboot?'包含 env（已勾选，从 0x180000 起写）':'boot 分区（0x0–0x200000：BTL + U-Boot + env）除外，env 不写')+'。会覆盖 kernel0/kernel1/usercfg…plugin、parameter tags 与 VID 校准块（每机不同）。'+
+ (withUboot?(ubootMode>=2?'含 boot 分区全部内容（BTL + U-Boot + env 都按镜像覆盖）':'含 boot 分区 0x20000 以上（U-Boot 主体 + env；BTL 0x0–0x20000 保持设备原样）'):
+  'boot 分区（0x0–0x200000：BTL + U-Boot + env）除外，env 不写')+'。会覆盖 kernel0/kernel1/usercfg…plugin、parameter tags 与 VID 校准块（每机不同）。'+
  (blank?'\n\n备份里 bootweb 窗口是空的：写完 bootweb 就没了，重启回不到本页——结束后到「bootweb 与 env」页重刷。'+(want?'\n已勾选同时恢复 bootcmd。':'\n未勾选：若 bootcmd 指向 0x4300000，重启前必须先重刷 bootweb。'):'')+
  '\n\n任一片失败即停止，不回滚。确认继续？'))return;
 sending=true;buttons();

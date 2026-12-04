@@ -1,22 +1,27 @@
 /* SPDX-License-Identifier: GPL-2.0-only
- * Minimal, gate-locked vendor attach for the RAM-only read path.
+ * Minimal, gate-locked vendor attach: runtime-discovered read path plus the
+ * measured write entries. This file is compiled only when the build passes
+ * --vendor-ram (BW_VENDOR_RAM_ENABLE=1), which is the one device build:
+ * tools/build.py always adds BW_VENDOR_WRITE_ENABLE=1 with it, because a
+ * read-only recovery image cannot do anything a recovery image is for.
  *
- * DEFAULT IS OFF. The default build still links adapter/vendor_unverified.c,
- * which returns -1 unconditionally. This file is compiled only when the
- * build passes --vendor-ram (BW_VENDOR_RAM_ENABLE=1). With that alone every
- * mutating callback stays a hard -1:
- *   erase / write_page / verify_boot / reboot  -> -1
- *   capabilities                               -> 0 (no RAM/ECC/backup gate)
- *   watchdog                                   -> untouched (U-Boot keeps it)
+ * There is no read-only flavour. What keeps a bad write out is policy, not a
+ * missing symbol:
+ *   - protected_regions() in src/flash.c (BTL/U-Boot window by write mode,
+ *     bootweb's own window, stage2/recovery)
+ *   - the write floor and the per-layout write window checked on every call
+ *   - the runtime fingerprint gate before any callback is published
+ * Writing without --vendor-ram leaves adapter/vendor_unverified.c linked,
+ * which returns -1 unconditionally.
  *
- * --vendor-write additionally defines BW_VENDOR_WRITE_ENABLE=1 and installs
- * the measured erase/page-write/reset entries for kernel+dtb only:
+ * With BW_VENDOR_WRITE_ENABLE=1 the measured entries are installed for
+ * kernel+dtb only (SG350H: the discovered mtd, gated by its own windows):
  *   erase      -> mtd_erase(mtd, erase_info{addr=block,len=0x20000})
  *   write_page -> mtd_write(mtd, offset, 0x800, &retlen, page)
  *   reboot     -> do_reset(NULL,0,0,NULL)
  * Root, env/boot header, parameter tags, the stage2 window and native/recovery
  * layouts remain locked (BW_CAP_ROOT_WRITE and those layout bits stay 0), and
- * the write build requires the exact measured reloc offset 0x17F3C000.
+ * the write path requires the exact measured reloc offset 0x17F3C000.
  *
  * NAND read and Ethernet reuse the resident U-Boot 2021.01-svn308776 ABI
  * measured on 2026-11-04 (docs/spec-bootweb-ram-20261103/spec.md P4.1):
@@ -697,8 +702,8 @@ static int bw_f7005_is_bad(void *context, uint32_t block) {
     return rc < 0 ? -1 : (rc ? 1 : 0);
 }
 #if BW_USE_DISCOVERY && BW_VENDOR_WRITE_ENABLE
-/* /api/reboot (PSCI SYSTEM_RESET).  The read-only attach keeps bw_no_reboot; only the
- * write build (the one that can actually change flash) unlocks a real reset. */
+/* /api/reboot (PSCI SYSTEM_RESET).  Without write callbacks the port keeps
+ * bw_no_reboot; only a build that can actually change flash unlocks a reset. */
 static int bw_f7005_reboot(void *context) {
     (void)context;
     bw_log_text("[bootweb] resetting via PSCI SYSTEM_RESET\r\n");

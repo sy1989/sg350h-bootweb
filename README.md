@@ -2,7 +2,7 @@
 
 这是 SG350H（含 ZWRT 与原厂固件）的独立轻量恢复程序，从 RAM 运行（uImage 加载/入口 `0x93000000`），**不是可刷的 U-Boot**。首次安装见下方「安装指南」，之后可用页面自升级。
 
-设备只有写版固件（`--vendor-write`）才开放擦写，也只给写版打包发镜像；只读构建只作探针用，不产镜像。所有写入 fail-closed。真机 bring-up 尚未完成，见文末「已知限制」。
+固件只有一种：`--vendor-ram` 选出的设备构建，擦写回调始终编译进去（没有只读版，只读镜像救不了砖）。写入按保护区、写窗口和运行时指纹门禁 fail-closed。真机 bring-up 尚未完成，见文末「已知限制」。
 
 ## 安装指南
 
@@ -119,20 +119,20 @@ sync; reboot
 | 开放 U-Boot 代码区 | `--allow-uboot-write code` | 1 | `true` + `uboot_write_mode=1` | `0x20000`（BTL 仍锁死） |
 | 整段全开 | `--allow-uboot-write all`（裸写该参数等价于 `all`） | 2 | `true` + `uboot_write_mode=2` | `0x0` |
 
-两档都必须带 `--vendor-write`：只读版没有擦写回调，放开窗口也是死代码，`tools/build.py` 会直接报错。产物名分别是 `bootweb-write-sg350h-ubootcode.bin` 与 `bootweb-write-sg350h-ubootwrite.bin`（后者沿用旧名）：
+两档都是 `--vendor-ram` 设备构建加上解锁参数，产物名分别是 `bootweb-sg350h-ubootcode.bin` 与 `bootweb-sg350h-ubootwrite.bin`：
 
 ```bash
-python tools/build.py --zig <zig> --sg350h --vendor-write --allow-uboot-write code
-python tools/build.py --zig <zig> --sg350h --vendor-write --allow-uboot-write all
+python tools/build.py --zig <zig> --sg350h --vendor-ram --allow-uboot-write code
+python tools/build.py --zig <zig> --sg350h --vendor-ram --allow-uboot-write all
 # 两个 .bin 都要自己包成 uImage 才是可刷的镜像：
-python tools/mk_sg350h_img.py --bin .build/bootweb-write-sg350h-ubootcode.bin \
+python tools/mk_sg350h_img.py --bin .build/bootweb-sg350h-ubootcode.bin \
     --out out/bootweb-sg350h-ubootcode.img
 ```
 
 动手前先看清代价：
 
 - 指纹门禁只校验 `0x0..0x20000`（`BW_BASE_SG350H`）。`code` 档写的正是这个窗口**之外**的 U-Boot 主体，所以写完门禁照样通过、页面还能进；`all` 档一旦写坏或改写 BTL，下次启动门禁不认，把手上的镜像全刷一遍也没用——U-Boot 仍在、系统还能起，但页面回不来，只能 TTL + TFTP 重刷 `0x0..0x20000`。
-- 解锁只影响「能不能写」，不影响页面「整片写」的 floor：`wholeRawPlan()` 仍从 `0x180000` 起（只补 env）。要真正写 U-Boot 代码区，走「分区刷写」页恢复 `boot` 分区，它按 `/api/layouts` 上报的 `protected` 区间逐块写。
+- 解锁同时改页面的「整片写」起点：锁死档从 `0x200000` 起（整个 boot 分区跳过），`code` 档从 `0x20000` 起（BTL 那 128 KiB 不写），`all` 档从 `0x0` 起。不勾「同时写入 boot 分区」时一律 `0x200000`。
 - 默认挡位的 `protected` 是 `0x0..0x180000`；`code` 档收到 `0x0..0x20000`；`all` 档为空。
 
 ## 当前状态
@@ -172,14 +172,14 @@ python tools/build.py --test-core --test-net --test-service --ubsan
 python -m unittest discover -s tests -v
 ```
 
-构建写版固件并打包成唯一的安装镜像：
+构建设备固件并打包成安装镜像：
 
 ```bash
-python tools/build.py --sg350h --vendor-write
+python tools/build.py --sg350h --vendor-ram
 python tools/mk_sg350h_img.py                 # -> out/bootweb-sg350h.img
 ```
 
-镜像只有写版这一种：只读构建（`--vendor-ram`）没有擦写回调，装到设备上既不能恢复分区、不能改 bootcmd，也不能自升级，所以不打包。它只在两种场合用到：本机只读探针，以及 `tools/sg350h_kexec` 相关脚本把 bootweb 塞进 initramfs 时显式 `--bin .build/bootweb-ram-sg350h.bin`。
+只有这一种构建和一个镜像：擦写回调和只读读路径在同一份二进制里，能不能写由保护区、写窗口和运行时门禁决定，不由编译开关决定。产物是 `.build/bootweb-sg350h.bin`，没有对应的只读版。
 
 镜像是 legacy uImage，load/entry `0x93000000`，最小填充到 `0x80000`（512 KiB，4 个擦除块），代码+页面超出时按 128 KiB 向上增长，bootcmd 的读长度按镜像实际大小自动写；`--sg350h-base <SHA256>` 可覆盖 `0x0..0x20000` BTL 指纹（默认取本机实测值，不匹配则拒绝启动）。页面「设备信息」的版本来自 `BW_VERSION`（当前 `2026.12.03`）。安装命令见上方「安装指南」，回退与自检清单见 `docs/INSTALL-SG350H.md`。
 
@@ -301,9 +301,11 @@ SPI-NAND（`spi-nand0`，2 KiB 页 / 128 KiB 块 / 256 MiB / OOB 128 B）与并�
 
 ### 整片写（独立页）
 
-256 MiB 的整片 pad dump 和 页数×(2048+OOB) 的 pad+OOB dump 不用手动切：左栏「整片写」页按文件长度认出整片，用 `/api/state` 的几何加**原厂分区表**切成每片 ≤16 MiB 的请求，按分区偏移升序「一键刷写」。offset 只有按原厂表解释才指对东西——页面固定按原厂表切片，与左栏当前选的表无关；分区按原厂 DTB 顺序列出，名称后标 `mtd` 编号（`whole（mtd0）` 是整片视图，`GN25L95_datas（mtd14）` 是校准块），env 是 boot 子区、不单独占 mtd。默认**整段跳过 boot 分区**（`0x0..0x200000`：BTL `0x0..0x20000` + U-Boot 代码 `0x20000..0x180000` + env `0x180000..0x200000`）——env 是每机数据（MAC、mtdparts、bootcmd），整块读写放在「bootweb 与 env」页，不随整片写；只有用 `--allow-uboot-write code|all` 编译的固件才在 `/api/state` 报 `can_uboot_write=true`（并给出 `uboot_write_mode`），此时「同时写入 boot 分区」勾选框可用，勾上才把这段一起写入；默认锁定的构建该框灰色禁用（三档差别见上文「需要写 U-Boot 区？」）。页面把每个分区减去保护区后的块区间排进计划：同一块只写一次，任一分区失败立即停止，已完成的保持、后面的不动。整段包含保护区的请求（老接口、手工拼的 URL）在第一次擦除前被拒绝。
+256 MiB 的整片 pad dump 和 页数×(2048+OOB) 的 pad+OOB dump 不用手动切：左栏「整片写」页按文件长度认出整片，用 `/api/state` 的几何加**原厂分区表**切成每片 ≤16 MiB 的请求，按分区偏移升序「一键刷写」。offset 只有按原厂表解释才指对东西——页面固定按原厂表切片，与左栏当前选的表无关；分区按原厂 DTB 顺序列出，名称后标 `mtd` 编号（`whole（mtd0）` 是整片视图，`GN25L95_datas（mtd14）` 是校准块），env 是 boot 子区、不单独占 mtd。默认**整段跳过 boot 分区**（`0x0..0x200000`：BTL `0x0..0x20000` + U-Boot 代码 `0x20000..0x180000` + env `0x180000..0x200000`）——env 是每机数据（MAC、mtdparts、bootcmd），整块读写放在「bootweb 与 env」页，不随整片写；只有用 `--allow-uboot-write code|all` 编译的固件才在 `/api/state` 报 `can_uboot_write=true`（并给出 `uboot_write_mode`），此时「同时写入 boot 分区」勾选框可用，勾上后起点按档位取：`code` 档 `0x20000`（BTL 保持设备原样）、`all` 档 `0x0`；默认锁定的构建该框灰色禁用（三档差别见上文「需要写 U-Boot 区？」）。页面把每个分区减去保护区后的块区间排进计划：同一块只写一次，任一分区失败立即停止，已完成的保持、后面的不动。整段包含保护区的请求（老接口、手工拼的 URL）在第一次擦除前被拒绝。
 
 ### 分区卡片：解锁、逐分区进度
+
+镜像覆盖到受保护区时（典型：`code` 档下恢复 2 MiB 的 `boot` 整分区备份），页面先报出要跳过的区间（`0x0-0x20000`）和「不擦不写、保持设备原样」，确认后才从保护区之后切请求：BTL 用设备原来的，U-Boot 主体与 env 用镜像里的。设备端对任何包含保护块的请求仍是整段拒绝（擦除前就返回）。
 
 右栏每个分区一张卡片：mtd 编号与名称、容量、物理偏移、是否固定偏移、镜像选择、恢复模式与刷写按钮，镜像大小判别即时显示；进度就在这张卡片自己的刷写按钮下面一行（`上传 3.2 / 6.0 MiB`、`写入 0x4300000 · 分片 2/3`、`完成：写 6.0 MiB`），没有全局状态条，也没写过的卡片不留空行。整片备份只在「整片写」页使用——每张卡片只写自己选的文件，一张卡片一次刷写。
 

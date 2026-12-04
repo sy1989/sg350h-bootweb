@@ -1474,7 +1474,10 @@ class SourceTests(unittest.TestCase):
         library = (ROOT / "tools/build.py").read_text()
         self.assertIn("vendor_unverified.c", library)
         self.assertIn("--vendor-ram", library)
-        self.assertIn("--vendor-write", library)
+        # One device build: the write callbacks are always compiled in, because
+        # a read-only recovery image cannot recover anything.
+        self.assertNotIn("--vendor-write", library)
+        self.assertIn('"-DBW_VENDOR_WRITE_ENABLE=1"', library)
 
     def test_vendor_ram_read_hook_is_measured_and_restored(self):
         source = (ROOT / "adapter/vendor_ram.c").read_text()

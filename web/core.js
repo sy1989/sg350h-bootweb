@@ -55,6 +55,20 @@
     return out.filter(r => r.size >= es && r.start % es === 0 && r.size % es === 0);
   }
 
+  /* Protected byte ranges a file of n bytes would have to pass over, in
+   * partition-relative offsets. The write path cuts them out (writableRuns)
+   * and the device refuses any slice that touches them, so nothing is ever
+   * written there -- but the page must SAY so before the first request. A 2 MiB
+   * `boot` dump in the "code" tier is exactly this case: the U-Boot body
+   * 0x20000..0x180000 and env 0x180000..0x200000 come from the file, the BTL
+   * block 0x0..0x20000 stays whatever the device already has. */
+  function skippedRuns(p, n) {
+    const end = Math.min(n == null ? p.size : n, p.size), out = [];
+    for (const c of (p.protected || []).slice().sort((a, b) => a.offset - b.offset))
+      if (c.offset < end) out.push({offset: c.offset, size: Math.min(c.size, end - c.offset)});
+    return out;
+  }
+
   /* Cut a dump into the requests the device can take: per writable run, per
    * upload buffer, never overlapping and never across a protected hole.
    * abs addresses are flash-relative; the FILE offset equals them only for a
@@ -266,7 +280,8 @@
   }
 
   const api = {geom: geom, spares: spares, wholeKind: wholeKind,
-               writableRuns: writableRuns, plan: plan, wholeRawPlan: wholeRawPlan,
+               writableRuns: writableRuns, skippedRuns: skippedRuns,
+               plan: plan, wholeRawPlan: wholeRawPlan,
                fileKind: fileKind,
                blankBytes: blankBytes, windowSlice: windowSlice,
                readLength: readLength, chainAddr: chainAddr,
