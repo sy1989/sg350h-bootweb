@@ -5,6 +5,8 @@
 out/
 # CI 编出来的诊断内核（16 MiB）只在这里中转，进 release 而不进仓库
 tools/sg350h-kexec/Image-diag
+# 上板前从设备 dump 的原分区备份（boot / others 头），本地留档用
+tools/sg350h-kexec/backup/
 __pycache__/
 reports/local/
 *.i64
