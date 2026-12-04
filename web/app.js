@@ -25,10 +25,21 @@ $('autoFix').checked=autoFix;
 $('autoFix').onchange=()=>{autoFix=$('autoFix').checked;try{localStorage.setItem(fixKey,autoFix?'1':'0');}catch(e){}};
 $('advMode').onchange=()=>{advanced=$('advMode').checked;try{localStorage.setItem(advKey,advanced?'1':'0');}catch(e){}
 drawnSig='';drawParts(true);detectWhole();buttons();};
-/* The left column switches between three pages: the partition work, the whole
- * dump, and the bootweb/env corner. The device serves one document, so this is
- * a display switch, not a navigation -- nothing is lost when switching back. */
+/* The left column switches between five pages: the system page, the partition
+ * work, the whole dump, and the bootweb/env corner. The device serves one
+ * document, so this is a display switch, not a navigation -- nothing is lost
+ * when switching back. */
 let view='parts';
+/* ZWRT is the layout bootweb installs, so that table leads with the system page:
+ * 系统刷写 sorts above 分区刷写 (grid order, no DOM churn; whole-flash is hidden
+ * there anyway) and is where the page lands. The vendor table keeps its order --
+ * single-partition restore is its job. The landing happens once, on the first
+ * table resolve, so a later switch back to 分区刷写 sticks through the refresh. */
+let viewPicked=false;
+const sysFirst=()=>tableNow()==='zwrt';
+function navOrder(){$('vSys').style.order=sysFirst()?'-1':'';}
+function pickDefaultView(){if(viewPicked||!state)return;viewPicked=true;
+if(isSG()&&sysFirst())showView('sys');}
 /* The table dropdown is the one control every page needs -- it decides what a
  * write is checked against -- so it stays at the top of the column; only the
  * jump list under it belongs to the partition page. The whole-flash page
@@ -37,6 +48,7 @@ const wholeAvail=()=>tableNow()!=='zwrt';
 function showView(v){
 if(v==='whole'&&!wholeAvail())v='parts';
 view=v;
+navOrder();
 $('restoreSel').classList.toggle('hidden',!isSG()||v!=='parts');
 $('viewWhole').classList.toggle('hidden',!isSG()||v!=='whole');
 $('viewSys').classList.toggle('hidden',!isSG()||v!=='sys');
@@ -371,6 +383,9 @@ $('upload').disabled=sending||!state||state.state!=='idle';$('cancel').disabled=
 $('upgrade').disabled=sending||!canUpg||!$('upgfile').files[0]||!!upgradeTarget().error;
 $('upgNote').textContent=!isSG()?'':(!state||!state.can_upgrade?NO_WRITE:'');
 $('advBox').hidden=!(isSG()&&tableNow()==='zwrt');
+/* First state that names a table decides where the page lands (ZWRT -> system
+ * page); the order flips with it, and both are idempotent afterwards. */
+pickDefaultView();navOrder();
 $('restoreSel').classList.toggle('hidden',!isSG()||view!=='parts');$('viewWhole').classList.toggle('hidden',!isSG()||view!=='whole');$('viewSys').classList.toggle('hidden',!isSG()||view!=='sys');$('viewTools').classList.toggle('hidden',!isSG()||view!=='tools');$('viewDiag').classList.toggle('hidden',!isSG()||view!=='diag');
 /* Both install cards need the real write path; on a READ-ONLY build the
  * buttons stay greyed out instead of failing after the upload. */

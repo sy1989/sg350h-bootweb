@@ -1465,6 +1465,28 @@ class SourceTests(unittest.TestCase):
         library = (ROOT / "tools/build.py").read_text()
         self.assertIn('"bootweb-test"', library)
 
+    def test_ubi_rebuild_lives_on_the_system_page(self):
+        """重建 UBI is a whole-system operation, so it sits with the other two.
+
+        It wipes both concat areas (rootfs + overlay), which is closer to 刷正式
+        系统 than to restoring one partition, so the card belongs on the system
+        page -- after 清空配置, the lighter no-firmware operation. On ZWRT -- the
+        layout a finished install runs -- that page also sorts above 分区刷写 and
+        is the one the page opens on; the vendor table keeps its old order.
+        """
+        html = (ROOT / "web/index.html").read_text(encoding="utf-8")
+        parts_at, sys_at = html.index('id="restoreSel"'), html.index('id="viewSys"')
+        ubi_at, whole_at = html.index('id="ubiCard"'), html.index('id="viewWhole"')
+        self.assertLess(parts_at, sys_at)
+        self.assertLess(sys_at, ubi_at)      # inside the system section ...
+        self.assertLess(ubi_at, whole_at)    # ... which ends before the whole-flash one
+        script = (ROOT / "web/app.js").read_text(encoding="utf-8")
+        # ZWRT leads with the system page; the order flip is CSS order, so the
+        # nav's DOM order (and its keyboard order) stays put.
+        self.assertIn("$('vSys').style.order", script)
+        self.assertIn("if(isSG()&&sysFirst())showView('sys')", script)
+        self.assertIn("const sysFirst=()=>tableNow()==='zwrt'", script)
+
     def test_vendor_ram_attach_stays_write_locked(self):
         source = (ROOT / "adapter/vendor_ram.c").read_text()
         for needle in ("BW_VENDOR_RAM_ENABLE", "bw_no_erase", "bw_no_write_page",

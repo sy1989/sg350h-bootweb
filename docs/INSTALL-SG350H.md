@@ -431,12 +431,13 @@ bootweb 与固件包都不写它。
 - bootcmd 改坏进不了系统：TTL 打断后 `setenv bootcmd zxboot; saveenv` 即还原。
 - ZWRT 系统起不来：在「系统刷写」页重刷正式包，旧 overlay 一定被清掉、得到一个干净系统
   （要留配置得在原系统里用 `sysupgrade`）。卷表健康时只擦用过的块，几秒完成。
-  只想清 overlay、不换系统才用「分区刷写」页那张「重建 UBI」卡。
+  只想清 overlay、不换固件：用「系统刷写」页的「清空配置」卡；连 UBI 卷表都要重来，才用
+  同一页最后的「重建 UBI」卡。
 - 本安装流程完全不触碰 boot/kernel/others 头部/parameter tags/GN25L95 之外的分区。
 
-## 装系统：`系统刷写` 页的三张卡
+## 装系统：`系统刷写` 页的四张卡
 
-左栏「系统刷写」有两张装系统的卡（区别是擦不擦 UBI），外加一张不换固件的「清空配置」。
+左栏「系统刷写」先给两张装系统的卡（区别是擦不擦 UBI），再给两个不换固件的操作：「清空配置」只清 overlay，「重建 UBI」把两个拼接半区格成空 UBI。
 
 | 卡 | 收什么包 | 写什么 | UBI |
 |---|---|---|---|
@@ -444,7 +445,7 @@ bootweb 与固件包都不写它。
 | 刷正式系统 | 原厂 `immortalwrt-…-squashfs-sysupgrade.bin`（tar：kernel + root），或带根的单槽包 | `ubi0` + 最后写 `kernel1` | 卷表健康且新包不更大 → 就地重写 `rootfs`、释放用过的 overlay 块（`ubi-wipe`）；否则整片重建（`ubi-rebuild`，211 MiB）。旧 overlay 一律不保留。勾了「强制擦除重建」则不做判断，永远整片重建 |
 | 清空配置 | 不收包 | 只释放 `rootfs_data` 已映射的 PEB（`ubi-clear`） | 卷表、`rootfs`、`kernel1` 都不动，等价 `factoryreset` |
 
-三张卡都先完整上传（清空配置不传包，直接二次确认）、逐项校验（CONTROL/BOARD、FIT、
+四张卡里要传包的两张都先完整上传、逐项校验（CONTROL/BOARD、FIT、
 内嵌 DTB 对表、容量、ZTE 头），再单独确认（`/api/confirm` 带 token + 包 SHA256），
 **确认前不擦除任何一块**。
 
@@ -527,7 +528,7 @@ squashfs 现算 LEB。
 | 原厂 → ZWRT 首次（无 `UBI#`） | `nand_attach_ubi` attach 失败 → `ubiformat` **整片 211 MiB** | `ubi-rebuild`，整片 211 MiB（一样） |
 | ZWRT → 新 ZWRT（卷表健康、新包不更大） | `ubirmvol` + `ubimkvol` + `ubiupdatevol`，擦 `rootfs` 卷 + 已用过的 overlay LEB | `ubi-wipe`，擦同样的 PEB（一样） |
 | ZWRT → 新 ZWRT（新包更大，卷要扩容） | `ubimkvol` 换大小，仍不整片擦 | `ubi-rebuild`，整片 211 MiB（多） |
-| 只清 overlay | `factoryreset` 删文件，不擦 PEB | 「清空配置」卡（`ubi-clear`，只擦用过的块）；「重建 UBI」卡是整片格式化成空 UBI |
+| 只清 overlay | `factoryreset` 删文件，不擦 PEB | 「清空配置」卡（`ubi-clear`，只擦用过的块）；「重建 UBI」卡是整片格式化成空 UBI。两张都在「系统刷写」页 |
 
 `ubi-wipe` 沿用了旧的 `image_seq` 和卷表，所以 attach 不会因为序列不一致去清整片；它只
 擦 `rootfs` 卷的那些 PEB 和旧 overlay 已映射的 LEB——这正是 `ubirmvol` + `ubiupdatevol`
@@ -555,12 +556,12 @@ squashfs 现算 LEB。
 严格说 bootweb 做不到「删文件不擦 PEB」：它跑在 U-Boot 里，没有 UBIFS 驱动，无法逐个
 删除 overlay 里的目录项。“丢弃卷”是 UBI 层面的等价操作——卷记录保留、已映射的 LEB
 交还，效果与 `factoryreset` 之后首启重建 overlay 一致；擦的也只是这些 LEB 所在的块。
-比它更彻底的是「重建 UBI」卡：那是把两段格式化成空 UBI，连 `rootfs` 卷都没有，之后必须
-再装系统。
+比它更彻底的是同一页最后的「重建 UBI」卡：那是把两段格式化成空 UBI，连 `rootfs` 卷都没有，
+之后必须再装系统。
 
-### 只清 overlay 的「重建 UBI」卡
+### 更彻底的那张「重建 UBI」卡（系统刷写页）
 
-「分区刷写」页那张卡仍然保留，做的是另一件事：把两个拼接半区擦成**空 UBI**（2 个
+它和「清空配置」并列摆在「系统刷写」页最后，做的是另一件事：把两个拼接半区擦成**空 UBI**（2 个
 layout PEB + 每个好块一条 EC 头，无任何卷），等价于 `ubiformat` 的产物，用来把 ZWRT
 恢复成干净状态。它不碰 `kernel1`，也不碰 `others`/`tags`/`vid`。
 
