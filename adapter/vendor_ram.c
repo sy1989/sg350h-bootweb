@@ -412,7 +412,29 @@ static void bw_uart_putc(char c) {
     *dr = (uint32_t)(unsigned char)c;
     while (gap--) __asm__ volatile("nop");
 }
-static void bw_log_text(const char *s) { while (*s) bw_uart_putc(*s++); }
+/* Mirror the serial log into a small RAM ring so the self-test page can show
+ * the boot-time gd/relocaddr lines without a TTL cable. Only tail bytes are
+ * kept: a fresh bring-up is what matters, not the entire history. */
+#define BW_SERIAL_LOG_CAP 3072u
+static char bw_serial_log[BW_SERIAL_LOG_CAP];
+static unsigned bw_serial_log_len, bw_serial_log_pos;
+static void bw_log_store(char c) {
+    bw_serial_log[bw_serial_log_pos] = c;
+    bw_serial_log_pos = (bw_serial_log_pos + 1u) % BW_SERIAL_LOG_CAP;
+    if (bw_serial_log_len < BW_SERIAL_LOG_CAP) bw_serial_log_len++;
+}
+static size_t bw_serial_log_snapshot(char *dst, size_t cap) {
+    unsigned n = bw_serial_log_len, i;
+    if (!dst || cap < 2u) return 0;
+    if (n > cap - 1u) n = (unsigned)(cap - 1u);
+    for (i = 0; i < n; i++) {
+        unsigned at = (bw_serial_log_pos + BW_SERIAL_LOG_CAP - bw_serial_log_len + i) % BW_SERIAL_LOG_CAP;
+        dst[i] = bw_serial_log[at];
+    }
+    dst[n] = 0;
+    return n;
+}
+static void bw_log_text(const char *s) { while (*s) { bw_log_store(*s); bw_uart_putc(*s++); } }
 static void bw_log_hex(uint64_t v, unsigned digits) {
     char buf[17];
     unsigned i;
@@ -1296,6 +1318,7 @@ int bw_vendor_probe(struct bw_platform *p) {
 #else
     char base[65];
     if (!p) return -1;
+    p->serial_log = bw_serial_log_snapshot; /* read-only, for /api/diag */
     /* Keep every mutating and unverified path locked until reads are proven. */
     p->nand.context = p;
     p->nand.capabilities = 0; /* every write/backup gate stays locked */

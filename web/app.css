@@ -74,3 +74,5 @@ details summary{cursor:pointer;color:var(--muted);font-size:.86rem}
 .dg.l2 i{background:var(--good)}.dg.l1 i{background:var(--warn-fg)}.dg.l0 i{background:var(--bad)}
 .dg b{font:12px ui-monospace,monospace;min-width:5.5em;color:var(--muted);font-weight:400}
 .dg span{flex:1;line-height:1.45}
+
+#diagSerial{white-space:pre-wrap;word-break:break-all;font:12px/1.5 ui-monospace,monospace;background:var(--panel-2);border:1px solid var(--border);border-radius:8px;padding:10px;max-height:22em;overflow:auto;margin:8px 0}

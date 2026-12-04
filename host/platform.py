@@ -10,6 +10,7 @@ ACCEPT = C.CFUNCTYPE(C.c_int, C.c_void_p)
 RECV = C.CFUNCTYPE(C.c_int, C.c_void_p, C.c_int, C.c_void_p, C.c_size_t, C.c_uint32)
 SEND = C.CFUNCTYPE(C.c_int, C.c_void_p, C.c_int, C.c_void_p, C.c_size_t)
 CLOSE = C.CFUNCTYPE(None, C.c_void_p, C.c_int)
+SERIAL_LOG = C.CFUNCTYPE(C.c_size_t, C.c_void_p, C.c_size_t)
 
 
 class Platform(C.Structure):
@@ -18,4 +19,4 @@ class Platform(C.Structure):
                 ("token", C.c_char * 65), ("layout", C.c_uint32), ("listen", LISTEN),
                 ("accept", ACCEPT), ("recv", RECV), ("send", SEND), ("close", CLOSE),
                 ("poll", POLL), ("milliseconds", NOW), ("reboot", INIT), ("stop_requested", INIT),
-                ("probe_ms", C.c_uint32)]
+                ("probe_ms", C.c_uint32), ("serial_log", SERIAL_LOG)]

@@ -31,6 +31,10 @@ struct bw_platform {
      * milliseconds pass without the /recover page being opened, so U-Boot can
      * continue the normal boot. Nothing else closes the window. */
     uint32_t probe_ms;
+    /* Optional read-only serial log snapshot (boot-time diagnostics). Copies
+     * up to cap bytes into dst, NUL-terminated, returns bytes copied. NULL on
+     * platforms without a UART log buffer. Never exposed as a write route. */
+    size_t (*serial_log)(char *dst, size_t cap);
 };
 BW_API int bw_serve(struct bw_platform *);
 int bw_vendor_attach(struct bw_platform *, int argc, char *const argv[]);

@@ -391,6 +391,26 @@ class SG350HServiceTests(unittest.TestCase):
         self.assertIn("仅真机", body["detail"])
         self.assertEqual(transport.nand.events, [])
 
+    def test_diag_returns_escaped_serial_log_when_platform_has_one(self):
+        from host.platform import SERIAL_LOG
+        transport = MemoryHTTP(self.lib, layout="sg350h")
+        sample = b'[bootweb] gd=0x9f000000\r\nrelocaddr=0x9ff3c000 "quoted"\n'
+        @SERIAL_LOG
+        def log_snapshot(dst, cap):
+            n = min(len(sample), cap - 1)
+            out = C.cast(dst, C.POINTER(C.c_ubyte))
+            for i in range(n):
+                out[i] = sample[i]
+            out[n] = 0
+            return n
+        transport.platform.serial_log = log_snapshot
+        transport.add("GET", "/api/diag")
+        self.assertEqual(transport.run(), 0)
+        body = transport.responses[0]["body"]
+        self.assertIn("gd=0x9f000000", body["serial"])
+        self.assertIn('relocaddr=0x9ff3c000 "quoted"', body["serial"])
+        self.assertIn("]", body["serial"])
+
     def test_cross_target_switches_validation_table_both_ways(self):
         transport = MemoryHTTP(self.lib, layout="sg350h")
         transport.add("POST", "/api/upload/stock", self.stock())   # gates pass -> refuse

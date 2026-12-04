@@ -41,6 +41,25 @@ static void number(struct output *o,uint64_t n) {
     do {tmp[i++]=(char)('0'+n%10);n/=10;}while(n);
     while(i){one[0]=tmp[--i];append(o,one);}
 }
+/* JSON string body only (no quotes): the serial log contains CR/LF and the
+ * odd quote, both of which would otherwise break /api/diag. */
+static void append_byte(struct output *o,char c) {
+    if(o->n+1>=sizeof(o->data)){o->overflow=1;return;}
+    o->data[o->n++]=c;o->data[o->n]=0;
+}
+static void append_json_text(struct output *o,const char *s) {
+    static const char hex[]="0123456789abcdef";
+    while(*s) {
+        unsigned char c=(unsigned char)*s++;
+        if(c=='"'||c=='\\') {append_byte(o,'\\');append_byte(o,(char)c);}
+        else if(c=='\n') {append_byte(o,'\\');append_byte(o,'n');}
+        else if(c=='\r') {append_byte(o,'\\');append_byte(o,'r');}
+        else if(c=='\t') {append_byte(o,'\\');append_byte(o,'t');}
+        else if(c<0x20) {append_byte(o,'\\');append_byte(o,'u');append_byte(o,'0');
+                         append_byte(o,'0');append_byte(o,hex[c>>4]);append_byte(o,hex[c&15]);}
+        else append_byte(o,(char)c);
+    }
+}
 static int transmit(struct server *s,int fd,const void *v,size_t n) {
     const uint8_t *p=v;
     while(n) {int z=s->p->send(s->p->context,fd,p,n);if(z<=0||(size_t)z>n)return -1;p+=z;n-=z;s->p->poll(s->p->context);}return 0;
@@ -329,8 +348,15 @@ static void diag_run(struct server *s,int fd) {
 #endif
     {uintptr_t end=(uintptr_t)s->p->upload+(uintptr_t)s->p->upload_capacity;
      diag_item(&o,&items,"buffer",end<=0xa0000000u?2:0,end<=0xa0000000u?"上传缓冲在 DRAM 内":"上传缓冲越界");}
-    t1=s->p->milliseconds?s->p->milliseconds(s->p->context):0;
-    append(&o,"],\"ms\":");number(&o,(uint32_t)(t1-t0));append(&o,"}");
+    append(&o,"],\"ms\":");number(&o,(uint32_t)(t1-t0));
+    /* Boot-time serial log (gd/relocaddr/bad-block lines), read-only. The
+     * platform owns the buffer; the service only copies it into the reply. */
+    if(s->p->serial_log) {
+        char log[3200];size_t n=s->p->serial_log(log,sizeof(log));
+        append(&o,",\"serial\":\"");append_json_text(&o,log);append(&o,"\"");
+        (void)n;
+    }
+    append(&o,"}");
     reply(s,fd,200,"application/json; charset=utf-8",o.data,o.n);
 }
 /* ---- Reset key, read-only ------------------------------------------------

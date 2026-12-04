@@ -63,6 +63,15 @@ const name=document.createElement('b');name.textContent=it.id;
 const det=document.createElement('span');det.textContent=it.detail;
 row.append(dot,name,det);box.append(row);});
 ms.textContent=(v.ms||0)+' ms';
+const sb=$('diagSerialBox');sb.hidden=!v.serial;
+if(v.serial){$('diagSerial').textContent=v.serial;
+ const m=/relocaddr=0x([0-9a-f]{8})/i.exec(v.serial);
+ if(m){const reloc=parseInt(m[1],16),top=0xa0000000;
+  const spare=(top-reloc)/1048576;
+  const row=document.createElement('div');row.className='dg l2';
+  const dot=document.createElement('i'),name=document.createElement('b'),det=document.createElement('span');
+  name.textContent='reloc';det.textContent='U-Boot 重定位 0x'+m[1]+'，距 DRAM 顶 '+spare.toFixed(2)+' MiB';
+  row.append(dot,name,det);box.append(row);}}
 }catch(e){box.textContent='自检失败：'+e.message;ms.textContent='';}
 }
 $('diagRun').onclick=runDiag;
