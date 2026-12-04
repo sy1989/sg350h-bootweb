@@ -3,6 +3,8 @@
 # Build outputs (tools/build.py + tools/mk_*.py). Attach flashable images to a
 # release instead of committing ~160 KiB of new blobs on every commit.
 out/
+# CI 编出来的诊断内核（16 MiB）只在这里中转，进 release 而不进仓库
+tools/sg350h-kexec/Image-diag
 __pycache__/
 reports/local/
 *.i64
