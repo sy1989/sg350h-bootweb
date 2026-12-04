@@ -2,7 +2,7 @@
 
 这是 SG350H（含 ZWRT 与原厂固件）的独立轻量恢复程序，从 RAM 运行（uImage 加载/入口 `0x93000000`），**不是可刷的 U-Boot**。首次安装见下方「安装指南」，之后可用页面自升级。
 
-固件只有一种：`--vendor-ram` 选出的设备构建，擦写回调始终编译进去（没有只读版，只读镜像救不了砖）。写入按保护区、写窗口和运行时指纹门禁 fail-closed。真机 bring-up 尚未完成，见文末「已知限制」。
+固件只有一种：默认就编出的设备构建，擦写回调始终在里面（没有只读版，只读镜像救不了砖）。写入按保护区、写窗口和运行时指纹门禁 fail-closed。真机 bring-up 尚未完成，见文末「已知限制」。
 
 ## 安装指南
 
@@ -119,11 +119,11 @@ sync; reboot
 | 开放 U-Boot 代码区 | `--allow-uboot-write code` | 1 | `true` + `uboot_write_mode=1` | `0x20000`（BTL 仍锁死） |
 | 整段全开 | `--allow-uboot-write all`（裸写该参数等价于 `all`） | 2 | `true` + `uboot_write_mode=2` | `0x0` |
 
-两档都是 `--vendor-ram` 设备构建加上解锁参数，产物名分别是 `bootweb-sg350h-ubootcode.bin` 与 `bootweb-sg350h-ubootwrite.bin`：
+两档都是在默认设备构建上加解锁参数，产物名分别是 `bootweb-sg350h-ubootcode.bin` 与 `bootweb-sg350h-ubootwrite.bin`：
 
 ```bash
-python tools/build.py --zig <zig> --sg350h --vendor-ram --allow-uboot-write code
-python tools/build.py --zig <zig> --sg350h --vendor-ram --allow-uboot-write all
+python tools/build.py --zig <zig> --sg350h --allow-uboot-write code
+python tools/build.py --zig <zig> --sg350h --allow-uboot-write all
 # 两个 .bin 都要自己包成 uImage 才是可刷的镜像：
 python tools/mk_sg350h_img.py --bin .build/bootweb-sg350h-ubootcode.bin \
     --out out/bootweb-sg350h-ubootcode.img
@@ -175,7 +175,7 @@ python -m unittest discover -s tests -v
 构建设备固件并打包成安装镜像：
 
 ```bash
-python tools/build.py --sg350h --vendor-ram
+python tools/build.py --sg350h
 python tools/mk_sg350h_img.py                 # -> out/bootweb-sg350h.img
 ```
 

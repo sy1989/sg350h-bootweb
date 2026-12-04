@@ -156,8 +156,10 @@ def main():
                                "python": platform.python_version(), "host": platform.platform(),
                                "host_undefined_behavior_traps": not args.no_ubsan,
                                "native_fixed_x18": True, "warnings_as_errors": True}
+        # The report describes the validation-only native output, so it asks for
+        # --unadapted explicitly: the default build is the device image now.
         command = [sys.executable, str(ROOT / "tools/build.py"), "--zig", str(zig), "--lwip-dir", str(lwip),
-                   "--test-core", "--test-net", "--test-service"]
+                   "--unadapted", "--test-core", "--test-net", "--test-service"]
         if not args.no_ubsan:
             command.append("--ubsan")
         subprocess.run(command, check=True)

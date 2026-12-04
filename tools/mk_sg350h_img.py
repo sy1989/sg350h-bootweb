@@ -4,7 +4,7 @@
 The SG350H install procedure (docs/INSTALL-SG350H.md) loads bootweb with
 `nand read 0x93000000 0x4300000 <len>` and `bootm 0x93000000 serve`, so the
 uImage load address must be 0x93000000. The entry point comes from the ELF
-header produced by tools/build.py --sg350h --vendor-ram.
+header produced by tools/build.py --sg350h.
 
 The payload is the one device build (.build/bootweb-sg350h.bin): erase/write
 callbacks are always compiled in, because an image that cannot write cannot

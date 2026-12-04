@@ -15,11 +15,11 @@ bootweb 的 SG350H 镜像落在 **others 分区空闲尾部 0x4300000..0x4700000
 ```
 # Windows（zig 已解到 .build/toolchain/）
 python tools/build.py --zig .build/toolchain/zig-x86_64-windows-0.14.1/zig.exe \
-    --sg350h --vendor-ram
+    --sg350h
 python tools/mk_sg350h_img.py            # -> out/bootweb-sg350h.img
 
 # WSL / Linux（同一份产物，sha256 必须一致）
-python3 tools/build.py --sg350h --vendor-ram --zig ~/zig0141/zig
+python3 tools/build.py --sg350h --zig ~/zig0141/zig
 python3 tools/mk_sg350h_img.py
 ```
 
@@ -91,7 +91,7 @@ zig 0.14.1 从 PyPI 的 `ziglang` 包取（wheel 内就是官方编译器）：`
 | bootweb 自身窗口 | 0x4300000..0x4700000 | 可写* | 服务从 RAM 运行；覆盖后重启就回不到本页，需重刷 |
 | 其余分区 | — | 可写* | kernel0/kernel1/osgi/usercfg/… |
 
-\* 「可写」指校验层不阻止。设备构建（`--vendor-ram`）通过发现式擦写路径实现这些分区的裸分区恢复、bootcmd 编辑、重建 UBI 与整包系统写入（`系统刷写` 页）；未适配构建只做校验与读。
+\* 「可写」指校验层不阻止。默认构建就是设备构建，通过发现式擦写路径实现这些分区的裸分区恢复、bootcmd 编辑、重建 UBI 与整包系统写入（`系统刷写` 页）；`--unadapted` 的验证构建只做校验与读。
 
 页面恢复时这些范围是**按分区**发布给浏览器的（`/api/state` 的 `partitions[].writable` 与
 `protected`）：单个分区仍用 `/api/upload/restore/<分区名>/...`；整片写则用新增的绝对地址路由
@@ -132,11 +132,11 @@ env 是 boot 尾部子区、不单独占 mtd，也不随整片写：整块读写
 | 整段全开 | `--allow-uboot-write all` | 2 | 无 |
 
 ```
-python tools/build.py --zig <zig> --sg350h --vendor-ram --allow-uboot-write code
-python tools/build.py --zig <zig> --sg350h --vendor-ram --allow-uboot-write all
+python tools/build.py --zig <zig> --sg350h --allow-uboot-write code
+python tools/build.py --zig <zig> --sg350h --allow-uboot-write all
 ```
 
-两档都是在 `--vendor-ram` 设备构建上加解锁参数。产物是
+两档都是在默认设备构建上加解锁参数。产物是
 `bootweb-sg350h-ubootcode.bin` / `bootweb-sg350h-ubootwrite.bin`，还要自己包成 uImage：
 
 ```
@@ -210,7 +210,7 @@ mv /etc/rc.button/reset.off /etc/rc.button/reset    # 用完恢复
 电脑设静态 `192.168.1.3/24`，无需网关。地址/端口/窗口均可编译期改：
 
 ```
-python tools/build.py --sg350h --vendor-ram --ip 192.168.1.2 --port 80 --probe-ms 5000
+python tools/build.py --sg350h --ip 192.168.1.2 --port 80 --probe-ms 5000
 ```
 
 同一次构建里 lwIP netif、监听端口和页面读的是同一组宏（`BW_IPV4`/`BW_PORT`/
@@ -646,7 +646,7 @@ mtd read kernel1 0x88000000 0 0x2000000; bootm 0x880001e0#conf@133   ← 能启�
 
 | 镜像 | 构建 | 写窗口 | 用途 |
 |---|---|---|---|
-| `out/bootweb-sg350h.img` | `tools/build.py --zig ... --sg350h --vendor-ram` | bootweb 窗口 + 裸分区恢复（受保护表限制） | 安装与网页自升级都用它 |
+| `out/bootweb-sg350h.img` | `tools/build.py --zig ... --sg350h` | bootweb 窗口 + 裸分区恢复（受保护表限制） | 安装与网页自升级都用它 |
 
 写 U-Boot 区的那两档另行打包，产物名带档位（`bootweb-sg350h-ubootcode.img` /
 `bootweb-sg350h-ubootwrite.img`），见上文「三档」。

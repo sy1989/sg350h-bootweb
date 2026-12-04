@@ -1473,9 +1473,11 @@ class SourceTests(unittest.TestCase):
         self.assertIn("capabilities = 0", source.replace("p->nand.", ""))
         library = (ROOT / "tools/build.py").read_text()
         self.assertIn("vendor_unverified.c", library)
-        self.assertIn("--vendor-ram", library)
-        # One device build: the write callbacks are always compiled in, because
-        # a read-only recovery image cannot recover anything.
+        # The device build is the default: no flag selects it, --unadapted is
+        # the explicit way to get the validation-only output instead.
+        self.assertNotIn("--vendor-ram", library)
+        self.assertIn("--unadapted", library)
+        self.assertIn("adapter/vendor_ram.c", library)
         self.assertNotIn("--vendor-write", library)
         self.assertIn('"-DBW_VENDOR_WRITE_ENABLE=1"', library)
 
@@ -1529,7 +1531,7 @@ class SourceTests(unittest.TestCase):
         self.assertIn("bw_nand_read(0, BW_PROBE_START, bw_upload, BW_PROBE_SIZE)", source)
         self.assertIn("bw_sha256(bw_upload, BW_PROBE_SIZE, base)", source)
         self.assertIn("#define BW_PROBE_START 0x0u", source)
-        # --vendor-ram must compile the measured installed base, never the
+        # The device build must compile the measured installed base, never the
         # pristine boot.bin hash, or bw_serve rejects the installed fingerprint.
         library = (ROOT / "tools/build.py").read_text()
         self.assertIn("INSTALLED_STAGE2", library)
