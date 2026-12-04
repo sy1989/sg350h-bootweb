@@ -26,6 +26,10 @@
 >
 > 现行方案：`sy1989/ZWRT` 分支 `feat/sg350h-unlocked-build`，DTS 里 `read-only` 8→4，
 > `sysupgrade -n` 换掉内核 + 重建 UBI 即可，不需要串口。
+>
+> **唯一不改 flash 的例外**：编一个 `ofpart` 忽略 `read-only` 的诊断内核，用
+> `kexec_file_load` 加载它 + initramfs 写一次。见下面「方案 B：诊断内核 Image-diag」。
+>
 > 下面 kexec / fdtpatch / mtdblkwrite 的内容保留作背景，**不要再执行**。
 
 ## mtdblkwrite（2026-12-04 实测：`/dev/mtdblock` 同样 `-EPERM`，不通）
@@ -186,6 +190,66 @@ ALL OK, rebooting
   或直接 `nand erase 0x4300000 0x80000`（U-Boot 里），无所谓——bootcmd 不指它就不影响启动。
 - env：`env` 用 `mkenv.py` 从 `boot.orig.bin` 切出原块（`restore` 只校验，写回还是走这套
   kexec 流程），或者 TTL 打断后 `setenv bootcmd zxboot; saveenv`。
+
+## 方案 B：诊断内核 Image-diag（唯一不改 flash 的写入办法）
+
+`kexec_file_load` 不接受 `--dtb`（`--command-line` 同样被忽略），所以别在 DTB 上做文章，
+改内核里的 `ofpart_core.c`：见到 `read-only` 属性也不再置 `MTD_WRITEABLE`。这是 F7005MV3
+5 分区那套的原样移植，补丁本体只有 5 行。
+
+### 出 Image-diag
+
+`sy1989/ZWRT` 分支 `feat/sg350h-unlocked-build`，workflow 勾 `diag=true`：
+
+- 编译完成、固件打包完之后跑 `tools/unlock/prepare-diag.sh`；
+- 只 `make Image`，不重打固件；但整轮 run 仍要 ~80 min（预热占大头）；
+- 产物在 artifact `image-diag-<slug>-zte-zx279133`，文件名 `Image-diag`；
+- 该步骤 `continue-on-error`，失败不影响固件产物。
+
+不需要内核树就能验补丁逻辑：
+
+```
+PATCH_ONLY=1 sh tools/unlock/prepare-diag.sh   # 打补丁（幂等，重复跑不会叠加）
+REVERT=1     sh tools/unlock/prepare-diag.sh   # 还原，应与原始文件逐字节相同
+```
+
+### 上板：分两轮写
+
+initramfs 里带哪个 payload 就写哪个，两个都没带就只探测——不再需要 `/do-write` 开关：
+
+| cpio | 写什么 | 什么时候用 |
+| --- | --- | --- |
+| `out/initramfs-probe.cpio` | 不写，只打印 `/proc/mtd`、flags、`O_RDWR` 结果 | 确认新内核里分区真的可写 |
+| `out/initramfs-web.cpio` | 只写 bootweb（others + 0x100000） | **第一轮**：bootcmd 不动，失败也照常起原系统 |
+| `out/initramfs-env.cpio` | 只写 env（boot + 0x180000） | **第二轮**：页面已验证，再改 bootcmd |
+| `out/initramfs-all.cpio` | 两个都写 | 赶时间 |
+
+```sh
+# PC
+scp -O Image-diag root@10.10.10.21:/tmp/kk/Image
+scp -O kexec fdtpatch init libz.so.1 liblzma.so.5 out/initramfs-web.cpio \
+       root@10.10.10.21:/tmp/kk/
+
+# 板端
+cd /tmp/kk && chmod +x kexec init fdtpatch
+export LD_LIBRARY_PATH=/tmp/kk
+./kexec -l --initrd=initramfs-web.cpio Image   # 只加载
+cat /sys/kernel/kexec_loaded                    # 应为 1
+./kexec -f -e                                   # -f 不能省（OpenWrt 有 /sbin/shutdown）
+```
+
+- **不要加 `-c`**（legacy 专用，`kexec_file_load` 会拒绝）；
+- **不要加 `--dtb`**（会被忽略，这正是要诊断内核的原因）；
+- 没有串口就看不到 initramfs 的输出，`init` 写完自己 `reboot`，结果靠重启后从 Linux 侧回读：
+
+```
+dd if=/dev/mtd3 bs=1024 skip=1024 count=512 2>/dev/null | md5sum
+md5sum bootweb-sg350h.img        # 两个值相等 = 写入成功
+dd if=/dev/mtd0 bs=1024 skip=1536 count=512 2>/dev/null > env-back.bin
+python mkenv.py show env-back.bin | grep bootcmd
+```
+
+两轮之间等板子自己起来（约 30 s），第二轮换 `initramfs-env.cpio` 重来一次。
 
 ## 风险与边界
 

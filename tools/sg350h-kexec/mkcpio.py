@@ -67,14 +67,19 @@ def main():
     if a.mode == "probe":
         flags.append("probe")
     else:
-        for need in (a.env, a.bootweb):
-            if not need or not os.path.exists(need):
-                sys.exit(f"write 模式需要 --env 与 --bootweb（缺 {need}）")
-        for name, path in (("env.bin", a.env), ("bootweb.img", a.bootweb)):
+        # 带哪个就写哪个：只给 --bootweb 是"先放页面、不动 bootcmd"那一轮，
+        # 只给 --env 是"页面已验证、再改启动命令"那一轮，两个都给就一次做完。
+        for name, path in (("bootweb.img", a.bootweb), ("env.bin", a.env)):
+            if not path:
+                continue
+            if not os.path.exists(path):
+                sys.exit(f"缺文件：{path}")
             if os.path.getsize(path) != 0x80000:
                 sys.exit(f"{path}: 必须是 0x80000 字节，实际 {os.path.getsize(path)}")
             files.append((name, path, False))
-        flags.append("do-write")
+        if len(files) == 2:
+            sys.exit("write 模式至少要给 --bootweb 或 --env 之一；两个都不给就用 probe")
+        flags.append("write")
     for name, path, _ in files:
         if not os.path.exists(path):
             sys.exit(f"缺文件：{path}")

@@ -7,8 +7,8 @@
  *   2) boot  + 0x180000，0x80000：U-Boot env（CRC 由 mkenv.py 算好）。
  * 每段擦/写/回读逐字节比对；任一失败就停在这一步、不打乱顺序。
  *
- * 没有 /do-write 时只探测：打印 /proc/mtd、每个分区 flags、能否 O_RDWR 打开，
- * 一个字节都不写。
+ * cpio 里不带 bootweb/env 时只探测：打印 /proc/mtd、每个分区 flags、能否 O_RDWR
+ * 打开，一个字节都不写。
  */
 #define _GNU_SOURCE
 #include <stdio.h>
@@ -182,20 +182,40 @@ int main(void)
         finish(1); return 1;
     }
 
-    if (!exists("/do-write")) {
-        msg("PROBE OK: writable mtd, no write requested\n");
-        finish(0); return 0;
-    }
-
+    /* 写什么由 cpio 里带了什么决定，不再用 /do-write 开关：
+     *   两个都没带 -> 只探测，一个字节不写；
+     *   只带 bootweb -> 先只放页面，bootcmd 不动，这一轮就算失败板子照样起原系统；
+     *   只带 env    -> 页面已验证过，再改 bootcmd；
+     *   两个都带    -> 一次做完（顺序 bootweb 在前，见下）。
+     * 分两轮的意义：没有串口时，env 是唯一会让板子起不来的写操作，让它单独一轮。 */
     {
-        unsigned wl = file_size("/bootweb.img"), el = file_size("/env.bin");
-        printf("bootweb=%u env=%u\n", wl, el);
-        if (wl != WEB_MAX) { msg("FAIL: bootweb.img must be 0x80000\n"); finish(1); return 1; }
-        if (el != ENV_SIZE) { msg("FAIL: env.bin must be 0x80000\n"); finish(1); return 1; }
-        /* 顺序有意为之：bootweb 先落盘，env 最后。env 写坏时 bootcmd 还是 zxboot，
-         * 原厂系统照常启动，只是页面没了；反过来会两头落空。 */
-        if (write_span(web_dev, WEB_OFF, wl, "/bootweb.img")) { finish(1); return 1; }
-        if (write_span(env_dev, ENV_OFF, el, "/env.bin"))     { finish(1); return 1; }
+        int have_web = exists("/bootweb.img"), have_env = exists("/env.bin");
+
+        if (!have_web && !have_env) {
+            msg("PROBE OK: writable mtd, nothing to write\n");
+            finish(0); return 0;
+        }
+
+        {
+            unsigned wl = have_web ? file_size("/bootweb.img") : 0;
+            unsigned el = have_env ? file_size("/env.bin") : 0;
+            printf("bootweb=%u%s env=%u%s\n", wl, have_web ? "" : "(skip)",
+                   el, have_env ? "" : "(skip)");
+            if (have_web && wl != WEB_MAX) {
+                msg("FAIL: bootweb.img must be 0x80000\n"); finish(1); return 1;
+            }
+            if (have_env && el != ENV_SIZE) {
+                msg("FAIL: env.bin must be 0x80000\n"); finish(1); return 1;
+            }
+            /* 顺序有意为之：bootweb 先落盘，env 最后。env 写坏时 bootcmd 还是 zxboot，
+             * 原厂系统照常启动，只是页面没了；反过来会两头落空。 */
+            if (have_web && write_span(web_dev, WEB_OFF, wl, "/bootweb.img")) {
+                finish(1); return 1;
+            }
+            if (have_env && write_span(env_dev, ENV_OFF, el, "/env.bin")) {
+                finish(1); return 1;
+            }
+        }
     }
     finish(0);
     return 0;
