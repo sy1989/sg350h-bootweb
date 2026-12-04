@@ -729,6 +729,36 @@ class F7005Tests(EngineHarness, unittest.TestCase):
         self.assertEqual(nand.events, [])
 
 
+def overlay_peb(image_seq, vol_id, lnum, payload):
+    """One mapped PEB as the kernel would leave it: EC header, VID header and
+    data. Used to prove the in-place install frees overlay LEBs instead of
+    walking past them."""
+    def crc(b):
+        return zlib.crc32(bytes(b)) ^ 0xFFFFFFFF
+    ec = bytearray(64)
+    ec[0:4] = b"UBI#"
+    ec[4] = 1
+    struct.pack_into(">Q", ec, 8, 1)          # erase counter
+    struct.pack_into(">I", ec, 16, 0x800)     # VID offset
+    struct.pack_into(">I", ec, 20, 0x1000)    # data offset
+    struct.pack_into(">I", ec, 24, image_seq)
+    struct.pack_into(">I", ec, 60, crc(ec[:60]))
+    vid = bytearray(64)
+    vid[0:4] = b"UBI!"
+    vid[4] = 1
+    vid[5] = 1                                # dynamic volume
+    struct.pack_into(">I", vid, 8, vol_id)
+    struct.pack_into(">I", vid, 12, lnum)
+    struct.pack_into(">I", vid, 20, 0x1000)   # data_size
+    struct.pack_into(">I", vid, 24, 1)        # used_ebs
+    struct.pack_into(">I", vid, 60, crc(vid[:60]))
+    peb = bytearray(b"\xff" * 0x20000)
+    peb[0:64] = ec
+    peb[0x800:0x840] = vid
+    peb[0x1000:0x1000 + len(payload)] = payload
+    return bytes(peb)
+
+
 class SG350HTests(EngineHarness, unittest.TestCase):
     """Layout 2: the ZWRT 7-partition table of star,sg350h. A package that
     passes the CONTROL/metadata/FIT/DTB gates produces a two-target plan: the
@@ -833,26 +863,45 @@ class SG350HTests(EngineHarness, unittest.TestCase):
         # third PEB, 0x240000.
         self.assertEqual(nand.read(0x240000 + 0x1000, 4), b"hsqs")
 
-    def test_second_install_rebuilds_ubi0_instead_of_keeping_the_old_overlay(self):
+    def test_second_install_wipes_only_the_used_pebs(self):
         nand = SparseNand(b"B" * 0x200000, layout="sg350h", capabilities=0x1ff,
                           sg350h_restore=True)
         rc, error = self.execute(self.package(), nand, "sg350h")
         self.assertEqual(rc, 0, error)
-        # A free PEB after the rootfs carries overlay data on the real device.
-        # Re-flashing must NOT keep it: an overlay from another build shadows
-        # new files of the same path and replays stale libraries, so bootweb
-        # always builds a clean ubi0 and leaves preserving settings to
-        # sysupgrade's whitelist.
+        # A free PEB is left alone by the in-place path: it carries no volume
+        # mapping, so there is nothing to wipe there.
         marker = b"OVERLAY!" + b"\xff" * (0x20000 - 8)
-        nand.place(0x2a0000, marker)
+        nand.place(0x800000, marker)
+        # A mapped overlay LEB (vol_id 1, lnum 0) must be freed, though: that
+        # is the PEB ubirmvol would hand back to the free pool.
+        seq = struct.unpack(">I", nand.read(0x200000 + 24, 4))[0]
+        nand.place(0x2a0000, overlay_peb(seq, 1, 0, b"OVERLAY-LEB!"))
         before = len(nand.events)
         rc, error = self.execute(self.package(), nand, "sg350h")
         self.assertEqual(rc, 0, error)
         erases = sum(1 for e in nand.events[before:] if e[0] == "erase")
-        # Every good PEB of both halves is erased, so this cannot be mistaken
-        # for the old in-place rootfs swap.
+        # Three rootfs PEBs (300 KB squashfs), the one overlay LEB and the
+        # blocks of kernel1; a full rebuild would erase all 1688.
+        self.assertLess(erases, 60, f"{erases} erases means a full rebuild")
+        self.assertEqual(nand.read(0x800000, 8), b"OVERLAY!")
+        self.assertNotEqual(nand.read(0x2a0000, 12), b"OVERLAY-LEB!")
+        self.assertEqual(nand.read(0x2a0000, 4), b"UBI#")
+        # The new squashfs really landed in the old rootfs volume.
+        self.assertEqual(nand.read(0x240000 + 0x1000, 4), b"hsqs")
+
+    def test_larger_squashfs_falls_back_to_a_full_rebuild(self):
+        nand = SparseNand(b"B" * 0x200000, layout="sg350h", capabilities=0x1ff,
+                          sg350h_restore=True)
+        rc, error = self.execute(self.package(), nand, "sg350h")
+        self.assertEqual(rc, 0, error)
+        # 3 LEBs were reserved for rootfs; 600 KB needs 5, so the volume has
+        # to grow and the only safe way is a new table.
+        before = len(nand.events)
+        rc, error = self.execute(self.package({"rootfs.ubi": squashfs(600000)}),
+                                 nand, "sg350h")
+        self.assertEqual(rc, 0, error)
+        erases = sum(1 for e in nand.events[before:] if e[0] == "erase")
         self.assertGreater(erases, 1500, f"{erases} erases means a partial rewrite")
-        self.assertNotEqual(nand.read(0x2a0000, 8), b"OVERLAY!")
 
     def test_initramfs_image_writes_only_the_slot(self):
         # A ZTE slot with no squashfs member is the RAM system: kernel1 is

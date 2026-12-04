@@ -397,8 +397,8 @@ bootweb 与固件包都不写它。
 
 - others 分区没有任何校验，重新 `nand erase 0x4300000 0x400000` 即可移除 bootweb。
 - bootcmd 改坏进不了系统：TTL 打断后 `setenv bootcmd zxboot; saveenv` 即还原。
-- ZWRT 系统起不来：在「系统刷写」页重刷正式包，整片重建 ubi0，得到一个干净系统
-  （配置不保留；要留配置得在原系统里用 `sysupgrade`）。
+- ZWRT 系统起不来：在「系统刷写」页重刷正式包，旧 overlay 一定被清掉、得到一个干净系统
+  （要留配置得在原系统里用 `sysupgrade`）。卷表健康时只擦用过的块，几秒完成。
   只想清 overlay、不换系统才用「分区刷写」页那张「重建 UBI」卡。
 - 本安装流程完全不触碰 boot/kernel/others 头部/parameter tags/GN25L95 之外的分区。
 
@@ -409,7 +409,7 @@ bootweb 与固件包都不写它。
 | 卡 | 收什么包 | 写什么 | UBI |
 |---|---|---|---|
 | 刷临时内存系统 | 带 480 B ZTE 头的 FIT，**没有** squashfs 根（`sg350h-initramfs-zteheader.bin`，约 19.7 MiB） | 只写启动槽：原厂表 `kernel0`、ZWRT 表 `kernel1` | 一个字节都不动 |
-| 刷正式系统 | 原厂 `immortalwrt-…-squashfs-sysupgrade.bin`（tar：kernel + root），或带根的单槽包 | `ubi0` + 最后写 `kernel1` | 每次都整片重建（211 MiB，十几到几十秒），旧 overlay 与配置不保留 |
+| 刷正式系统 | 原厂 `immortalwrt-…-squashfs-sysupgrade.bin`（tar：kernel + root），或带根的单槽包 | `ubi0` + 最后写 `kernel1` | 卷表健康且新包不更大 → 就地重写 `rootfs`、释放用过的 overlay 块（`ubi-wipe`）；否则整片重建（`ubi-rebuild`，211 MiB）。旧 overlay 一律不保留 |
 
 两张卡都先完整上传、逐项校验（CONTROL/BOARD、FIT、内嵌 DTB 对表、容量、ZTE 头），
 再单独确认（`/api/confirm` 带 token + 包 SHA256），**确认前不擦除任何一块**。
@@ -442,11 +442,18 @@ squashfs 现算 LEB。
 
 1. 扫 1688 个 PEB 记坏块，`reserved_pebs` 按**好块数**算（不是总块数），`rootfs_data`
    吃掉剩余全部 PEB——留空会命中首启 `avail>=32` 的 `ubirmvol + ubimkvol` 分支，白擦一次；
-2. 整片重建：擦掉两段里每一个好块，写 2 个 layout PEB、`rootfs` 静态卷、其余好块的
-   EC 头，全部使用同一个新 `image_seq`（`phase` = `ubi-rebuild`，211 MiB，十几到几十秒）；
+2. 看现有卷表：
+   - **健康**（两份 layout 可解析、`rootfs` + `rootfs_data` 都在）且新 squashfs 的 LEB 数
+     不超过旧 `rootfs` 卷 → **就地重写**：擦 `rootfs` 的那些 PEB 写新数据，把旧
+     `rootfs_data` 已映射的 LEB 擦成空闲块。卷表和 `image_seq` 都不动，空闲 PEB 保持原样，
+     所以 attach 时不会因为序列不一致去清整片（`phase` = `ubi-wipe`）；
+   - **不可用或新固件更大** → 整片重建：擦掉两段里每一个好块，写 2 个 layout PEB、
+     `rootfs` 静态卷、其余好块 EC 头，统一新 `image_seq`（`phase` = `ubi-rebuild`，
+     211 MiB，十几到几十秒）；
 3. 回读校验卷表里 `rootfs`/`rootfs_data` 都在，**最后**才写 `kernel1` 并回读。
 
-**已有的 UBI 一律不复用。** 不保留旧 `rootfs_data`，也不做「只换 rootfs」的就地替换。
+**旧 `rootfs_data` 的内容一律不保留**——就地路径也会把它的 LEB 全部释放，只是省掉了
+空闲 PEB 的擦除（见下一节）。
 
 第 3 步放最后是有意的：UBI 阶段失败时 `kernel1` 还是原来那个（原厂或内存版），设备
 还能起；只有最后一步失败才会失去引导，而那时 UBI 已经是好的。
@@ -470,26 +477,28 @@ squashfs 现算 LEB。
   的残留、废弃选项都不会跟着走。
 
 在 bootweb 里复刻官方语义需要**读写 UBIFS**（解析索引 B-tree、处理 LZO/zstd 压缩节点、
-写回 inode），这是几千行的活，写错就是直接把用户的 overlay 写坏。所以这里只做最稳的
-一件事：**每次刷出干净的 ubi0**，`rootfs_data` 交给内核首启
-`create_default_filesystem()` 新建空卷。要保留配置，在原系统里用 `sysupgrade` 做——那是
-它本来的职责，而且它有备份校验和失败回滚。
+写回 inode），这是几千行的活，写错就是直接把用户的 overlay 写坏。所以这里只做**丢弃**：
+就地路径把旧 `rootfs_data` 已映射的 LEB 全部擦成空闲块，整片路径干脆不写这个卷；无论
+哪条，内核首启都会 `create_default_filesystem()` 得到一个空 UBIFS。要保留配置，在原系统里
+用 `sysupgrade` 做——那是它本来的职责，而且它有备份校验和失败回滚。
 
 ### 擦除量和 ZWRT 官方升级的差别
 
 | 场景 | ZWRT 官方 | bootweb |
 |---|---|---|
-| 原厂 → ZWRT 首次 | `nand_attach_ubi` attach 失败 → `ubiformat` **整片 211 MiB** | 整片 211 MiB（一样） |
-| ZWRT → 新 ZWRT | `ubirmvol` + `ubimkvol` + `ubiupdatevol`，只擦 `rootfs` 卷约 **96 个 PEB（11.6 MB）** | 整片 211 MiB（多） |
-| 只清 overlay | `factoryreset` 删文件，不擦 PEB | 「重建 UBI」卡整片 211 MiB（多） |
+| 原厂 → ZWRT 首次（无 `UBI#`） | `nand_attach_ubi` attach 失败 → `ubiformat` **整片 211 MiB** | `ubi-rebuild`，整片 211 MiB（一样） |
+| ZWRT → 新 ZWRT（卷表健康、新包不更大） | `ubirmvol` + `ubimkvol` + `ubiupdatevol`，擦 `rootfs` 卷 + 已用过的 overlay LEB | `ubi-wipe`，擦同样的 PEB（一样） |
+| ZWRT → 新 ZWRT（新包更大，卷要扩容） | `ubimkvol` 换大小，仍不整片擦 | `ubi-rebuild`，整片 211 MiB（多） |
+| 只清 overlay | `factoryreset` 删文件，不擦 PEB | `ubi-wipe`（只擦用过的块）或「重建 UBI」卡（整片） |
 
-官方能省，是因为它已经有健康 UBI，走 `ubirmvol`/`ubimkvol` 让内核重新分配 LEB；bootweb
-在裸 flash 上只有擦/写两个原语，没有卷管理，也不该去猜旧 overlay 的 PEB 能不能安全复用。
-所以「原厂转 ZWRT」这个主场景双方成本相同，只有「已经是 ZWRT 再重刷」时官方更快——那种
-情况本来就该进系统用 `sysupgrade`，不需要动 bootweb。
+`ubi-wipe` 沿用了旧的 `image_seq` 和卷表，所以 attach 不会因为序列不一致去清整片；它只
+擦 `rootfs` 卷的那些 PEB 和旧 overlay 已映射的 LEB——这正是 `ubirmvol` + `ubiupdatevol`
+在设备端碰到的范围。省不掉的只有「新固件比旧 rootfs 卷大」这一种情况：静态卷要扩容，
+卷表必须重写，那就回到整片重建。
 
 时间上不要被 211 MiB 吓到：TC58BVG1S3HTA00 是 SLC、128 KiB 块，`tBERS` 约 2 ms、
-`tPROG` 约 300 µs，1688 块擦除加写 EC 头是**十几到几十秒**量级，不是几分钟。
+`tPROG` 约 300 µs，1688 块擦除加写 EC 头是**十几到几十秒**量级，不是几分钟；走 `ubi-wipe`
+时只擦几十个 PEB，是秒级。
 
 ### 只清 overlay 的「重建 UBI」卡
 

@@ -264,18 +264,26 @@ int bw_ubi_reset(const struct bw_port *p,uint32_t *skipped,void *work,
 /* ---- SG350H: kernel1 + ubi0 over the two concat halves -------------------
  * ubi0 is concat(ubiconcat0 32M @0x200000, ubiconcat1 179M @0x4c00000) with
  * kernel1 sitting in the hole between them, so every erase/write/read has to
- * translate a logical PEB number first. One mode only: always build a fresh
- * layout + rootfs + rootfs_data, with rootfs_data taking every remaining good
- * PEB so that 05_zte_ubi_overlay_prepare does not recreate it on first boot.
+ * translate a logical PEB number first. Two shapes, decided from the table:
+ *   - no usable table: build layout + rootfs + rootfs_data over every good
+ *     PEB, rootfs_data taking all the rest so 05_zte_ubi_overlay_prepare does
+ *     not recreate it on first boot (phase "ubi-rebuild");
+ *   - healthy table and a squashfs that still fits the rootfs volume: keep the
+ *     table and the image_seq, rewrite rootfs in place, free the mapped overlay
+ *     LEBs (phase "ubi-wipe").
  *
- * A previous UBI is never reused. Keeping the old rootfs_data would keep an
- * overlay written by a different build: its upper layer shadows new files of
- * the same path, its stale libraries from installed packages sit on top of
- * the new /usr/lib, and /etc/config can hold options the new build rejects.
- * Preserving settings is sysupgrade's job -- it copies a whitelist
- * (/etc/sysupgrade.conf, /lib/upgrade/keep.d) onto a fresh volume instead of
- * replaying the whole overlay. bootweb only flashes a clean system; whoever
- * needs their config edits it back from a backup.
+ * A previous UBI is never *kept*: the old rootfs_data always goes away, since
+ * its upper layer shadows new files of the same path, its stale libraries from
+ * installed packages sit on top of the new /usr/lib, and /etc/config can hold
+ * options the new build rejects. Preserving settings is sysupgrade's job -- it
+ * copies a whitelist (/etc/sysupgrade.conf, /lib/upgrade/keep.d) onto a fresh
+ * volume instead of replaying the whole overlay.
+ *
+ * What is reused is the *layout*: with a healthy table the install rewrites the
+ * rootfs LEBs in place and frees the mapped overlay LEBs, so only those PEBs
+ * are erased instead of all 1688. Free PEBs keep their headers and the
+ * image_seq is reused, which is what lets attach come up without scrubbing the
+ * rest of the device.
  *
  * kernel1 is written LAST: if the UBI phase fails, the old slot still boots
  * something. Nothing here touches the U-Boot region. */
@@ -383,6 +391,84 @@ static int sg_vtbl_find(const uint8_t *vtbl,const char *name) {
     }
     return -1;
 }
+/* Reflash rootfs in place and wipe the overlay, touching only the PEBs that
+ * carry data. The volume table, the image_seq and every free PEB stay as they
+ * are, so the next attach finds no foreign sequence and does not erase the
+ * whole device: this is what ubirmvol + ubimkvol + ubiupdatevol costs on the
+ * stock system (the rootfs LEBs plus the mapped overlay LEBs, not all 1688).
+ * rootfs is static and keeps its old reserved_pebs; a smaller squashfs pads
+ * the tail with 0xFF, which squashfs never reads (bytes_used decides).
+ * Fastmap PEBs are dropped so attach falls back to a full scan and rebuilds
+ * the mapping from the headers written below.
+ * 0 = done, 1 = cannot (caller rebuilds), -1 = error. */
+static int sg_clear_overlay(const uint8_t *root,size_t root_len,
+                            const struct bw_port *p,uint8_t *buf,
+                            const uint8_t *map,char error[BW_ERROR_SIZE]) {
+    uint8_t vtbl[UBI_VTBL_SIZE];
+    uint32_t lphys=0,lseq=0,old_pebs,new_pebs,k,seen=0;
+    int rec0,rec1,r;
+    unsigned j;
+    r=sg_find_layout(p,map,buf,&lphys,&lseq,0,error);
+    if(r<0)return -1;
+    if(r>0)return 1;                /* no table: caller rebuilds */
+    if(sg_read_peb(p,lphys,buf,error))return -1;
+    bw_copy(vtbl,buf+UBI_DATA_OFFSET,UBI_VTBL_SIZE);
+    rec0=sg_vtbl_find(vtbl,"rootfs");
+    rec1=sg_vtbl_find(vtbl,"rootfs_data");
+    if(rec0!=0||rec1<0)return 1;
+    old_pebs=bw_be32(vtbl+(size_t)rec0*UBI_VTBL_RECORD);
+    new_pebs=(uint32_t)((root_len+UBI_LEB_SIZE-1)/UBI_LEB_SIZE);
+    if(!old_pebs||!new_pebs||new_pebs>old_pebs)return 1;
+    for(k=0;k<SG_UBI_PEBS;k++) {
+        uint32_t phys,vol,lnum;
+        if(sg_is_bad(map,k))continue;
+        phys=sg_peb_at(k);
+        if(p->read(p->context,phys,buf,2*UBI_PAGE_SIZE))
+            return bw_fail(error,"UBI header read failed");
+        if(bw_be32(buf)!=0x55424923u)continue;
+        if(buf[4]&0x80u) {
+            /* Fastmap PEB (UBI_FM bit): erase it so attach scans every header
+             * instead of trusting a map that no longer matches. */
+            if(sg_erase(p,phys,error))return -1;
+            for(j=0;j<UBI_PEB_SIZE;j++)buf[j]=0xff;
+            ec_header(buf,lseq);
+            if(write_pages(p,phys,buf,1,error))return -1;
+            continue;
+        }
+        if(!sg_vid_ok(buf+UBI_VID_OFFSET))continue;
+        vol=bw_be32(buf+UBI_VID_OFFSET+8);
+        lnum=bw_be32(buf+UBI_VID_OFFSET+12);
+        if(vol==UBI_LAYOUT_ID)continue;
+        if((int)vol!=rec0&&(int)vol!=rec1)continue;
+        if(lnum>=old_pebs)continue;
+        if(sg_erase(p,phys,error))return -1;
+        for(j=0;j<UBI_PEB_SIZE;j++)buf[j]=0xff;
+        ec_header(buf,lseq);
+        if((int)vol==rec0) {
+            if(lnum<new_pebs) {
+                size_t done=(size_t)lnum*UBI_LEB_SIZE;
+                uint32_t chunk=(uint32_t)(root_len-done);
+                if(chunk>UBI_LEB_SIZE)chunk=UBI_LEB_SIZE;
+                vid_header(buf+UBI_VID_OFFSET,lseq,(uint32_t)rec0,lnum,UBI_STATIC,
+                           chunk,old_pebs,bw_crc32_ubi(root+done,chunk),0);
+                bw_copy(buf+UBI_DATA_OFFSET,root+done,chunk);
+            } else {
+                /* Pad a shrunk rootfs: a static volume needs every LEB valid. */
+                vid_header(buf+UBI_VID_OFFSET,lseq,(uint32_t)rec0,lnum,UBI_STATIC,
+                           UBI_LEB_SIZE,old_pebs,
+                           bw_crc32_ubi(buf+UBI_DATA_OFFSET,UBI_LEB_SIZE),0);
+            }
+            if(write_pages(p,phys,buf,UBI_PEB_SIZE/UBI_PAGE_SIZE,error))return -1;
+            seen++;
+        } else if(write_pages(p,phys,buf,1,error)) {
+            return -1;              /* overlay LEB: EC header only, now free */
+        }
+        if((k&15u)==0)sg_step(p,k,"ubi-wipe");
+    }
+    if(seen!=old_pebs)return 1;     /* a rootfs LEB is missing: rebuild */
+    sg_step(p,SG_UBI_PEBS,"ubi-wipe");
+    return 0;
+}
 /* Compact slot write: logical block k into the k-th good block from `base`,
  * exactly what `nand read` walks back. Spare blocks keep their old content. */
 static int sg_kernel(const struct bw_port *p,uint32_t base,const uint8_t *d,size_t n,
@@ -454,10 +540,12 @@ int bw_sg350h_install(const void *pkg,size_t pkg_len,const struct bw_result *r,
     if(sg_scan(p,bad,&good,error))return -1;
     if((uint32_t)((r->root_source_length+UBI_LEB_SIZE-1)/UBI_LEB_SIZE)+2>=good)
         return bw_fail(error,"rootfs does not fit the good PEBs of ubi0");
-    /* Always a fresh ubi0: a previous rootfs_data is NOT carried over (see the
-     * header comment). sg_build refuses nothing here, it just erases every
-     * good PEB in both halves and writes the new table. */
-    if(sg_build(root,(size_t)r->root_source_length,p,buf,bad,good,error))
+    /* Healthy table with room for the new squashfs: rewrite the rootfs LEBs in
+     * place and free every mapped overlay LEB, exactly the PEBs ubirmvol +
+     * ubiupdatevol would touch. Any other shape falls back to a full build. */
+    rc=sg_clear_overlay(root,(size_t)r->root_source_length,p,buf,bad,error);
+    if(rc<0)return -1;
+    if(rc>0&&sg_build(root,(size_t)r->root_source_length,p,buf,bad,good,error))
         return -1;
     /* Readback: the layout volume must parse and name both volumes. */
     rc=sg_find_layout(p,bad,buf,&phys,&seq,0,error);

@@ -521,7 +521,8 @@ if($('sysRamFile').files[0])sysCheck('ram');if($('sysFullFile').files[0])sysChec
 const SYS_CARDS={ram:{file:'sysRamFile',go:'sysRamGo',note:'sysRamNote',row:'sysRamRow',bar:'sysRamBar',st:'sysRamSt'},
                  full:{file:'sysFullFile',go:'sysFullGo',note:'sysFullNote',row:'sysFullRow',bar:'sysFullBar',st:'sysFullSt'}};
 const sysPick={ram:null,full:null};
-const SYS_PHASE={'ubi-scan':'扫描坏块','ubi-rebuild':'重建 UBI（整片擦写，配置不保留）',
+const SYS_PHASE={'ubi-scan':'扫描坏块','ubi-rebuild':'重建 UBI（整片擦写）',
+                 'ubi-wipe':'清空 overlay（只擦用过的块）',
                  'ubi':'写 UBI','kernel':'写启动槽','complete':'完成','upgrade-done':'完成','upgrade-failed':'失败'};
 /* Only the 512-byte ZTE header is read: offset 92/84 point at the FIT, 100/108
  * at the optional squashfs root. A root length of 0 is exactly what makes the
