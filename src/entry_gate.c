@@ -18,6 +18,6 @@ int bw_reset_entry(const struct bw_entry_io *p) {
             int want=(int)(((now-start)/250u)&1u);
             if(want!=led) {led=want;p->led(p->context,want);}
         }
-        if(now-start>=3000)return 1;
+        if(now-start>=BW_RESET_HOLD_MS)return 1;
     }}
 }

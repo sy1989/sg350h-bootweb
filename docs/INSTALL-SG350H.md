@@ -210,21 +210,29 @@ mv /etc/rc.button/reset.off /etc/rc.button/reset    # 用完恢复
 电脑设静态 `192.168.1.3/24`，无需网关。地址/端口/窗口均可编译期改：
 
 ```
-python tools/build.py --sg350h --ip 192.168.1.2 --port 80 --probe-ms 5000
+python tools/build.py --sg350h --ip 192.168.1.2 --port 80 --window-ms 10000
 ```
 
 同一次构建里 lwIP netif、监听端口和页面读的是同一组宏（`BW_IPV4`/`BW_PORT`/
-`BW_PROBE_WINDOW_MS`），不会出现“网卡一个地址、服务另一个地址”。
+`BW_BOOT_WINDOW_MS`），不会出现“网卡一个地址、服务另一个地址”。**只有这一个时间参数**：
+`--window-ms 0` 关闭自动窗口（只认 `serve`）。按住 Reset 的 3 秒是固定常量
+`BW_RESET_HOLD_MS`，不是第二个窗口，也没有对应命令行开关。
 
-### 网络触发：只有 `/recover` 算数
+### 启动窗口：`/recover` 与 Reset 并行
 
-无参数 `bootm 0x93000000`（即 bootcmd 里的写法）是**静默监听**：
+无参数 `bootm 0x93000000`（即 bootcmd 里的写法）开**一个** 10 秒窗口：
 
-1. 链路起来后开 `BW_PROBE_WINDOW_MS`（默认 5000 ms）的窗口；
+1. 先把链路和 HTTP 监听拉起来，再开 `BW_BOOT_WINDOW_MS`（默认 10000 ms）的窗口；
 2. 窗口内**只有** `GET /recover` 会激活服务：浏览器随后被 302 重定向到 `/`，页面正常；
-3. 其它任何请求（包括 `/`、`/api/state`）一律 403 并提示去 `/recover`，**不会**激活、也不会延长窗口——局域网里别的设备扫端口、路由器的 HTTP 探测都误触发不了；
-4. 窗口内 ICMP 正常回显：`ping 192.168.1.2` 通，可先确认设备在线再决定是否进恢复；
-5. 窗口到点无 `/recover` → bootweb 返回，bootcmd 继续执行 `zxboot`，原厂系统照常启动。
+3. 窗口内任意时刻**按住 Reset 满 3 秒**也能激活：按键在网络轮询钩子里采样，和 HTTP 并行，例如第 6 秒按下、第 9 秒按满即算，中途松手放弃计时。激活后直接访问 `/` 就是页面，不需要 `/recover`；
+4. 其它任何请求（包括 `/`、`/api/state`）一律 403 并提示去 `/recover`，**不会**激活、也不会延长窗口——局域网里别的设备扫端口、路由器的 HTTP 探测都误触发不了；
+5. 窗口内 ICMP 正常回显：`ping 192.168.1.2` 通，可先确认设备在线再决定是否进恢复；
+6. **激活后常驻到重启**，不再有空闲超时——刷机、导出 env 这类操作不能被计时器掐断；
+7. 窗口到点两个触发都没发生 → bootweb 返回，bootcmd 继续执行 `zxboot`，原厂系统照常启动。
+
+进门来源同时写进串口日志和 `GET /api/log`：`[bootweb] entry: reset-key (Reset hold 3000 ms, window 10000 ms)`
+或 `[bootweb] entry: /recover (HTTP)`；`/api/state` 的 `entry` 字段与页面「设备信息」的
+「进入方式」也显示同一结论，不接 TTL 也能判断是按键进的还是网页进的。
 
 页面底部「启动已安装系统」按钮（`POST /api/boot`）用于反方向操作：不重启、不写 flash，
 直接交出控制权让 bootcmd 继续启动系统。
@@ -240,10 +248,10 @@ saveenv
 
 - 镜像最小填充到 0x80000（512 KiB = 4 个整块），代码+页面超出时按 128 KiB 向上增长：文件长度、uImage 的 size 字段、`nand write` 长度和 bootcmd 的读长度始终是同一个值，不会出现「写 1.5 块、后一块是旧内容」；当前代码+页面约 294 KiB，仍在 512 KiB 内，所以 `0x80000` 现在还够用。镜像涨过 512 KiB 后，把 `nand read` 的长度一起改成实际值（页面补链会自动按选中镜像大小算）；
   `nand_read_skip_bad` 是“凑够长度为止”，多读的部分 bootm 不解析。
-- `; zxboot` 兜底：5 秒窗口内无人访问 `/recover` 即返回，原厂系统照常启动。
+- `; zxboot` 兜底：10 秒窗口内没人访问 `/recover`、也没按住 Reset 3 秒即返回，原厂系统照常启动。
 - 只想手动进入时不要改 bootcmd，保留 `bootweb` 变量即可：
   `setenv bootweb 'nand read 0x93000000 0x4300000 0x80000; bootm 0x93000000 serve'`，`saveenv`。
-- 想彻底关掉自动窗口（只认 `serve`）：`--probe-ms 0` 重新编译。
+- 想彻底关掉自动窗口（只认 `serve`）：`--window-ms 0` 重新编译。
 - env 为单副本 512 KiB（0x180000 起，CRC 覆盖整块）；写坏只会打印
   `*** Warning - bad CRC, using default environment` 后继续启动，不会变砖。
 
@@ -605,7 +613,7 @@ zxboot
 nand read 0x93000000 0x4300000 0x80000; bootm 0x93000000; zxboot
 ```
 
-第一行是默认，不进本页；第二行开机多 5 秒等待，超时回系统。不想等就随时点
+第一行是默认，不进本页；第二行开机多 10 秒窗口，没人访问 `/recover`、也没按住 Reset 3 秒就超时回系统。不想等就随时点
 「恢复系统启动命令」退回 `zxboot`。
 
 下拉只把结果填进文本框，还要再点「写入 bootcmd」才落盘。系统启动段固定 `zxboot`，
@@ -642,8 +650,8 @@ mtd read kernel1 0x88000000 0 0x2000000; bootm 0x880001e0#conf@133   ← 能启�
 2. `[bootweb] mtd candidates=` 至少 1，`rd rc=0`，BTL sha256 与上面指纹一致。
 3. `[bootweb] sg350h layout id=2`（ZWRT）或 `3`（原厂）。
 4. `eth0 mac=…` 与机身标签一致；窗口内 `ping 192.168.1.2` 应回显（ICMP 由 lwIP 应答）。
-5. 5 秒内打开 http://192.168.1.2/recover；应 302 跳到 `/`，设备信息页显示 SG350H 与布局说明。
-   直接开 http://192.168.1.2/ 只会得到 403 提示页，这是防误触发的设计。
+5. 10 秒内打开 http://192.168.1.2/recover；应 302 跳到 `/`，设备信息页显示 SG350H、布局说明和「进入方式：HTTP /recover」。
+   直接开 http://192.168.1.2/ 只会得到 403 提示页，这是防误触发的设计；换成窗口内按住 Reset 3 秒，页面「进入方式」应显示「Reset 按键（按住 3 秒）」，串口与 `/api/log` 都有 `entry: reset-key`。
 
 ## 自升级（web 通道）
 

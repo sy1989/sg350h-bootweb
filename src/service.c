@@ -19,11 +19,15 @@ struct server {
      * bw_self_upgrade() reports progress through serve_one(), which must not
      * recurse into an open connection. */
     uint32_t upgrade_pending, upgrade_len, upgrade_target;
-    /* Unattended probe window (`bootm 0x93000000` without `serve`): seen is
-     * set by the first request that is not a status poll, so a stale browser
-     * tab polling /api/state cannot silently lock the window open.
+    /* The single boot window (`bootm 0x93000000` without `serve`): seen means
+     * the service has been armed, either by GET /recover or by the Reset hold
+     * the platform reports through p->key_entry. Until then only /recover is
+     * answered; once armed window_end is cleared and the service stays up.
      * boot_requested is /api/boot handing control back to U-Boot. */
     uint32_t seen, boot_requested;
+    /* How this instance was entered, for the serial log and /api/state:
+     * 0 = explicit `serve` (no window), 1 = GET /recover, 2 = Reset hold. */
+    uint32_t entry_source;
     /* ZWRT reset: set by /api/ubi-reset (1 = format both concat halves,
      * /api/ubi-reset/overlay = 2 = drop only the overlay), executed after the
      * reply so progress can be polled. ubi_skipped (bad blocks skipped by the
@@ -182,12 +186,17 @@ static void layouts(struct server *s,int fd) {
 static void state(struct server *s,int fd,int code) {
     static const char *states[]={"idle","receiving","validating","ready","queued","writing","success","failed","cancelled"};
     static const char *layouts[]={"d840n-ubi","f7005","sg350h","sg350h-stock"};
+    static const char *entries[]={"serve","recover","reset-key"};
     struct output o;unsigned i;const struct bw_layout_info *li;bw_zero(&o,sizeof(o));
     /* Report the board actually detected at runtime, not the compile-time
      * default: an F7005 build used to claim skyworth_sk-d840n here, which made
      * the page display the wrong model and would reject its own packages. */
     li=bw_layout_info(s->task.layout);
     append(&o,"{\"version\":\"");append(&o,BW_VERSION);
+    /* Which trigger started this instance: the page and /api/log both show it,
+     * so a boot entered on the button can be told apart from one opened with
+     * /recover (or a TTL `serve`) without a serial cable. */
+    append(&o,"\",\"entry\":\"");append(&o,entries[s->entry_source<=2u?s->entry_source:0u]);
     append(&o,"\",\"board\":\"");append(&o,li?li->board:BW_BOARD);
     append(&o,"\",\"model\":\"");append(&o,li?li->model:BW_BOARD);
     append(&o,"\",\"mode\":\"native\",\"notice\":\"");
@@ -427,7 +436,7 @@ static void diag_run(struct server *s,int fd) {
     append(&o,"}");
     reply(s,fd,200,"application/json; charset=utf-8",o.data,o.n);
 }
-/* ---- Reset key, read-only ------------------------------------------------
+/* ---- Reset key -----------------------------------------------------------
  * ZWRT source agrees with this image on all four numbers:
  *   zx279133-star-sg350h.dts  button-reset gpios = <&gpio0 0 ACTIVE_LOW>
  *   zx279133.dtsi             gpio0 gpio-ranges = <&pinctrl 0 14 1>
@@ -436,28 +445,47 @@ static void diag_run(struct server *s,int fd) {
  *                             gpio_mux_ranges entry {14,1,1} => GPIO is 1
  *   gpio driver               DIR at +0x00 (1=output), DATA at +0x14, bit =
  *                             line, readw
- * NOTHING here writes: an unexpected mux or an output direction is reported,
- * never repaired - an unverified GPIO mux must not be touched. Reading an
- * aperture this U-Boot may not have mapped would fault and kill the service,
- * so this is a route the operator asks for; the auto-run self test never
- * calls it. */
+ * The vendor U-Boot leaves pin14 at function 0, so a plain read always shows
+ * "not GPIO". The boot gate therefore claims the 2-bit mux field, samples and
+ * restores; this route does exactly the same thing on request, so the page can
+ * show a real reading instead of a permanent "invalid".
+ * Only the mux field is written and it is restored immediately; DIR and the
+ * output registers are never touched, and a mux write that does not read back
+ * is reported rather than trusted. Reading an aperture this U-Boot may not have
+ * mapped would fault and kill the service, so this stays a route the operator
+ * asks for; the auto-run self test never calls it. */
 static void key_read(struct server *s,int fd) {
 #if defined(__aarch64__)
-    struct output o;uint32_t mux;unsigned field,dir,raw;const char *detail;
+    struct output o;uint32_t mux,orig;unsigned field,dir,raw,claimed=0,ok=0;
+    const char *detail;
     bw_zero(&o,sizeof(o));
-    mux=*(volatile uint32_t *)0x10e20000u;
-    field=(mux>>29)&3u;
+    orig=*(volatile uint32_t *)0x10e20000u;
+    mux=orig;field=(mux>>29)&3u;
+    if(field!=1u) {
+        /* Same read-modify-write as bw_reset_gate(): claim, verify, sample,
+         * restore. A field that does not read back leaves the reading invalid
+         * instead of silently trusting a value we did not write. */
+        *(volatile uint32_t *)0x10e20000u=(mux&~0x60000000u)|0x20000000u;
+        claimed=1;
+        mux=*(volatile uint32_t *)0x10e20000u;
+        field=(mux>>29)&3u;
+        ok=(field==1u);
+    } else ok=1u;
     dir=(unsigned)(*(volatile uint16_t *)0x10d10000u&1u);
     raw=(unsigned)(*(volatile uint16_t *)0x10d10014u&1u);
-    if(field!=1u)detail="pin14 不在 GPIO 功能（mux 不是 01），读数无效";
+    if(claimed)*(volatile uint32_t *)0x10e20000u=orig;   /* always restore */
+    if(!ok)detail="pin14 mux 写入未生效（读回仍不是 01），读数无效";
     else if(dir)detail="pin14 是输出方向，读数无效";
     else if(!raw)detail="Reset 键按下（line0 低）";
+    else if(claimed)detail="Reset 键松开（line0 高，mux 临时切换后已还原）";
     else detail="Reset 键松开（line0 高）";
     append(&o,"{\"mux\":");number(&o,field);
+    append(&o,",\"mux_orig\":");number(&o,(orig>>29)&3u);
+    append(&o,",\"claimed\":");number(&o,ok?1u:0u);
     append(&o,",\"dir\":\"");append(&o,dir?"out":"in");append(&o,"\"");
     append(&o,",\"raw\":");number(&o,raw);
-    append(&o,",\"valid\":");number(&o,(field==1u&&!dir)?1u:0u);
-    append(&o,",\"pressed\":");number(&o,(field==1u&&!dir&&!raw)?1u:0u);
+    append(&o,",\"valid\":");number(&o,(ok&&!dir)?1u:0u);
+    append(&o,",\"pressed\":");number(&o,(ok&&!dir&&!raw)?1u:0u);
     append(&o,",\"detail\":\"");append(&o,detail);append(&o,"\"}");
     reply(s,fd,200,"application/json; charset=utf-8",o.data,o.n);
 #else
@@ -573,6 +601,93 @@ static void read_route(struct server *s,int fd,const char *rest) {
     append(&o,"],\"ok\":");number(&o,ok);
     append(&o,",\"fail\":");number(&o,fail);append(&o,"}");
     reply(s,fd,200,"application/json; charset=utf-8",o.data,o.n);
+}
+/* ---- whole-env access ---------------------------------------------------
+ * The page's old "read env" only fed the bootcmd editor, so an operator who
+ * wanted to see or keep the environment had nothing to click. Both routes
+ * below serve the entire 512 KiB block through the same nand callbacks the
+ * writer uses; neither erases nor writes, and neither needs a token.
+ *
+ *   GET /api/env/text     every variable, one per line, CRC header skipped
+ *   GET /api/env/export   the raw block as a .bin download
+ *
+ * The block is 512 KiB and the only large buffer is the 128 KiB scratch, so
+ * both stream block by block instead of building a 512 KiB response. */
+static void env_text(struct server *s,int fd) {
+    uint8_t *buf;struct output h;
+    uint32_t at,end=BW_ENV_SG350H_OFFSET;int prev=0,stopped=0;
+    if(!s->p->nand.read||!s->p->scratch||s->p->scratch_capacity<BW_ERASE_SIZE) {
+        reject(s,fd,"no flash read or 128 KiB scratch buffer");return;
+    }
+    buf=(uint8_t *)s->p->scratch;
+    /* Pass 1: where does the env image end? A zero entry terminates it, and
+     * the first unreadable block terminates it too -- there is nothing honest
+     * to print past that point. Knowing the end up front keeps the response a
+     * plain Content-Length body, with no chunked framing to get wrong. */
+    for(at=BW_ENV_SG350H_OFFSET;at<BW_ENV_SG350H_OFFSET+BW_ENV_SG350H_SIZE;at+=BW_ERASE_SIZE) {
+        uint32_t i;
+        if(s->p->nand.read(s->p->nand.context,at,buf,BW_ERASE_SIZE))break;
+        /* Skip the 4-byte CRC header; its bytes may be zero and would otherwise
+         * look like a terminator before the first variable. */
+        for(i=(at==BW_ENV_SG350H_OFFSET)?4u:0u;i<BW_ERASE_SIZE;i++) {
+            int nul=(buf[i]==0);
+            if(nul&&prev) {end=at+i+1;stopped=1;break;}
+            prev=nul;
+        }
+        if(stopped)break;
+        end=at+BW_ERASE_SIZE;
+        s->p->poll(s->p->context);
+    }
+    if(end<=BW_ENV_SG350H_OFFSET) {reject(s,fd,"env block read failed");return;}
+    bw_zero(&h,sizeof(h));
+    append(&h,"HTTP/1.1 200 OK\r\nConnection: close\r\nCache-Control: no-store\r\n"
+              "X-Content-Type-Options: nosniff\r\n"
+              "Content-Type: text/plain; charset=utf-8\r\nContent-Length: ");
+    number(&h,end-BW_ENV_SG350H_OFFSET);append(&h,"\r\n\r\n");
+    if(h.overflow||transmit(s,fd,h.data,h.n))return;
+    /* Pass 2: send it. The separator is already NUL, and every NUL becomes a
+     * newline in place, so the byte count is identical to pass 1. */
+    for(at=BW_ENV_SG350H_OFFSET;at<end;at+=BW_ERASE_SIZE) {
+        uint32_t i,n=BW_ERASE_SIZE;
+        if(end-at<n)n=end-at;
+        if(s->p->nand.read(s->p->nand.context,at,buf,n))return;
+        for(i=0;i<n;i++)if(!buf[i])buf[i]='\n';
+        if(transmit(s,fd,buf,n))return;
+        s->p->poll(s->p->context);
+    }
+}
+static void env_export(struct server *s,int fd) {
+    uint8_t *buf;struct output h;
+    uint32_t at,good=0,bad=0;
+    if(!s->p->nand.read||!s->p->scratch||s->p->scratch_capacity<BW_ERASE_SIZE) {
+        reject(s,fd,"no flash read or 128 KiB scratch buffer");return;
+    }
+    buf=(uint8_t *)s->p->scratch;
+    /* Pass 1 only counts, because the count belongs in the response header and
+     * a header cannot be revised once the body has started. */
+    for(at=BW_ENV_SG350H_OFFSET;at<BW_ENV_SG350H_OFFSET+BW_ENV_SG350H_SIZE;at+=BW_ERASE_SIZE) {
+        if(s->p->nand.read(s->p->nand.context,at,buf,BW_ERASE_SIZE))bad++;else good++;
+        s->p->poll(s->p->context);
+    }
+    bw_zero(&h,sizeof(h));
+    append(&h,"HTTP/1.1 200 OK\r\nConnection: close\r\nCache-Control: no-store\r\n"
+              "X-Content-Type-Options: nosniff\r\n"
+              "Content-Type: application/octet-stream\r\n"
+              "Content-Disposition: attachment; filename=\"env-0x180000-512K.bin\"\r\n");
+    append(&h,"X-Bootweb-Env-Good-Chunks: ");number(&h,good);
+    append(&h,"\r\nX-Bootweb-Env-Bad-Chunks: ");number(&h,bad);
+    append(&h,"\r\nContent-Length: ");number(&h,BW_ENV_SG350H_SIZE);append(&h,"\r\n\r\n");
+    if(h.overflow||transmit(s,fd,h.data,h.n))return;
+    /* An unreadable block is padded with 0xFF and counted above: a short file
+     * would look complete and be trusted, a documented hole will not. */
+    for(at=BW_ENV_SG350H_OFFSET;at<BW_ENV_SG350H_OFFSET+BW_ENV_SG350H_SIZE;at+=BW_ERASE_SIZE) {
+        uint32_t i;
+        if(s->p->nand.read(s->p->nand.context,at,buf,BW_ERASE_SIZE)) {
+            for(i=0;i<BW_ERASE_SIZE;i++)buf[i]=0xffu;
+        }
+        if(transmit(s,fd,buf,BW_ERASE_SIZE))return;
+        s->p->poll(s->p->context);
+    }
 }
 /* GET /api/log: the serial ring as plain text, so the page can show what the
  * device is printing without a TTL cable. Read-only, no token. */
@@ -700,22 +815,28 @@ static void serve_one(struct server *s,int fast) {
         n++;s->p->poll(s->p->context);if(n>=4&&bw_equal(header+n-4,"\r\n\r\n",4))break;
     }
     if(bw_http_parse(header,n,&r,error)) {reject(s,fd,error);goto close;}
-    /* Probe window = silent listener. ONLY the explicit /recover page arms the
-     * service; every other request (including "/" and /api/state) is answered
-     * with a one-line refusal and does NOT extend or close the window. A port
-     * scan, a router's HTTP probe or another device on the LAN therefore
-     * cannot hijack the boot into recovery. */
+    /* ONE boot window, two triggers. Until the service is armed only the
+     * explicit /recover page arms it; every other request (including "/" and
+     * /api/state) gets a one-line refusal and does NOT extend or close the
+     * window, so a port scan or another LAN device cannot hijack the boot.
+     * The other trigger is the Reset key: the platform's poll hook sets
+     * p->key_entry after a 3 s hold and bw_serve() arms the service below.
+     * Either way window_end is cleared: an entered service is permanent until
+     * reboot or /api/boot, because a flash job must not be cut by a timer. */
     if(s->window_end&&!s->seen) {
         if(bw_string(r.method,"GET")&&bw_string(r.path,"/recover")) {
             s->seen=1;
+            s->window_end=0;
+            s->entry_source=1;
+            if(s->p->log)s->p->log("[bootweb] entry: /recover (HTTP)\r\n");
             redirect(s,fd,"/");
         } else {
             /* A human who typed the bare address gets a pointer instead of a
              * dead end; scanners only learn that a recovery listener exists. */
             static const char msg[]=
                 "<!doctype html><meta charset=utf-8><title>bootweb</title>"
-                "<p>恢复服务未激活。若确需恢复，请访问 <a href=\"/recover\">/recover</a>；"
-                "否则设备将在窗口结束后正常启动。</p>";
+                "<p>恢复服务未激活。若确需恢复，请访问 <a href=\"/recover\">/recover</a>，"
+                "或按住 Reset 键 3 秒；否则设备将在窗口结束后正常启动。</p>";
             reply(s,fd,403,"text/html; charset=utf-8",msg,sizeof(msg)-1);
         }
         goto close;
@@ -727,6 +848,8 @@ static void serve_one(struct server *s,int fast) {
         else if(bw_string(r.path,"/api/bootcmd"))bootcmd_get(s,fd);
         else if(bw_string(r.path,"/api/diag"))diag_run(s,fd);
         else if(bw_string(r.path,"/api/key"))key_read(s,fd);
+        else if(bw_string(r.path,"/api/env/text"))env_text(s,fd);
+        else if(bw_string(r.path,"/api/env/export"))env_export(s,fd);
         else if(bw_string(r.path,"/api/log"))log_tail(s,fd);
         else if(prefix(r.path,"/api/scan/"))scan_route(s,fd,r.path+sizeof("/api/scan/")-1);
         else if(prefix(r.path,"/api/read/"))read_route(s,fd,r.path+sizeof("/api/read/")-1);
@@ -931,6 +1054,39 @@ static void serve_one(struct server *s,int fast) {
         if(bw_env_set(&s->writer,BW_ENV_SG350H_BLOCK_OFFSET,
                       BW_ENV_SG350H_BLOCK_SIZE,"bootcmd",text,
                       s->p->scratch,s->p->scratch_capacity,error)) {
+            reject(s,fd,error);goto close;}
+        bootcmd_probe(s);
+        state(s,fd,200);
+    } else if(bw_string(r.path,"/api/env/text")&&r.length>0) {
+        /* The whole environment as text, one `key=value` per line. Unlike the
+         * bootcmd editor this REPLACES every variable -- it is the "edit the
+         * listing you just read" path, so the page confirms first and says that
+         * anything not in the box disappears. Text lands in the idle upload
+         * buffer and the 128 KiB scratch is the rewrite work area, exactly like
+         * /api/bootcmd above. */
+        char error[BW_ERROR_SIZE];char *text=(char *)s->task.buffer;size_t at=0;
+        error[0]=0;
+        if(s->task.layout!=BW_LAYOUT_SG350H&&s->task.layout!=BW_LAYOUT_SG350H_STOCK) {
+            reject(s,fd,"env editing requires the SG350H layout");goto close;}
+        if((s->writer.capabilities&(BW_REQUIRED|BW_CAP_ENV_REPAIR))!=
+           (BW_REQUIRED|BW_CAP_ENV_REPAIR)) {
+            reject(s,fd,"env editing gate is locked");goto close;}
+        if(s->task.state!=BW_IDLE&&s->task.state!=BW_SUCCESS&&s->task.state!=BW_FAILED) {
+            reject(s,fd,"another task exists; explicit cancel required");goto close;}
+        if(r.length>65536u) {reject(s,fd,"env text is longer than 64 KiB");goto close;}
+        if(s->task.state!=BW_IDLE)bw_task_release(&s->task);
+        deadline=s->p->milliseconds(s->p->context)+60000u;
+        while(at<(size_t)r.length) {
+            size_t want=(size_t)r.length-at;int z;
+            if(want>4096)want=4096;
+            if(s->p->milliseconds(s->p->context)>=deadline)goto close;
+            z=s->p->recv(s->p->context,fd,text+at,want,10000);
+            if(z<=0||(size_t)z>want)goto close;
+            at+=(size_t)z;s->p->poll(s->p->context);
+        }
+        if(bw_env_replace_block(&s->writer,BW_ENV_SG350H_BLOCK_OFFSET,
+                                BW_ENV_SG350H_BLOCK_SIZE,text,at,
+                                s->p->scratch,s->p->scratch_capacity,error)) {
             reject(s,fd,error);goto close;}
         bootcmd_probe(s);
         state(s,fd,200);
@@ -1146,13 +1302,22 @@ int bw_serve(struct bw_platform *p) {
      bootcmd_probe(&s);}
     if(p->listen(p->context,BW_IPV4,BW_PORT))return -1;
     bw_set_poll(watchdog,&s);
-    /* Armed only for the unattended entry: the explicit `serve` flag leaves
-     * probe_ms at 0 and the service never times out. */
-    if(p->probe_ms&&p->milliseconds)
-        s.window_end=p->milliseconds(p->context)+p->probe_ms;
+    /* Only the unattended entry gets a window: the explicit `serve` flag
+     * leaves window_ms at 0, so the service never times out. */
+    if(p->window_ms&&p->milliseconds)
+        s.window_end=p->milliseconds(p->context)+p->window_ms;
     for(;;) {
         if(p->stop_requested&&p->stop_requested(p->context))break;
-        p->poll(p->context);serve_one(&s,0);
+        p->poll(p->context);
+        /* The adapter samples Reset inside its poll hook (the same loop that
+         * pumps lwIP), so a 3 s hold arms the service even while a slow HTTP
+         * body is arriving. /recover and the key are parallel, not sequential,
+         * and both use this one window. */
+        if(s.window_end&&!s.seen&&p->key_entry) {
+            s.seen=1;s.window_end=0;s.entry_source=2;
+            if(p->log)p->log("[bootweb] entry: reset-key (service armed by the button)\r\n");
+        }
+        serve_one(&s,0);
         if(s.upgrade_pending) {
             char uerr[BW_ERROR_SIZE];uerr[0]=0;
             s.upgrade_pending=0;
@@ -1205,7 +1370,10 @@ int bw_serve(struct bw_platform *p) {
         /* Hand-back points, both deliberately AFTER any queued task has run:
          * never abandon an erase/write that the operator already confirmed. */
         if(s.boot_requested) {s.phase="boot";break;}
-        if(s.window_end&&!s.seen&&p->milliseconds(p->context)>=s.window_end) {
+        /* An unarmed window that expires is a normal boot. Once armed,
+         * window_end is 0, so an active recovery session is never cut. */
+        if(s.window_end&&!s.seen&&
+           p->milliseconds(p->context)>=s.window_end) {
             s.phase="window-closed";break;
         }
     }

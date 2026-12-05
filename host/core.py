@@ -227,6 +227,15 @@ class Core:
             raise ValidationError(error.value.decode() or "env set failed")
         return work
 
+    def env_replace(self, text, offset=0x180000, size=0x80000, *, port=None):
+        body = text.encode() if isinstance(text, str) else text
+        work, error = C.create_string_buffer(0x20000), C.create_string_buffer(192)
+        rc = self.lib.bw_env_replace_block(C.byref(port), offset, size, body,
+                                          len(body), work, len(work), error)
+        if rc:
+            raise ValidationError(error.value.decode() or "env replace failed")
+        return work
+
     def ubi_format_range(self, offset, size, *, seq=0x12345678, layout=True, port=None):
         work, error = C.create_string_buffer(0x20000), C.create_string_buffer(192)
         done, skipped = C.c_uint32(0), C.c_uint32(0)

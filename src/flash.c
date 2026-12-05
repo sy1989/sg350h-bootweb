@@ -92,13 +92,16 @@ int bw_span_writable(uint32_t layout,uint32_t offset,uint32_t size) {
 }
 /* --- bootweb self-upgrade (SG350H) ---------------------------------------- */
 /* The running instance executes from RAM at 0x93000000, so its flash copy at
- * 0x4300000 is plain data and can be rewritten in place. Safety ordering:
+ * 0x4300000 is plain data and can be rewritten in place. That flash copy is a
+ * complete legacy uImage -- the 64-byte header is part of what gets written,
+ * because bootcmd boots it with `bootm`. Safety ordering:
  *   1. fully validate the uImage (header CRC, data CRC, load/ep, type);
  *   2. require `target` to be 128 KiB aligned and the whole image to fit
  *      inside the 4 MiB bootweb window;
- *   3. require every block covering the image to be GOOD (the bootcmd reads
- *      raw addresses, so compaction would corrupt the image);
- *   4. write `target` once and readback-verify it.
+ *   3. count good blocks over the window and place the image compactly: bad
+ *      blocks are skipped on write, and the readback below walks the same
+ *      good-block order, so both sides agree with U-Boot's `nand read`;
+ *   4. write `target` once and readback-verify SHA256 over the slot footprint.
  * There is no staging copy: a failed/interrupted write leaves the target
  * unusable and requires TTL + tftp recovery (docs/INSTALL-SG350H.md). */
 #define BW_UPGRADE_MAGIC 0x27051956u
@@ -220,7 +223,14 @@ int bw_self_upgrade(const void *image,size_t n,uint32_t layout,uint32_t target,
      target=(uint32_t)up;}
     if(target<BW_SG350H_BOOTWEB_OFFSET||(uint64_t)target+BW_ERASE_SIZE>window_end)
         return bw_fail(error,"upgrade target outside the 4 MiB bootweb window");
-    blocks=(unsigned)((n-BW_UPGRADE_HDR+BW_ERASE_SIZE-1)/BW_ERASE_SIZE);
+    /* The slot holds the WHOLE uImage, header included: bootcmd is
+     * `nand read ... ; bootm 0x93000000`, and bootm refuses anything whose
+     * first 64 bytes are not a valid legacy header (magic 0x27051956).
+     * Writing the bare payload starts the slot with code bytes instead, so
+     * bootm reports "Bad Magic Number" and the third bootcmd word (`zxboot`)
+     * takes over -- the window never opens. Block count therefore covers
+     * header + payload. */
+    blocks=(unsigned)((n+BW_ERASE_SIZE-1)/BW_ERASE_SIZE);
     if((uint64_t)target+(uint64_t)blocks*BW_ERASE_SIZE>window_end)
         return bw_fail(error,"bootweb image exceeds the 4 MiB window from this target");
     /* Compact placement needs `blocks` good blocks between target and the
@@ -235,9 +245,8 @@ int bw_self_upgrade(const void *image,size_t n,uint32_t layout,uint32_t target,
      }
      if(good<blocks)
          return bw_fail(error,"not enough good blocks for this image in the bootweb window; choose a lower 128 KiB aligned address");}
-    upgrade_expect_sha(d+BW_UPGRADE_HDR,n-BW_UPGRADE_HDR,blocks,s8,expect);
-    if(upgrade_slot_write(p,target,"upgrade-install",d+BW_UPGRADE_HDR,
-                          n-BW_UPGRADE_HDR,blocks,s8)||
+    upgrade_expect_sha(d,n,blocks,s8,expect);
+    if(upgrade_slot_write(p,target,"upgrade-install",d,n,blocks,s8)||
        upgrade_slot_sha(p,target,blocks,s8,installed))
         return bw_fail(error,"write/readback failed; use TTL + tftp recovery");
     if(!bw_equal(installed,expect,65))

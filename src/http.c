@@ -27,6 +27,9 @@ int bw_http_parse(const void *v,size_t n,struct bw_request *r,char error[BW_ERRO
          bw_string(r->path,"/api/diag")||
          bw_string(r->path,"/api/key")||
          bw_string(r->path,"/api/log")||
+         bw_string(r->path,"/api/env")||
+         bw_string(r->path,"/api/env/text")||
+         bw_string(r->path,"/api/env/export")||
          bw_string(r->path,"/api/ubi-reset")||
          bw_string(r->path,"/api/ubi-reset/convert")||
          bw_string(r->path,"/api/ubi-reset/overlay")||

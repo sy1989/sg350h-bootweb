@@ -69,10 +69,12 @@ def main():
                              "the vendor U-Boot subnet so a laptop can keep both addresses")
     parser.add_argument("--port", type=int, default=80,
                         help="recovery service TCP port (default 80)")
-    parser.add_argument("--probe-ms", type=int, default=5000, metavar="MS",
-                        help="unattended boot (no `serve` flag) listens this long for GET /recover "
-                             "before returning to U-Boot so the bootcmd continues; 0 disables the "
-                             "window and keeps explicit `serve` as the only entry")
+    parser.add_argument("--window-ms", type=int, default=10000, metavar="MS",
+                        help="the single boot-time entry window (default 10000): inside it either "
+                             "GET /recover or holding Reset for BW_RESET_HOLD_MS (3 s, fixed) "
+                             "starts the service; once started it stays until reboot. No entry by "
+                             "the deadline means a normal boot. 0 disables the automatic window "
+                             "so only `bootm 0x93000000 serve` starts the service")
     parser.add_argument("--vendor-debug", action="store_true",
                         help="print the vendor attach trace on the console (ethstate/ethinit rc/"
                              "rxhook slot/poll rc); BW_VENDOR_DEBUG=1. Diagnostics only")
@@ -89,11 +91,14 @@ def main():
         parser.error("--ip must be a dotted quad such as 192.168.1.2")
     if not 0 < args.port < 65536:
         parser.error("--port must be 1..65535")
+    if args.window_ms < 0:
+        parser.error("--window-ms must be 0 or more (0 disables the automatic entry window)")
     ipv4 = 0
     for part in parts:
         ipv4 = (ipv4 << 8) | int(part)
-    # The address, port and probe window are single defines: the lwIP netif, the
-    # listener and /api/state all read them, so a build cannot half-move.
+    # The address, port and the ONE entry window are single defines: the lwIP
+    # netif, the listener and the gate all read them, so a build cannot
+    # half-move. The 3 s Reset hold is a fixed constant, not another knob.
     # The version is generated, never hand-edited: two images flashed on the
     # same day must be tellable apart from the page alone, which is exactly the
     # question "is this the build with the fix or the one before it".
@@ -108,9 +113,10 @@ def main():
                                  _git("rev-parse", "--short", "HEAD") or "nogit",
                                  "-dirty" if _git("status", "--porcelain") else "")
     net_flags = ["-DBW_IPV4=%uu" % ipv4, "-DBW_PORT=%du" % args.port,
-                 "-DBW_PROBE_WINDOW_MS=%du" % args.probe_ms,
+                 "-DBW_BOOT_WINDOW_MS=%du" % args.window_ms,
                  '-DBW_VERSION="' + build_version + '"']
     print("bootweb version: " + build_version)
+    print("bootweb window: %d ms (Reset hold: BW_RESET_HOLD_MS = 3 s, fixed)" % args.window_ms)
     build = ROOT / ".build"
     build.mkdir(exist_ok=True)
     flags = ["-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-fno-builtin",

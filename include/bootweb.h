@@ -63,12 +63,27 @@
 #define BW_IPV4_B ((uint8_t)((BW_IPV4 >> 16) & 0xffu))
 #define BW_IPV4_C ((uint8_t)((BW_IPV4 >> 8) & 0xffu))
 #define BW_IPV4_D ((uint8_t)(BW_IPV4 & 0xffu))
-/* Unattended boot (`bootm 0x93000000` without `serve`) listens this long for
- * the first real browser request before returning to U-Boot: a network request
- * is the trigger, a closed window is a normal boot. 0 disables the window and
- * keeps the old "probe and return" behaviour. */
-#ifndef BW_PROBE_WINDOW_MS
-#define BW_PROBE_WINDOW_MS 5000u
+/* The ONE boot-time window, measured from the moment the network listener is
+ * up. It is the only period in which the recovery service can be entered:
+ *   - GET /recover from any browser on the link arms it, or
+ *   - holding the physical Reset key for BW_RESET_HOLD_MS arms it too.
+ * Both triggers are sampled in the same loop, so either one may happen at any
+ * point inside the window (a press starting at second 6 and finishing at
+ * second 9 still counts). Whichever comes first makes the service permanent
+ * until reboot or the page's "boot installed system" button: a flash job must
+ * never be cut off by a timer. With no entry before the deadline the service
+ * returns to U-Boot and bootcmd continues into the installed system.
+ * Override at build time with `tools/build.py --window-ms <ms>`; 0 disables
+ * the automatic window entirely (only `bootm 0x93000000 serve` starts it). */
+#ifndef BW_BOOT_WINDOW_MS
+#define BW_BOOT_WINDOW_MS 10000u
+#endif
+/* How long the Reset key must stay continuously DOWN inside that window.
+ * This is a hold duration, NOT a second window: there is deliberately only
+ * one tunable time. The platform's poll hook samples the key while lwIP is
+ * pumping, so the key and /recover work in parallel. */
+#ifndef BW_RESET_HOLD_MS
+#define BW_RESET_HOLD_MS 3000u
 #endif
 
 /* Only the two SG350H tables exist: the ZWRT/ImmortalWrt table and the stock
@@ -503,6 +518,13 @@ BW_API int bw_env_get(const struct bw_port *, uint32_t offset, uint32_t size,
 BW_API int bw_env_set(const struct bw_port *, uint32_t offset, uint32_t size,
                       const char *key, const char *value,
                       void *work, size_t work_bytes, char error[BW_ERROR_SIZE]);
+/* Replace the whole block with text: one `key=value` per line, CRLF tolerated,
+ * blank lines ignored. Everything not in the text disappears, so the caller
+ * owes the operator a confirmation. Same work buffer rule as bw_env_set. */
+BW_API int bw_env_replace_block(const struct bw_port *, uint32_t offset, uint32_t size,
+                                const char *text, size_t text_bytes,
+                                void *work, size_t work_bytes,
+                                char error[BW_ERROR_SIZE]);
 
 /* Rebuild the ZWRT UBI device: erase ubiconcat0 and ubiconcat1 and write a
  * fresh empty UBI (EC headers on every good PEB, one layout volume at the head

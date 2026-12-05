@@ -40,6 +40,16 @@ int atoi(const char *s) {
  * Not pressed (or released before 3 s) → return to U-Boot immediately.
  * Held >= 3 s → proceed to bw_vendor_attach.
  *
+ * Pin map, SG350H (runtime DT + debugfs verified 2026-12-05):
+ *   Reset = gpio0 line0 = pinctrl pin14
+ *   pin14 mux  = 0x10e20000 bits[30:29], GPIO function = 01
+ *   data       = 0x10d10014 bit0, active-low (0 = pressed)
+ *   Evidence: keys/button-reset gpios=<&gpio0 0 1>, gpio-ranges line0→pin14,
+ *   debugfs pinctrl "pin 14 (p0-14): GPIO 10d10000.gpio:512", debugfs gpio
+ *   "gpio-0 (|reset) in hi" → held "in lo". Field offset cross-checked in the
+ *   vendor U-Boot binary: its pinctrl dump uses `ubfx x1,x0,#1,#2` for pin0,
+ *   i.e. pinN = [2N+2:2N+1], so pin14 = [30:29].
+ *
  * Pin map, SK-D840N (V1 bench-verified 2026-11-08):
  *   Reset = gpio0 line0 = pinctrl pin14
  *   pin14 mux  = 0x10e20000 bits[30:29], GPIO function = 01
@@ -64,17 +74,23 @@ int atoi(const char *s) {
 #define BW_RESET_DATA     0x10d10014u
 #define BW_RESET_BIT      0x10u        /* mask for line 4, not the bit number */
 #else
+/* SG350H and SK-D840N share this mapping (both: gpio0 line0 = pinctrl pin14). */
 #define BW_RESET_PINMUX   0x10e20000u
 #define BW_RESET_MUX_MASK 0x60000000u  /* bits[30:29] */
 #define BW_RESET_MUX_GPIO 0x20000000u  /* bits[30:29] = 01 */
 #define BW_RESET_DATA     0x10d10014u
 #define BW_RESET_BIT      1u
 #endif
-/* How long to wait for a press before falling back to a normal boot. Measured
- * cold-boot timing (F7005MV3, 2026-11-18): vendor key check ~3.4 s after
- * power-on, this entry ~3.7 s, so without a wait the usable press window is
- * only ~0.3 s. 3 s widens it to ~3.3 s. */
-#define BW_GATE_WAIT_MS   3000u
+/* ONE window, not three timers. The old flow blocked the boot in a 3 s
+ * "wait for a press" gate, then held the key for 3 s, and only afterwards
+ * opened a separate 5 s HTTP probe -- so /recover could not work while the
+ * key was being sampled and an unattended boot paid two waits. Now the
+ * listener starts first and the key is sampled from the platform poll hook:
+ * inside BW_BOOT_WINDOW_MS (default 10 s) both GET /recover and a
+ * BW_RESET_HOLD_MS (3 s) Reset hold arm the service, in parallel, at any
+ * point in the window. Once armed the service stays until reboot; with no
+ * entry by the deadline bootcmd continues into the installed system.
+ * tools/build.py --window-ms is the ONLY time knob; 0 disables the window. */
 
 /* Polled UART output for the Reset gate. Same ZTE variant map as
  * vendor_ram.c (DR=0x04); a short busy gap keeps the 16-deep TX FIFO safe
@@ -89,8 +105,25 @@ static void bw_gate_putc(char c) {
     while (gap--) __asm__ volatile("nop");
 }
 static void bw_gate_puts(const char *s) { while (*s) bw_gate_putc(*s++); }
+/* Fixed-width hex into a string, so the pinmux evidence goes through p->log
+ * (UART + /api/log ring) instead of only the UART. */
+static void bw_gate_hex_string(uint32_t v, char out[9]) {
+    static const char d[] = "0123456789abcdef";
+    int i;
+    for (i = 0; i < 8; i++) out[i] = d[(v >> (28 - 4 * i)) & 0xfu];
+    out[8] = 0;
+}
+/* Unsigned decimal for the build-time window constants: they are overridable
+ * per build, so the console message must print the value actually compiled in
+ * rather than a hard-coded "120s". Unused on builds that never log one. */
+static void __attribute__((unused)) bw_gate_dec32(uint32_t v) {
+    char b[10];
+    int i = 0;
+    if (!v) { bw_gate_putc('0'); return; }
+    while (v && i < (int)sizeof(b)) { b[i++] = (char)('0' + v % 10u); v /= 10u; }
+    while (i) bw_gate_putc(b[--i]);
+}
 
-#if !BW_PLATFORM_SG350H
 static uint64_t bw_gate_milliseconds(void *context) {
     uint64_t frq, v;
     (void)context;
@@ -100,19 +133,22 @@ static uint64_t bw_gate_milliseconds(void *context) {
     if (!per_ms) per_ms = 1;
     return v / per_ms;
 }
-static void bw_gate_poll(void *context) {
-    volatile uint32_t spin = 20000u;
-    (void)context;
-    while (spin--) __asm__ volatile("nop");
+/* Decimal into a NUL-terminated buffer. The entry-reason lines go through
+ * p->log (UART *and* the /api/log ring), not just bw_gate_putc, so they must
+ * be ordinary strings carrying the values that were actually compiled in. */
+static void bw_gate_dec_string(uint32_t v, char out[12]) {
+    char tmp[10];
+    int i = 0, j = 0;
+    if (!v) { out[0] = '0'; out[1] = 0; return; }
+    while (v && i < (int)sizeof(tmp)) { tmp[i++] = (char)('0' + v % 10u); v /= 10u; }
+    while (i) out[j++] = tmp[--i];
+    out[j] = 0;
 }
-#endif /* !BW_PLATFORM_SG350H */
-#if !BW_PLATFORM_SG350H
 static int bw_reset_pressed(void *context) {
     volatile uint32_t *data = (volatile uint32_t *)BW_RESET_DATA;
     (void)context;
     return (*data & BW_RESET_BIT) ? 0 : 1;  /* active-low: 0 = pressed */
 }
-#endif
 
 /* ---- Status LEDs (F7005MV3) ------------------------------------------
  * The four panel LAN lamps (LAN1/2.5G .. LAN4) are gpio4 offsets 2..5,
@@ -187,16 +223,20 @@ static void bw_led_service_ready(void) {
 #else
 #if !BW_PLATFORM_SG350H
 static int bw_led_ready;
-static void bw_led_apply(int on) { (void)on; }
+static void __attribute__((unused)) bw_led_apply(int on) { (void)on; }
 static int bw_led_init(void) { return 0; }
 static void bw_led_cb(void *context, int on) { (void)context; (void)on; }
 static void bw_led_off(void) { }
 static void bw_led_restore(void) { }
 static void bw_led_service_ready(void) { }
 #else
-/* SG350H: the LED GPIOs have not been bench-measured, so these four stubs
- * exist only to make bootweb_entry's calls compile away to nothing. The
- * gate-only helpers (bw_led_apply/bw_led_cb/bw_led_ready) are not compiled. */
+/* SG350H: the LED GPIOs have not been bench-measured, so these stubs exist only
+ * to make bootweb_entry's calls compile away to nothing. bw_led_ready and
+ * bw_led_cb are still defined because the Reset gate builds a common
+ * bw_entry_io; they just never light anything. */
+static int bw_led_ready;
+static void __attribute__((unused)) bw_led_apply(int on) { (void)on; }
+static void bw_led_cb(void *context, int on) { (void)context; (void)on; }
 static int bw_led_init(void) { return 0; }
 static void bw_led_off(void) { }
 static void bw_led_restore(void) { }
@@ -204,160 +244,192 @@ static void bw_led_service_ready(void) { }
 #endif
 #endif
 
-/* SG350H bring-up: the Reset key sits on gpio0 line0 (vendor DTS keys@restore,
- * ZWRT button-reset), but this board's pinctrl mapping for that bank has not
- * been bench-verified, and the iron law forbids touching an unverified GPIO
- * mux. Service entry is therefore only via `bootm 0x93000000 serve`; the gate
- * gate below is compiled out and no GPIO register is read or written. */
-#if !BW_PLATFORM_SG350H
-static int bw_reset_gate(void) {
-    volatile uint32_t *pinmux = (volatile uint32_t *)BW_RESET_PINMUX;
-    uint32_t orig = *pinmux;
-    struct bw_entry_io io;
-    int rc;
-    *pinmux = (orig & ~BW_RESET_MUX_MASK) | BW_RESET_MUX_GPIO;
-    if ((*pinmux & BW_RESET_MUX_MASK) != BW_RESET_MUX_GPIO) {
-        *pinmux = orig;         /* verify failed: restore, fail-safe normal boot */
-        return 0;
-    }
-    /* Claim the lamps for the whole gate. The 3 s wait window is itself the
-     * cue to press Reset, so the four LAN lamps blink at 250 ms throughout the
-     * window and keep the same rhythm while the key is held; only entering the
-     * service switches to the 3-blink ready pattern. A normal boot pays the
-     * same 3 s and then restores mux/DIR below. */
-    bw_led_init();
-    io.context = 0;
-    /* Both pins have been bench-measured for press/release and polarity. */
-    io.gpio_verified = 1;
-    io.pressed = bw_reset_pressed;
-    io.milliseconds = bw_gate_milliseconds;
-    io.poll = bw_gate_poll;
-    io.led = bw_led_cb;
-    /* Press window. The F7005 vendor U-Boot samples the same key right after
-     * its network init and, if held, takes the TFTP upgrade branch; this entry
-     * runs only ~0.3 s later, so the operator has almost no usable window.
-     * Wait up to BW_GATE_WAIT_MS for a press before starting the 3 s hold; a
-     * key that is already down costs no extra time. A boot without the button
-     * pays the full wait, which is why the value stays small. */
-    {
-        uint64_t start = bw_gate_milliseconds(0);
-        uint64_t elapsed;
-        int last_step = -1;
-        int led = -1;
-        bw_gate_puts("\r\n[bootweb] hold Reset for 3s to enter service; waiting 3s: ");
-        while (!bw_reset_pressed(0)) {
-            elapsed = bw_gate_milliseconds(0) - start;
-            if (elapsed >= BW_GATE_WAIT_MS) break;
-            /* Window cue: 250 ms on / 250 ms off, the same rhythm the held-key
-             * heartbeat uses, so nothing changes when the key goes down. */
-            if (bw_led_ready) {
-                int on = ((elapsed / 250u) & 1u) == 0;
-                if (on != led) { led = on; bw_led_apply(on); }
-            }
-            if ((int)(elapsed / 500u) != last_step) {
-                last_step = (int)(elapsed / 500u);
-                bw_gate_putc('#');
-            }
-            bw_gate_poll(0);
-        }
-        if (bw_reset_pressed(0))
-            bw_gate_puts("\r\n[bootweb] Reset down: keep holding 3s ...\r\n");
-        else
-            bw_gate_puts("\r\n[bootweb] no Reset press: normal boot\r\n");
-    }
-    rc = bw_reset_entry(&io);
-    bw_gate_puts(rc == 1 ? "[bootweb] gate: service mode\r\n"
-                         : "[bootweb] gate: normal boot\r\n");
-    if (rc != 1) {              /* normal boot: leave the lamps as we found them */
-        bw_led_off();
-        bw_led_restore();
-    }
-    *pinmux = orig;             /* restore the Reset pin mux after sampling */
-    return rc == 1 ? 1 : 0;     /* 1 = held 3s, else normal boot */
+/* SG350H and SK-D840N share the same pin: gpio0 line0 = pinctrl pin14, mux
+ * field bits[30:29] (GPIO = 01), data 0x10d10014 bit0, active-low. The vendor
+ * U-Boot leaves that field at 00 on both boards (it never uses the key), so the
+ * gate claims the field with a read-modify-write, verifies the readback, then
+ * samples and restores the original value on the way out.
+ * Iron law: only the 2-bit mux field and the read-only DATA register are
+ * touched; DIR and the output registers are never written. If the field offset
+ * were wrong the gate simply never sees a press (the data bit would not move)
+ * and the boot stays a normal boot. */
+/* ---- Single-window Reset monitor --------------------------------------
+ * The listener is already up when this starts. Instead of blocking the boot
+ * while it waits for a key, wrap the platform poll hook: lwIP keeps serving
+ * HTTP in the foreground while EVERY poll also samples the key. A press held
+ * for BW_RESET_HOLD_MS sets p->key_entry, which bw_serve() treats exactly
+ * like GET /recover. The 2-bit pinmux field is claimed for the whole window
+ * and restored on the way out.
+ * Iron law: only that mux field and the read-only DATA register are touched;
+ * DIR and the output registers are never written. If the claim readback ever
+ * fails, only the key trigger is disabled -- /recover still works. */
+static struct bw_platform *bw_key_platform;
+static void (*bw_key_net_poll)(void *context);
+static uint32_t bw_key_mux_orig;
+static uint64_t bw_key_down_at, bw_key_window_at;
+static int bw_key_monitoring, bw_key_led_state, bw_key_step;
+
+/* Diagnostic lines go through p->log (UART *and* the /api/log ring) when the
+ * adapter provides it; the direct UART writer is the fallback. This is what
+ * lets a key-triggered entry be told apart from /recover without a TTL cable. */
+static void bw_entry_emit(struct bw_platform *p, const char *s) {
+    if (p && p->log) p->log(s);
+    else bw_gate_puts(s);
 }
-#endif /* !BW_PLATFORM_SG350H */
+static void bw_window_log(struct bw_platform *p) {
+    char win[12], hold[12];
+    bw_gate_dec_string(BW_BOOT_WINDOW_MS, win);
+    bw_gate_dec_string(BW_RESET_HOLD_MS, hold);
+    bw_entry_emit(p, "\r\n[bootweb] window open: "); bw_entry_emit(p, win);
+    bw_entry_emit(p, " ms -- GET /recover, or hold Reset "); bw_entry_emit(p, hold);
+    bw_entry_emit(p, " ms\r\n");
+}
+static void bw_entry_log(struct bw_platform *p, const char *trigger) {
+    char win[12], hold[12];
+    bw_gate_dec_string(BW_BOOT_WINDOW_MS, win);
+    bw_gate_dec_string(BW_RESET_HOLD_MS, hold);
+    bw_entry_emit(p, "\r\n[bootweb] entry: "); bw_entry_emit(p, trigger);
+    bw_entry_emit(p, " (Reset hold "); bw_entry_emit(p, hold);
+    bw_entry_emit(p, " ms, window "); bw_entry_emit(p, win);
+    bw_entry_emit(p, " ms)\r\n");
+}
+
+static void bw_key_pump(void *context) {
+    uint64_t now;
+    if (bw_key_net_poll) bw_key_net_poll(context);
+    if (!bw_key_monitoring || !bw_key_platform || bw_key_platform->key_entry) return;
+    now = bw_gate_milliseconds(0);
+    /* Window cue: one '#' per 500 ms on the UART and a 250 ms lamp heartbeat.
+     * Both run off the same clock the service uses (cntvct_el0 / cntfrq). */
+    if ((int)((now - bw_key_window_at) / 500u) != bw_key_step) {
+        bw_key_step = (int)((now - bw_key_window_at) / 500u);
+        bw_gate_putc('#');
+    }
+    if (bw_led_ready) {
+        int on = ((now - bw_key_window_at) / 250u) & 1u ? 0 : 1;
+        if (on != bw_key_led_state) { bw_key_led_state = on; bw_led_cb(0, on); }
+    }
+    if (!bw_reset_pressed(0)) { bw_key_down_at = 0; return; }
+    if (!bw_key_down_at) {
+        char hold[12];
+        bw_key_down_at = now ? now : 1u;   /* 0 is the "not held" sentinel */
+        bw_gate_dec_string(BW_RESET_HOLD_MS, hold);
+        bw_entry_emit(bw_key_platform, "\r\n[bootweb] reset: key down, hold ");
+        bw_entry_emit(bw_key_platform, hold);
+        bw_entry_emit(bw_key_platform, " ms ...\r\n");
+    } else if (now - bw_key_down_at >= BW_RESET_HOLD_MS) {
+        bw_key_platform->key_entry = 1;   /* bw_serve() arms on its next loop */
+        bw_entry_log(bw_key_platform, "reset-key");
+        bw_led_service_ready();
+    }
+}
+
+/* Both monitor entry points are compiled even with --window-ms 0 (which keeps
+ * only the explicit `serve` entry), so silence the unused-function diagnostic
+ * rather than hiding half of the gate behind a second #if. */
+static int __attribute__((unused)) bw_key_monitor_start(struct bw_platform *p) {
+    volatile uint32_t *pinmux = (volatile uint32_t *)BW_RESET_PINMUX;
+    volatile uint32_t *data = (volatile uint32_t *)BW_RESET_DATA;
+    uint32_t orig = *pinmux;
+    char hex[9];
+    bw_key_platform = p;
+    bw_key_net_poll = p->poll;
+    bw_key_down_at = 0;
+    bw_key_window_at = bw_gate_milliseconds(0);
+    bw_key_step = -1;
+    bw_key_led_state = -1;
+    p->key_entry = 0;
+    /* Register evidence: U-Boot leaves the field at 00; we claim only the
+     * 2-bit field as GPIO, verify the readback, then sample DATA read-only. */
+    bw_gate_hex_string(orig, hex);
+    bw_entry_emit(p, "\r\n[bootweb] reset: mux="); bw_entry_emit(p, hex);
+    if ((orig & BW_RESET_MUX_MASK) == BW_RESET_MUX_GPIO) {
+        bw_entry_emit(p, " pin=gpio\r\n");
+    } else {
+        *pinmux = (orig & ~BW_RESET_MUX_MASK) | BW_RESET_MUX_GPIO;
+        if ((*pinmux & BW_RESET_MUX_MASK) != BW_RESET_MUX_GPIO) {
+            bw_gate_hex_string(*pinmux, hex);
+            bw_entry_emit(p, " claim failed="); bw_entry_emit(p, hex);
+            bw_entry_emit(p, ", restoring\r\n");
+            *pinmux = orig;      /* verify failed: restore, keep /recover usable */
+            return 0;
+        }
+        bw_gate_hex_string(*pinmux, hex);
+        bw_entry_emit(p, " claimed="); bw_entry_emit(p, hex);
+        bw_entry_emit(p, "\r\n");
+    }
+    bw_gate_hex_string(*data, hex);
+    bw_entry_emit(p, "[bootweb] reset: data="); bw_entry_emit(p, hex);
+    bw_entry_emit(p, (*data & BW_RESET_BIT) ? " released\r\n" : " pressed\r\n");
+    bw_key_mux_orig = orig;
+    bw_led_init();
+    bw_key_monitoring = 1;
+    p->poll = bw_key_pump;     /* from now on every lwIP poll samples the key */
+    bw_window_log(p);
+    return 1;
+}
+static void __attribute__((unused)) bw_key_monitor_stop(struct bw_platform *p) {
+    if (!bw_key_monitoring) return;
+    bw_key_monitoring = 0;
+    p->poll = bw_key_net_poll;
+    if (!p->key_entry) { bw_led_off(); bw_led_restore(); }
+    *(volatile uint32_t *)BW_RESET_PINMUX = bw_key_mux_orig;
+    bw_key_platform = 0;
+    bw_entry_emit(p, "\r\n[bootweb] service exited: continuing boot\r\n");
+}
 
 int bootweb_entry(int argc,char *const argv[]) {
-    struct bw_platform p;unsigned char *b;int gate,force,i;
+    struct bw_platform p;unsigned char *b;int force,i;
     /* U-Boot enters here with x18 = gd. This image is built without a reserved
      * x18, so capture it before any compiled body (including the BSS wipe) can
      * reuse the register; vendor_ram.c restores it around every call back into
      * the resident U-Boot code. */
     __asm__ volatile("str x18, %0" :: "m"(bw_entry_x18) : "memory");
-    /* Called by a VERIFIED command ABI, retaining the caller's SP/x18.
-     * 0x98000000 is selected from the measured DRAM map, but entry is still
-     * unproven until the serial test in section D. */
     for(b=__bss_start;b<__bss_end;b++)*b=0;memset(&p,0,sizeof(p));
     /* Second entry of the same bootm (BOOTM_STATE_OS_GO after FAKE_GO):
      * everything already ran on the first entry, so just return and let the
      * boot command continue. Only reachable when the first entry returned,
-     * i.e. the Reset gate did not enter service mode. */
+     * i.e. nobody entered the service during the single window. */
     if(bw_entry_stage==2) {
         bw_gate_puts("[bootweb] duplicate entry in same bootm: skipped\r\n");
         return 0;
     }
     bw_entry_stage=2;
-    /* Manual override (2026-11-09): `bootm 0x98000000 serve` passes "serve"
-     * as a standalone-image argument, forcing service mode without the
-     * Reset-button 3 s hold and without touching the pinmux. U-Boot's
-     * standalone boot calls entry(argc - 1, &argv[1]), so the flag lands in
-     * argv[0]; scan the whole vector. No argument keeps the original gate. */
+    /* `bootm 0x93000000 serve` is the manual override from the TTL console:
+     * no window, no key, service stays up until reboot. U-Boot's standalone
+     * boot calls entry(argc - 1, &argv[1]), so the flag lands in argv[0];
+     * scan the whole vector. */
     force=0;
     if(argc>0&&argv)for(i=0;i<argc;i++)if(argv[i]&&!strcmp(argv[i],"serve"))force=1;
-    if(force)bw_led_init();   /* no key to press: claim lamps for the ready blink */
-    /* V3 Reset gate: held 3 s -> service. Not held: still probe read-only so a
-     * factory-sentinel or broken env can fail safe into the service too.
-     * F7005MV3 uses gpio0 line4 (pin3) and the D840N uses gpio0 line0
-     * (pin14); bw_reset_gate() selects the right pair at compile time. */
-#if BW_PLATFORM_SG350H
-    gate=force;                 /* serve flag only; no unverified GPIO is touched */
-#else
-    gate=force?1:bw_reset_gate();
-#endif
-    if(gate)bw_led_service_ready();   /* 3 short blinks, then steady on */
-    if(bw_vendor_probe(&p)) {
-        if(!gate) { bw_led_off(); bw_led_restore(); }
-        return gate?1:0;
+    /* Read-only bring-up first: nothing a key or a packet does may change what
+     * this image is allowed to touch. Every failure below is a normal boot. */
+    if(bw_vendor_probe(&p)) {bw_led_off();bw_led_restore();return 0;}
+    /* The network MUST be up before the window starts: both triggers are
+     * served from the very same bw_serve() loop, so neither may block the
+     * other. That is the whole point of the single-window design. */
+    if(bw_vendor_net(&p)) {bw_led_off();bw_led_restore();return 0;}
+    if(force) {
+        bw_led_init();bw_led_service_ready();
+        bw_entry_log(&p,"serve");
+        return bw_serve(&p);           /* window_ms = 0: run until reboot */
     }
-    /* The D840N env block lives at 0x180000; the F7005 one is at 0x280000 and
-     * carries a different template, so layout 1 deliberately reports it as
-     * unknown and never repairs it (see service.c).  Probing 0x180000 here
-     * would read U-Boot's own image, fail the CRC and force the web service on
-     * every normal boot. */
-#if BW_PLATFORM_SG350H
-    if(!gate&&(p.layout==BW_LAYOUT_SG350H||p.layout==BW_LAYOUT_SG350H_STOCK)) {
-        /* Network-triggered recovery (2026-12-03): an unattended boot brings
-         * the link up and listens for a browser for BW_PROBE_WINDOW_MS. The
-         * first real request turns this into the normal service; no request
-         * returns 0, so the bootcmd that launched this image (`bootm ...;
-         * zxboot`) continues into the installed system. Every failure is a
-         * normal boot, never a hang, and probe mode never writes flash. */
-#if BW_PROBE_WINDOW_MS
-        if(!bw_vendor_net(&p)) {
-            bw_gate_puts("[bootweb] probe window open\r\n");
-            p.probe_ms=BW_PROBE_WINDOW_MS;
-            bw_serve(&p);
-            bw_gate_puts("[bootweb] probe window closed: continuing boot\r\n");
-        }
-#endif
-        bw_led_off(); bw_led_restore();
+#if BW_PLATFORM_SG350H && BW_BOOT_WINDOW_MS
+    if(p.layout==BW_LAYOUT_SG350H||p.layout==BW_LAYOUT_SG350H_STOCK) {
+        p.window_ms=BW_BOOT_WINDOW_MS;
+        /* A failed pinmux claim only disables the key trigger; /recover stays
+         * available for the whole window. The poll hook is restored on exit. */
+        bw_key_monitor_start(&p);
+        /* Returns on /api/boot, or when an unarmed window reaches its deadline
+         * and bootcmd's `; zxboot` boots the installed system. */
+        bw_serve(&p);
+        bw_key_monitor_stop(&p);
         return 0;
     }
 #endif
-    if(!gate&&(p.layout==BW_LAYOUT_SG350H||
-               p.layout==BW_LAYOUT_SG350H_STOCK)) {
-        /* SG350H: an unattended boot must stay a normal boot, so the service
-         * is only reached through the explicit `serve` flag or the bootcmd
-         * probe window above. */
-        bw_led_off(); bw_led_restore();
-        return 0;
-    }
-    if(!gate&&!bw_env_needs_service(&p.nand,p.scratch,p.scratch_capacity)) {
-        bw_led_off(); bw_led_restore();
-        return 0;
-    }
-    if(bw_vendor_net(&p))return 1;
-    return bw_serve(&p);
+    /* --window-ms 0 (or a non-SG350H build): no automatic entry at all, only
+     * the explicit `serve` above. p.window_ms stays 0. */
+    bw_led_off();bw_led_restore();
+    return 0;
 }
 /* uImage entry point. `bootm` starts a standalone image with the two-argument
  * application ABI (argc in w0, argv in x1) and the linker places this section

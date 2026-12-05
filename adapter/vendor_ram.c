@@ -1470,6 +1470,7 @@ int bw_vendor_probe(struct bw_platform *p) {
     char base[65];
     if (!p) return -1;
     p->serial_log = bw_serial_log_snapshot; /* read-only, for /api/diag */
+    p->log = bw_log_text; /* UART + ring: /api/log shows the entry reason too */
     /* Keep every mutating and unverified path locked until reads are proven. */
     p->nand.context = p;
     p->nand.capabilities = 0; /* every write/backup gate stays locked */

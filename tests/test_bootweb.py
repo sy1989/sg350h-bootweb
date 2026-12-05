@@ -417,6 +417,63 @@ class EnvTests(EngineHarness, unittest.TestCase):
             self.core.env_set("bootcmd", "x" * 1025, port=nand.port)
         self.assertIn("longer than 1024", str(raised.exception))
 
+    def test_env_text_replace_rewrites_the_whole_listing(self):
+        """The text editor is a whole-block replacement, not an edit: what the
+        textarea says is the new env. Variables left out disappear, the CRC is
+        recomputed over the full 512 KiB, and the tail blocks keep their bytes."""
+        block = self.block([
+            (b"bootcmd", b"zxboot"),
+            (b"ethaddr", b"00:29:47:00:00:32"),
+            (b"mtdparts", b"mtdparts=nand0:262144k@0x0(whole)"),
+            (b"ipaddr", b"192.168.1.1"),
+        ])
+        block[0x40000:0x4000a] = b"TAIL-MARK!"
+        block[0:4] = struct.pack("<I", zlib.crc32(bytes(block[4:])) & 0xffffffff)
+        nand = SparseNand(nand_seed(), capabilities=0x1ff, layout="sg350h",
+                          sg350h_restore=True)
+        nand.place(0x180000, bytes(block))
+        self.assertTrue(self.core.env_check_block(port=nand.port).crc_ok)
+
+        text = ("bootcmd=nand read 0x93000000 0x4300000 0x80000; bootm 0x93000000; zxboot\n"
+                "ethaddr=00:29:47:00:00:32\n"
+                "baudrate=115200\n")
+        self.core.env_replace(text, port=nand.port)
+
+        status = self.core.env_check_block(port=nand.port)
+        self.assertTrue(status.crc_ok, "the rebuilt block must carry a valid CRC")
+        self.assertEqual(self.core.env_get("bootcmd", port=nand.port),
+                         "nand read 0x93000000 0x4300000 0x80000; bootm 0x93000000; zxboot")
+        self.assertEqual(self.core.env_get("baudrate", port=nand.port), "115200")
+        raw = nand.read(0x180000, 0x80000)
+        self.assertIn(b"baudrate=115200\0", raw)
+        self.assertNotIn(b"mtdparts=", raw, "variables absent from the text are gone")
+        self.assertNotIn(b"ipaddr=", raw)
+        self.assertEqual(raw[0x40000:0x4000a], b"TAIL-MARK!",
+                         "the tail blocks are neither erased nor rewritten")
+        erases = [off for kind, off in nand.events if kind == "erase"]
+        self.assertEqual(erases, [0x180000], "only the leading erase block is erased")
+
+    def test_env_text_replace_validates_before_erasing(self):
+        """Every line is checked before the first erase: a bad line must leave
+        the block exactly as it was, not half rewritten."""
+        block = self.block([(b"bootcmd", b"zxboot")])
+        nand = SparseNand(nand_seed(), capabilities=0x1ff, layout="sg350h",
+                          sg350h_restore=True)
+        nand.place(0x180000, bytes(block))
+        before = nand.read(0x180000, 0x80000)
+
+        for text, message in (
+                ("bootcmd=zxboot\nnot-a-pair\n", "key=value"),
+                ("boot cmd=zxboot\n", "invalid characters"),
+                ("bootcmd=line\nbreak\n", "key=value"),
+                ("bootcmd=" + "x" * 1025 + "\n", "longer than 1024"),
+                ("\n\n", "no variables")):
+            with self.assertRaises(ValidationError) as raised:
+                self.core.env_replace(text, port=nand.port)
+            self.assertIn(message, str(raised.exception))
+        self.assertEqual(nand.events, [], "nothing is erased for a rejected text")
+        self.assertEqual(nand.read(0x180000, 0x80000), before)
+
     def test_ubi_format_writes_ec_headers_and_one_layout_volume(self):
         """Rebuilding the ZWRT UBI lays an EC header on every good PEB and the
         layout volume only at the head of the concat range; the volume table is
@@ -1635,8 +1692,10 @@ class SG350HUpgradeTests(unittest.TestCase):
         image = bootweb_uimage(payload=payload)
         rc, err = self.upgrade(nand, image)
         self.assertEqual(rc, 0, err)
-        blocks = (len(payload) + 0x1FFFF) // 0x20000
-        footprint = payload.ljust(blocks * 0x20000, b"\xff")
+        # Header included: the slot must be bootable with `bootm`, so the
+        # 64-byte legacy header is the first thing written.
+        blocks = (len(image) + 0x1FFFF) // 0x20000
+        footprint = image.ljust(blocks * 0x20000, b"\xff")
         # Only the target is written; there is no staging copy anywhere else.
         self.assertEqual(self.slot(nand, 0x4300000, blocks), footprint)
         self.assertEqual(self.slot(nand, 0x4500000, 1), b"\xff" * 0x20000)
@@ -1649,8 +1708,8 @@ class SG350HUpgradeTests(unittest.TestCase):
         image = bootweb_uimage(payload=payload)
         rc, err = self.upgrade(nand, image, target=0x4500000)
         self.assertEqual(rc, 0, err)
-        blocks = (len(payload) + 0x1FFFF) // 0x20000
-        footprint = payload.ljust(blocks * 0x20000, b"\xff")
+        blocks = (len(image) + 0x1FFFF) // 0x20000
+        footprint = image.ljust(blocks * 0x20000, b"\xff")
         self.assertEqual(self.slot(nand, 0x4500000, blocks), footprint)
         # The boot slot is untouched when a custom target is used.
         self.assertEqual(self.slot(nand, 0x4300000, 1), b"\xff" * 0x20000)
@@ -1666,7 +1725,7 @@ class SG350HUpgradeTests(unittest.TestCase):
         rc, err = self.upgrade(nand, image, target=0x4300001)
         self.assertEqual(rc, 0, err)
         self.assertEqual(self.slot(nand, 0x4320000, 1),
-                         image[64:].ljust(0x20000, b"\xff"))
+                         image.ljust(0x20000, b"\xff"))
         self.assertEqual(self.slot(nand, 0x4300000, 1), b"\xff" * 0x20000)
         for label, target in [("below window", 0x4200000),
                               ("above window", 0x4700000)]:
@@ -1718,9 +1777,9 @@ class SG350HUpgradeTests(unittest.TestCase):
         image = bootweb_uimage(payload=payload)
         rc, err = self.upgrade(nand, image)
         self.assertEqual(rc, 0, err)
-        blocks = (len(payload) + 0x1FFFF) // 0x20000
+        blocks = (len(image) + 0x1FFFF) // 0x20000
         self.assertEqual(self.slot(nand, 0x4320000, blocks),
-                         payload.ljust(blocks * 0x20000, b"\xff"))
+                         image.ljust(blocks * 0x20000, b"\xff"))
         # The bad block itself is never erased or written.
         self.assertEqual(self.slot(nand, 0x4300000, 1), b"\xff" * 0x20000)
         erases = [off for kind, off in nand.events if kind == "erase"]

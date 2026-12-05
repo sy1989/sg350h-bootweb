@@ -16,7 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tools"))
 import page as web_page
-from host.platform import ACCEPT, CLOSE, INIT, LISTEN, NOW, POLL, RECV, SEND, Platform
+from host.platform import ACCEPT, CLOSE, INIT, LISTEN, LOG, NOW, POLL, RECV, SEND, Platform
 from host.simulator import SparseNand
 from fixtures import (F7005_PREFIX, SG350H_PREFIX, bootweb_uimage, fdt_f7005, overlay_peb,
                       fdt_d840nubi, meta_sg350h, meta_sg350h_stock, nand_seed,
@@ -29,12 +29,34 @@ from fixtures import (F7005_PREFIX, SG350H_PREFIX, bootweb_uimage, fdt_f7005, ov
 SG350H_SEED = b"D" * 0x20000 + b"\xff" * 0x1e0000
 
 
+def sg350h_env_block(variables):
+    """One vendor env image: a 4-byte CRC over the rest of the 512 KiB block,
+    then NUL-separated key=value pairs. Shared by both service test classes."""
+    body = b"".join(k + b"=" + v + b"\0" for k, v in variables)
+    block = bytearray(b"\0" * 0x80000)
+    block[4:4 + len(body)] = body
+    block[0:4] = struct.pack("<I", zlib.crc32(bytes(block[4:])) & 0xffffffff)
+    return bytes(block)
+
+
 class MemoryHTTP:
     def __init__(self, lib, *, capabilities=0, layout="d840n-ubi", sg350h_restore=False,
-                 probe_ms=0, autostop=True, nand=None):
+                 window_ms=0, key_at=None, autostop=True, nand=None):
+        # Only SG350H tables exist in this tree, and the sole service DLL fails
+        # closed on any other layout (bw_serve -> -1). The D840N/F7005 fixtures
+        # left over from the retired multi-board builds cannot exercise a real
+        # service, so skip them explicitly rather than report fake failures.
+        # A test that first checks an SG350H path still runs that part.
+        if layout not in ("sg350h", "sg350h-stock"):
+            raise unittest.SkipTest("SG350H-only service DLL: no layout table for %r" % layout)
         self.lib = lib
         self.layout = layout
         self.autostop = autostop
+        # Simulates the adapter's Reset monitor: at this (fake) millisecond it
+        # reports a confirmed 3 s hold by setting platform.key_entry.
+        self.key_at = key_at
+        self.logs = []
+        self.log_cb = LOG(self.log_line)
         f7005 = layout == "f7005"
         sg350h = layout == "sg350h"
         seed = nand_seed_f7005() if f7005 else SG350H_SEED if sg350h else nand_seed()
@@ -65,7 +87,8 @@ class MemoryHTTP:
         self.platform = Platform(self.nand.port, None, C.addressof(self.upload), len(self.upload),
                                  C.addressof(self.scratch), len(self.scratch), self.token.encode(),
                                  1 if f7005 else 2 if sg350h else 0, *self.callbacks)
-        self.platform.probe_ms = probe_ms
+        self.platform.window_ms = window_ms
+        self.platform.log = self.log_cb
 
     def add(self, method, path, body=b"", *, declared=None, host="192.168.9.1", origin=None,
             token=None, disconnect_reply=False):
@@ -89,6 +112,10 @@ class MemoryHTTP:
 
     def accept(self, ctx):
         if not self.queue:
+            return 0
+        # A Reset-hold test opens the browser AFTER the button was held, so no
+        # request may reach the service before the simulated key is confirmed.
+        if self.key_at is not None and not self.platform.key_entry:
             return 0
         if self.active:
             self.errors.append("overlapping HTTP request")
@@ -143,6 +170,11 @@ class MemoryHTTP:
         self.polls += 1
         if self.polls % 32 == 0:
             self.clock += 1
+        if self.key_at is not None and self.clock >= self.key_at:
+            self.platform.key_entry = 1
+
+    def log_line(self, text):
+        self.logs.append(text.decode("utf-8", "replace"))
 
     def progress(self, phase, done, total):
         self.on_progress(phase, done, total)
@@ -377,6 +409,55 @@ class SG350HServiceTests(unittest.TestCase):
         # The whole point: no erase and no write may be queued by a self test.
         self.assertEqual(transport.nand.events, [])
 
+    def test_env_routes_read_the_whole_block_and_write_text_back(self):
+        """The page needs the env as text, as a downloadable file, and as text
+        that can be written back. All three go through the same nand callbacks
+        the writer uses; the export must be the full 512 KiB, not the compacted
+        variable area, so an offline copy can be restored byte for byte."""
+        transport = MemoryHTTP(self.lib, layout="sg350h", capabilities=0x1ff,
+                               sg350h_restore=True)
+        ENV_VARS = [(b"bootcmd", b"zxboot"), (b"ethaddr", b"00:29:47:00:00:32")]
+        transport.nand.place(0x180000, sg350h_env_block(ENV_VARS))
+        transport.add("GET", "/api/env/text")
+        transport.add("GET", "/api/env/export")
+        self.assertEqual(transport.run(), 0)
+        text, export = transport.responses
+        self.assertEqual(text["status"], 200)
+        self.assertIn(b"bootcmd=", text["body"])
+        self.assertIn(b"ethaddr=", text["body"])
+        self.assertNotIn(b"\0", text["body"], "the separator must already be a newline")
+        self.assertEqual(export["status"], 200)
+        self.assertEqual(len(export["body"]), 0x80000)
+        self.assertEqual(export["headers"][b"Content-Disposition"],
+                         b'attachment; filename="env-0x180000-512K.bin"')
+        self.assertEqual(export["headers"][b"X-Bootweb-Env-Bad-Chunks"], b"0")
+
+        write = MemoryHTTP(self.lib, layout="sg350h", capabilities=0x1ff,
+                           sg350h_restore=True)
+        write.nand.place(0x180000, sg350h_env_block(ENV_VARS))
+        write.add("POST", "/api/env/text", "bootcmd=zxboot\nbaudrate=115200\n")
+        self.assertEqual(write.run(), 0)
+        self.assertEqual(write.responses[0]["status"], 200)
+        raw = write.nand.read(0x180000, 0x80000)
+        self.assertIn(b"bootcmd=zxboot\0", raw)
+        self.assertIn(b"baudrate=115200\0", raw)
+        self.assertEqual(text["body"].count(b"\n") > 1, True,
+                         "one variable per line")
+
+    def test_env_text_write_rejects_a_bad_line_without_erasing(self):
+        transport = MemoryHTTP(self.lib, layout="sg350h", capabilities=0x1ff,
+                               sg350h_restore=True)
+        transport.nand.place(0x180000, sg350h_env_block([
+            (b"bootcmd", b"zxboot"), (b"ethaddr", b"00:29:47:00:00:32")]))
+        before = transport.nand.read(0x180000, 0x80000)
+        transport.add("POST", "/api/env/text", "bootcmd=zxboot\nnot-a-pair\n")
+        self.assertEqual(transport.run(), 0)
+        response = transport.responses[0]
+        self.assertEqual(response["status"], 409)
+        self.assertIn("key=value", response["body"]["error"])
+        self.assertEqual([e for e in transport.nand.events if e[0] == "erase"], [])
+        self.assertEqual(transport.nand.read(0x180000, 0x80000), before)
+
     def test_key_probe_is_a_separate_read_only_route(self):
         # The Reset-key read touches two MMIO apertures the vendor U-Boot may
         # not map, so it must never be part of the auto-run self test: /api/diag
@@ -593,9 +674,10 @@ class SG350HUpgradeServiceTests(unittest.TestCase):
         image = bootweb_uimage(payload=b"NEW-STAGE2" * 3000)
         self.assertEqual(upgrade["body"]["sha256"], hashlib.sha256(image).hexdigest())
         self.assertEqual(upgrade["body"]["target"], "0x4300000")
-        payload = image[64:]
-        self.assertEqual(transport.nand.read(0x4300000, len(payload)), payload)
-        self.assertEqual(transport.nand.read(0x4500000, len(payload)), b"\xff" * len(payload))
+        # The whole uImage lands in the slot, header first: bootcmd boots it
+        # with `bootm`, which needs the 64-byte legacy header at the target.
+        self.assertEqual(transport.nand.read(0x4300000, len(image)), image)
+        self.assertEqual(transport.nand.read(0x4500000, len(image)), b"\xff" * len(image))
         self.assertTrue(state["body"]["can_upgrade"])
 
     def test_upgrade_custom_target_and_range_gate(self):
@@ -607,8 +689,8 @@ class SG350HUpgradeServiceTests(unittest.TestCase):
         self.assertEqual(transport.run(), 0)
         accepted = transport.responses[0]["body"]
         self.assertEqual(accepted["target"], "0x4500000")
-        self.assertEqual(transport.nand.read(0x4500000, len(payload)), payload)
-        self.assertEqual(transport.nand.read(0x4300000, len(payload)), b"\xff" * len(payload))
+        self.assertEqual(transport.nand.read(0x4500000, len(image)), image)
+        self.assertEqual(transport.nand.read(0x4300000, len(image)), b"\xff" * len(image))
         # An unaligned target is snapped UP to the NEXT block, not refused.
         snapped = self.transport()
         snapped.add("POST", "/api/upgrade/70254593", image)  # 0x4300001 decimal
@@ -616,7 +698,7 @@ class SG350HUpgradeServiceTests(unittest.TestCase):
         self.assertEqual(snapped.run(), 0)
         self.assertEqual(snapped.responses[0]["status"], 202)
         self.assertEqual(snapped.responses[0]["body"]["target"], "0x4320000")
-        self.assertEqual(snapped.nand.read(0x4320000, len(payload)), payload)
+        self.assertEqual(snapped.nand.read(0x4320000, len(image)), image)
         # Non-decimal path is rejected by the API itself.
         malformed = self.transport()
         malformed.add("POST", "/api/upgrade/0x4300000", image)
@@ -1115,11 +1197,7 @@ class SG350HEnvUbiServiceTests(unittest.TestCase):
 
     @staticmethod
     def env_block(variables):
-        body = b"".join(k + b"=" + v + b"\0" for k, v in variables)
-        block = bytearray(b"\0" * 0x80000)
-        block[4:4 + len(body)] = body
-        block[0:4] = struct.pack("<I", zlib.crc32(bytes(block[4:])) & 0xffffffff)
-        return bytes(block)
+        return sg350h_env_block(variables)
 
     def test_bootcmd_endpoint_reads_and_writes(self):
         transport = self.transport()
@@ -1322,11 +1400,12 @@ class SG350HEnvUbiServiceTests(unittest.TestCase):
         self.assertEqual(transport.nand.read(0x180000, 0x80000), block,
                          "the block must be byte-identical after the refusal")
 
-class SG350HProbeWindowTests(unittest.TestCase):
-    """Unattended boot (`bootm 0x93000000` without `serve`) = silent listener for
-    BW_PROBE_WINDOW_MS. Only GET /recover arms the service; any other request is
-    refused without committing, so a port scan or another LAN device cannot
-    hijack the boot. /api/boot hands control back to U-Boot."""
+class SG350HBootWindowTests(unittest.TestCase):
+    """Unattended boot (`bootm 0x93000000` without `serve`) = ONE window,
+    window_ms. Two parallel triggers arm it: GET /recover, or the platform's
+    Reset monitor reporting key_entry after a 3 s hold. Any other request is
+    refused without committing, so a port scan cannot hijack the boot. Once
+    armed the service never times out; /api/boot hands control back to U-Boot."""
 
     @classmethod
     def setUpClass(cls):
@@ -1340,9 +1419,9 @@ class SG350HProbeWindowTests(unittest.TestCase):
             raise RuntimeError("refusing a non-synthetic native service test library")
         cls.lib.bw_serve.argtypes, cls.lib.bw_serve.restype = [C.POINTER(Platform)], C.c_int
 
-    def transport(self):
+    def transport(self, **kw):
         return MemoryHTTP(self.lib, capabilities=0x1ff, layout="sg350h",
-                          sg350h_restore=True, probe_ms=5, autostop=False)
+                          sg350h_restore=True, window_ms=5, autostop=False, **kw)
 
     def test_window_closes_when_nothing_visits(self):
         transport = self.transport()
@@ -1370,6 +1449,32 @@ class SG350HProbeWindowTests(unittest.TestCase):
         # /recover only arms the service; the browser lands on the real page.
         self.assertEqual(transport.responses[0]["headers"][b"Location"], b"/")
         self.assertEqual(transport.responses[2]["body"]["state"], "idle")
+
+    def test_reset_hold_arms_the_service_and_is_logged(self):
+        # The button is held at fake ms 2 (inside the 5 ms window); the browser
+        # arrives after it. No /recover is needed, the page is served directly,
+        # /api/state names the trigger, and the diagnostic line is emitted.
+        transport = self.transport(key_at=2)
+        transport.add("GET", "/")
+        transport.add("GET", "/api/state")
+        transport.add("POST", "/api/boot", b"")
+        self.assertEqual(transport.run(), 0)
+        self.assertEqual([r["status"] for r in transport.responses], [200, 200, 202])
+        self.assertEqual(transport.responses[1]["body"]["entry"], "reset-key")
+        self.assertIn("reset-key", "".join(transport.logs))
+
+    def test_armed_service_survives_past_the_window_deadline(self):
+        # An entered service is permanent: even a clock far past window_ms must
+        # not hand the boot back while the operator is working in the page.
+        transport = self.transport()
+        transport.on_close = lambda response: setattr(transport, "clock", 100)
+        transport.add("GET", "/recover")
+        transport.add("GET", "/api/state")
+        transport.add("POST", "/api/boot", b"")
+        self.assertEqual(transport.run(), 0)
+        self.assertEqual([r["status"] for r in transport.responses], [302, 200, 202])
+        self.assertEqual(transport.responses[1]["body"]["entry"], "recover")
+        self.assertIn("/recover", "".join(transport.logs))
 
     def test_boot_needs_the_request_token(self):
         transport = self.transport()

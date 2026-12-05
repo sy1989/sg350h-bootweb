@@ -26,15 +26,25 @@ struct bw_platform {
     /* Optional serial-side exit for RAM trials, checked only BETWEEN tasks.
      * No HTTP route exposes this. Never abandons an accepted flash task. */
     int (*stop_requested)(void *);
-    /* 0 = serve until stop_requested()/reboot (`serve` flag). Non-zero = the
-     * unattended probe window: return to the caller once this many
-     * milliseconds pass without the /recover page being opened, so U-Boot can
-     * continue the normal boot. Nothing else closes the window. */
-    uint32_t probe_ms;
+    /* Non-zero = the single boot-time entry window, in milliseconds. Both
+     * GET /recover and a BW_RESET_HOLD_MS Reset hold can arm the service before
+     * it ends; once armed it runs until reboot. With no entry by the deadline
+     * bw_serve() returns and bootcmd boots the installed system. 0 = no
+     * automatic window (explicit `bootm ... serve` only). */
+    uint32_t window_ms;
+    /* Set to 1 by the platform's poll hook once the Reset key has been held
+     * continuously for BW_RESET_HOLD_MS inside the window. bw_serve() reads it
+     * to arm the service without a /recover request. Sampling lives in the
+     * adapter so key detection and lwIP keepalive share the same poll loop. */
+    uint32_t key_entry;
     /* Optional read-only serial log snapshot (boot-time diagnostics). Copies
      * up to cap bytes into dst, NUL-terminated, returns bytes copied. NULL on
      * platforms without a UART log buffer. Never exposed as a write route. */
     size_t (*serial_log)(char *dst, size_t cap);
+    /* Optional diagnostic writer: emits to the UART AND the /api/log ring,
+     * so a line printed by the entry gate is visible on both the serial cable
+     * and the self-test page. NULL on adapters without a log buffer. */
+    void (*log)(const char *text);
 };
 BW_API int bw_serve(struct bw_platform *);
 int bw_vendor_attach(struct bw_platform *, int argc, char *const argv[]);

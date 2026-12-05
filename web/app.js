@@ -78,12 +78,15 @@ row.append(dot,name,det);box.append(row);});
 ms.textContent=(v.ms||0)+' ms';
 const sb=$('diagSerialBox');sb.hidden=!v.serial;
 if(v.serial){$('diagSerial').textContent=v.serial;
- const m=/relocaddr=0x([0-9a-f]{8})/i.exec(v.serial);
+ const m=/relocaddr=0x([0-9a-f]{1,16})/i.exec(v.serial);
  if(m){const reloc=parseInt(m[1],16),top=0xa0000000;
   const spare=(top-reloc)/1048576;
   const row=document.createElement('div');row.className='dg l2';
   const dot=document.createElement('i'),name=document.createElement('b'),det=document.createElement('span');
-  name.textContent='reloc';det.textContent='U-Boot 重定位 0x'+m[1]+'，距 DRAM 顶 '+spare.toFixed(2)+' MiB';
+  /* The log prints a 32-bit field inside a 16-digit buffer (0x000000009ff41000),
+   * so print the parsed value instead of the raw match, otherwise the leading
+   * zeros look like a broken relocation base. */
+  name.textContent='reloc';det.textContent='U-Boot 重定位 0x'+reloc.toString(16)+'，距 DRAM 顶 '+spare.toFixed(2)+' MiB';
   row.append(dot,name,det);box.append(row);}}
 }catch(e){box.textContent='自检失败：'+e.message;ms.textContent='';}
 }
@@ -103,7 +106,7 @@ const box=$('keyList');box.textContent='';$('keyNote').textContent='读取中…
 try{
 const r=await fetch('/api/key',{cache:'no-store'});const v=await r.json();
 if(!r.ok)throw Error(v.error||('HTTP '+r.status));
-dgRow(box,v.valid?(v.pressed?1:2):1,'mux='+v.mux+' '+v.dir,v.detail);
+dgRow(box,v.valid?(v.pressed?1:2):1,'mux='+v.mux+(v.claimed?' (原 '+v.mux_orig+')':'')+' '+v.dir,v.detail);
 $('keyNote').textContent=v.pressed?'按住状态：松开后再读一次应变「松开」':'松开状态：按住不放再读一次应变「按下」';
 }catch(e){box.textContent='读取失败：'+e.message;$('keyNote').textContent='';}
 };
@@ -463,6 +466,7 @@ if(!canUboot)$('includeUboot').checked=false;
 $('ubootLine').classList.toggle('dim',!canUboot);
 $('side').classList.toggle('hidden',!isSG());$('shell').classList.toggle('single',!isSG());
 $('bootcmdWrite').disabled=sending||!state||!state.can_env;
+$('envTextWrite').disabled=sending||!state||!state.can_env;
 const ef=$('envfile').files[0];$('envWrite').disabled=sending||!state||!state.can_env||!ef||ef.size!==ENV_SIZE;
 $('ubiReset').disabled=sending||!state||!state.can_ubi||!rIdle;
  $('ubiNote').textContent=!state?'':state.can_ubi?(state.ubi_skipped?'上次跳过 '+state.ubi_skipped+' 个坏块':''):NO_WRITE;
@@ -481,7 +485,7 @@ const ip=v.device_ip||'',pc=ip?ip.replace(/\.(\d+)$/,(m,o)=>'.'+(+o===2?3:2)):'1
 $('addr').textContent=ip?ip+(v.device_port&&v.device_port!==80?':'+v.device_port:''):'未知';
 $('here').textContent=location.host;$('pcip').textContent=pc;
 $('limit').textContent=(v.max_squashfs_package?mb(v.max_squashfs_package)+' MiB（squashfs / 预构建 UBI）':'120 MiB');
-$('device').textContent='型号：'+model()+'\n版本：'+(v.version||'未知')+'\n板型标识：'+v.board+'\n基底：'+v.base+'\n分区布局：'+v.layout+layoutNote(v)+'\n运行方式：'+v.mode+'\n环境变量：'+(!v.env||!v.env.known?'不可用':(v.env.needs_repair?'CRC 异常（不会自动修复）':'CRC 正常')+(v.env.ethaddr?' · MAC '+v.env.ethaddr:''));
+$('device').textContent='型号：'+model()+'\n版本：'+(v.version||'未知')+'\n板型标识：'+v.board+'\n基底：'+v.base+'\n分区布局：'+v.layout+layoutNote(v)+'\n运行方式：'+v.mode+'\n进入方式：'+(v.entry==='reset-key'?'Reset 按键（按住 3 秒）':v.entry==='recover'?'HTTP /recover':v.entry==='serve'?'serve 参数':'未知')+'\n环境变量：'+(!v.env||!v.env.known?'不可用':(v.env.needs_repair?'CRC 异常（不会自动修复）':'CRC 正常')+(v.env.ethaddr?' · MAC '+v.env.ethaddr:''));
 drawParts();autoCheck();
 /* No global status pill: every operation reports on its own line -- the
  * partition cards on the progress line under their button, bootweb and UBI on
@@ -892,7 +896,7 @@ try{const r=await fetch('/api/bootcmd',{cache:'no-store'});const v=await r.json(
  $('bootcmdNote').className='hint '+(v.crc_ok?'good':'bad');
  const e=(state&&state.env)||{};
  $('envInfo').textContent='env 块 '+hex(v.offset)+' · '+(v.size/1024)+' KiB · 4 字节 CRC 覆盖整块 · '+(v.crc_ok?'CRC 正常':'CRC 异常')+
-  (e.ethaddr?' · MAC '+e.ethaddr:'')+' — 只有 bootcmd 会被替换，其余变量逐字节保留。';}
+  (e.ethaddr?' · MAC '+e.ethaddr:'')+' — 只改 bootcmd 用上面的编辑器；下面的文本写入是整块替换。';}
 catch(e){$('bootcmdNote').textContent='读取失败：'+e.message;$('bootcmdNote').className='hint bad';}}
 /* The env block is raw bytes, not a flash target the card list can write: a
  * 512 KiB block dump goes through the ordinary restore path with padbad, and
@@ -900,7 +904,61 @@ catch(e){$('bootcmdNote').textContent='读取失败：'+e.message;$('bootcmdNote
 $('envfile').onchange=()=>{const f=$('envfile').files[0];
 $('envNote').textContent=f?f.name+' · '+f.size+' 字节'+(f.size===ENV_SIZE?'':'（必须整块 '+ENV_SIZE+' 字节）'):'';
 $('envWrite').disabled=sending||!f||f.size!==ENV_SIZE;};
-$('envRead').onclick=loadBootcmd;
+/* Reading the env block as text: the old button only re-ran the bootcmd
+ * lookup, so every other variable (MAC, mtdparts, bootargs) stayed invisible.
+ * /api/env/text streams the whole block, one key=value per line; the textarea
+ * is the same text that /api/env/text accepts back, so read -> edit -> write
+ * needs no file. */
+async function envLoadText(){
+ if(!state||!state.can_env){$('envTextNote').textContent=NO_WRITE;$('envTextNote').className='hint bad';return;}
+ $('envTextNote').textContent='读取中…';$('envTextNote').className='hint';
+ try{
+  const r=await fetch('/api/env/text',{cache:'no-store'}),body=await r.text();
+  if(!r.ok){let m='HTTP '+r.status;try{m=JSON.parse(body).error||m}catch(e){}throw Error(m);}
+  $('envText').value=body.replace(/\n+$/,'\n');
+  const n=body.split('\n').filter(x=>x.trim()).length;
+  $('envTextNote').textContent=n+' 个变量 · '+body.length+' 字节';
+  $('envTextNote').className='hint good';
+ }catch(e){$('envTextNote').textContent='读取失败：'+e.message;$('envTextNote').className='hint bad';}
+}
+$('envRead').onclick=envLoadText;
+$('envTextReload').onclick=envLoadText;
+/* Export: the raw 512 KiB block as a download. Blocks that could not be read
+ * are padded with 0xFF and counted in a response header -- report the count,
+ * because a silently short backup is worse than a documented one. */
+$('envExport').onclick=async()=>{
+ $('envNote').textContent='导出中…';$('envNote').className='hint';
+ try{
+  const r=await fetch('/api/env/export',{cache:'no-store'});
+  if(!r.ok)throw Error('HTTP '+r.status);
+  const bad=+(r.headers.get('X-Bootweb-Env-Bad-Chunks')||0),blob=await r.blob();
+  const stamp=new Date().toISOString().slice(0,19).replace(/[:T]/g,'-');
+  const a=document.createElement('a');
+  a.href=URL.createObjectURL(blob);a.download='env-0x180000-512K-'+stamp+'.bin';
+  document.body.appendChild(a);a.click();a.remove();
+  setTimeout(()=>URL.revokeObjectURL(a.href),10000);
+  $('envNote').textContent=blob.size+' 字节已保存'+(bad?'（'+bad+' 块读失败，已按 FF 填充）':'');
+  $('envNote').className='hint '+(bad?'bad':'good');
+  log('env 已导出：'+blob.size+' 字节'+(bad?'，其中 '+bad+' 个 128 KiB 块读取失败':''));
+ }catch(e){$('envNote').textContent='导出失败：'+e.message;$('envNote').className='hint bad';}
+};
+/* Writing the textarea back replaces every variable, so it asks once and says
+ * what disappears. The device validates each line and the whole-image CRC
+ * before the first erase, so a typo is a rejection, not a half-written block. */
+$('envTextWrite').onclick=async()=>{
+ const text=$('envText').value;
+ if(!state||!state.can_env)return log(NO_WRITE);
+ if(!text.trim())return($('envTextNote').textContent='文本框是空的，已取消（空 env 会丢掉 bootcmd）');
+ if(!confirm('用文本框整块替换 env？\n\n不在文本里的变量会消失（MAC、mtdparts、bootargs 都会跟着变），写错可能导致无法自动进入系统。\n\n确认写入？'))return;
+ sending=true;buttons();$('envTextNote').textContent='写入中…';$('envTextNote').className='hint';
+ try{
+  await post('/api/env/text',text);
+  log('env 文本已写入并回读校验：'+text.split('\n').filter(x=>x.trim()).length+' 个变量');
+  await envLoadText();await loadBootcmd();
+  $('envTextNote').textContent='已写入并回读校验通过';$('envTextNote').className='hint good';
+ }catch(e){$('envTextNote').textContent='写入失败：'+e.message;$('envTextNote').className='hint bad';}
+ sending=false;buttons();refresh();
+};
 $('envWrite').onclick=async()=>{const f=$('envfile').files[0];if(!f||f.size!==ENV_SIZE)return log('env 镜像必须整块 512 KiB');
 if(!confirm('写入 env 块（0x180000–0x200000，512 KiB）？\n\n整块按镜像覆盖：bootcmd、MAC、mtdparts 都变成镜像里的值，用别的机器的备份会把 MAC 一起改掉。\n\n确认写入？'))return;
 sending=true;buttons();
