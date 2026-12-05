@@ -29,7 +29,7 @@
  *   eth_current = 0x880B1938 (struct at 0x28/0x30/0x38/0x40/0x48)
  *   RX hook slot = 0x880AD520 (patched for one recv() call, then restored)
  *   nand_info[0] = 0x880AC580, nand_read_skip_bad = 0x8801CE94,
- *   mtd_block_isbad = 0x880192C0
+ *   mtd_block_isbad = 0x880192C0 (D840N; SG350H is 0x880192EC, see BW_UB_BLOCK_ISBAD)
  * Write/reset ABI measured in docs/spec-bootweb-p7-20261104/spec.md §2.2.
  * Only RAM-resident state is touched. Never implement any of this through
  * run_command("nand ...") or scripts. */
@@ -137,7 +137,21 @@
 #define BW_UB_ETH_RX_HOOK 0x880AD520ull
 #define BW_UB_NAND_INFO0  0x880AC580ull
 #define BW_UB_NAND_READ   0x8801CE94ull
+/* int mtd_block_isbad(struct mtd_info *, loff_t). The entry differs between the
+ * two vendor U-Boots even though the ABI shape is identical, so it has to be
+ * per platform -- a single constant silently breaks the other board.
+ *   D840N (2021.01-svn308776): 0x880192C0, measured 2026-11-04.
+ *   SG350H (boot.bin dumped 2026-11): 0x880192EC -- re-measured from
+ *   mtd1_boot.bin, where it does `tbnz x1,#63` / size compare (both ->
+ *   -EINVAL), `ldr x2,[x0,#0x100]` (mtd->_block_isbad), `cbz` -> return 0,
+ *   else `br x2`. At the D840N value this image lands 0x2C into the *previous*
+ *   function's epilogue (`ldp x29,x30,[sp],#0x20; ret`), i.e. it pops a frame
+ *   that was never pushed and returns a stale w20. */
+#if BW_PLATFORM_SG350H
+#define BW_UB_BLOCK_ISBAD 0x880192ECull
+#else
 #define BW_UB_BLOCK_ISBAD 0x880192C0ull
+#endif
 /* P7.1 measured write/reset entries (link addresses; runtime = +reloc). */
 #define BW_UB_MTD_ERASE   0x88018CC0ull
 #define BW_UB_MTD_WRITE   0x88018DFCull
@@ -493,6 +507,16 @@ static uint64_t bw_milliseconds(void *context) {
     if (!per_ms) per_ms = 1;
     return bw_cntvct() / per_ms;
 }
+/* Busy-wait on the virtual counter. U-Boot is single threaded and the caller
+ * has nothing to yield to, so this is a plain spin. Only the SG350H port
+ * re-scan needs it today, so the non-SG350H build must not warn about it. */
+static void bw_spin_ms(uint32_t ms) __attribute__((unused));
+static void bw_spin_ms(uint32_t ms) {
+    uint64_t per_ms = bw_counter_frequency() / 1000u, t0;
+    if (!per_ms) per_ms = 1;
+    t0 = bw_cntvct();
+    while (bw_cntvct() - t0 < per_ms * (uint64_t)ms) { }
+}
 
 /* ---- resident U-Boot ABI: validate before using any measured address ---- */
 /* Captured by bootweb_entry (adapter/entry.c) before any compiled body in this
@@ -690,15 +714,23 @@ static int bw_f7005_read(void *context, uint32_t offset, void *dst, size_t len) 
     }
     return 0;
 }
-static int bw_f7005_is_bad(void *context, uint32_t block) {
+/* The nand.is_bad contract is BYTE OFFSET, like nand.read/erase: flash.c,
+ * env.c and the page's own probe all pass `off`, never a block number. This
+ * used to multiply by BW_ERASE_SIZE, so every query left the device
+ * (0x4300000 * 0x20000) and the driver answered from nowhere -- the page
+ * counted live blocks as bad and refused the self-upgrade with "not enough
+ * good blocks", while U-Boot's own scan showed only three bad blocks in the
+ * whole chip. The bounds check also fails closed instead of trusting the
+ * driver with an impossible offset. */
+static int bw_f7005_is_bad(void *context, uint32_t offset) {
     uint64_t fn;
     int rc;
     (void)context;
-    if (!bw_mtd) return -1;
+    if (!bw_mtd || offset >= bw_mtd->size || (offset & (BW_ERASE_SIZE - 1u))) return -1;
     fn = *(volatile uint64_t *)((uintptr_t)bw_mtd + BW_MTD_BLOCK_BAD);
     if (fn < BW_IMAGE_START || fn >= BW_IMAGE_END) return -1;
     rc = (int)bw_ub_call((uintptr_t)fn, (uintptr_t)bw_mtd,
-                         (uint64_t)block * BW_ERASE_SIZE, 0, 0, 0, 0, &bw_gd_ptr);
+                         (uint64_t)offset, 0, 0, 0, 0, &bw_gd_ptr);
     return rc < 0 ? -1 : (rc ? 1 : 0);
 }
 #if BW_USE_DISCOVERY && BW_VENDOR_WRITE_ENABLE
@@ -1211,6 +1243,39 @@ static int bw_eth_start(void *context) {
         bw_log_text("[bootweb] eth-start init failed\r\n");
         return -1;
     }
+#if BW_PLATFORM_SG350H
+    /* U-Boot's mdio_miiphy_initialize path runs a chip-0x4425c hook that clears
+     * bit0 of 0x19004000 and prints "rx data disable" (seen on this board's
+     * console right after "Net:"). No enable exists anywhere in the image, so
+     * keep the bit set as a cheap safeguard. On this board the read-back shows
+     * 0x3 -> 0x3, i.e. the bit was never actually cleared, so this is NOT the
+     * reason RX was dead -- the switch-port disable below is. */
+    {
+        volatile uint32_t *rxctl = (volatile uint32_t *)0x19004000u;
+        uint32_t before = *rxctl;
+        *rxctl = before | 1u;
+#if BW_VENDOR_DEBUG
+        bw_log_text("[bootweb] rxctl 0x");
+        bw_log_hex(before, 8);
+        bw_log_text(" -> 0x");
+        bw_log_hex(*rxctl, 8);
+        bw_log_text("\r\n");
+#endif
+    }
+#endif
+    /* Port enable/disable is edge triggered: the vendor port init (chip
+     * 0x4425c -> 0x581d8) reads each switch port's PHY state once and calls
+     * port_disable (0x57dbc) on every port it sees with link down; a port is
+     * only re-enabled when a later scan observes "phy status changed".
+     *
+     * Measured on this board: at init time all five GE MACs still report
+     * "link down", and the console shows "mac 1 phy status changed: 100M
+     * full-duplex" only ~20 s later, after this standalone program has
+     * returned and the vendor boot code re-inits the network. A single fixed
+     * delay therefore cannot cover it (2.8 s was far too short), so the
+     * re-scan is driven from the poll loop instead -- see
+     * bw_eth_rescan_ports(). Keeping start() fast also keeps the whole probe
+     * window available for the browser. */
     bw_eth->state = 2;
     return 0;
 }
@@ -1220,6 +1285,36 @@ static int bw_eth_send_frame(void *context, const void *frame, size_t length) {
     return bw_ub_call((uintptr_t)bw_eth->send, (uintptr_t)bw_eth, (uintptr_t)frame,
                       (uintptr_t)length, 0, 0, 0, &bw_gd_ptr) < 0 ? -1 : 0;
 }
+#if BW_PLATFORM_SG350H
+/* Read back the switch-port enable bits that port_enable (0x57e3c) sets:
+ * 0x19040000 + port*0x40000 for GE ports 0..3. (bits 0|1) == 3 means the port
+ * is forwarding to the CPU port again. The CPU port (0x15900000) is left out
+ * on purpose: it is enabled from reset, so including it would mask the case we
+ * are looking for. */
+static unsigned bw_eth_ports_enabled(void) {
+    static const uintptr_t port[4] = { 0x19040000u, 0x19080000u, 0x190c0000u,
+                                       0x19100000u };
+    unsigned i, n = 0;
+    for (i = 0; i < sizeof(port) / sizeof(port[0]); i++) {
+        if ((*(volatile uint32_t *)port[i] & 3u) == 3u) n++;
+    }
+    return n;
+}
+/* Re-run the vendor eth init so its port scan can re-enable a port whose PHY
+ * finished auto-negotiation after the first scan had already disabled it. The
+ * board-init one-shot flag is set by now, so this is one mdelay(200) plus the
+ * seven-port scan -- it does not redo the board bring-up. */
+static int bw_eth_rescan_ports(void) {
+    void *bd;
+    int rc;
+    if (!bw_eth || !bw_eth->init) return -1;
+    bd = *(void **)bw_gd_ptr; /* gd->bd, the slot eth_init() passes */
+    rc = bw_ub_call((uintptr_t)bw_eth->init, (uintptr_t)bw_eth, (uintptr_t)bd,
+                    0, 0, 0, 0, &bw_gd_ptr);
+    bw_spin_ms(20u); /* let the switch register writes settle before reading back */
+    return rc < 0 ? -1 : 0;
+}
+#endif
 static int bw_eth_poll_frames(void *context, void (*receive)(void *, const void *, size_t), void *rx_context) {
 #if BW_VENDOR_DEBUG
     static int rxhook_logged;
@@ -1230,6 +1325,36 @@ static int bw_eth_poll_frames(void *context, void (*receive)(void *, const void 
     int rc;
     (void)context;
     if (!bw_eth || !receive) return -1;
+#if BW_PLATFORM_SG350H
+    /* Drive the port re-scan from here instead of from start(): the PHY link
+     * comes up an unpredictable time after the first scan (measured ~20 s on
+     * this board, long after a fixed delay would have expired), and only a
+     * scan that sees the new link state re-enables the port. Stop as soon as
+     * any port reports enabled. */
+    {
+        static uint64_t next_scan;
+        static unsigned scans;
+        uint64_t now = bw_milliseconds(0);
+        if (!next_scan) next_scan = now + 400u;
+        if (scans < 24u && now >= next_scan) {
+            if (bw_eth_ports_enabled() == 0) {
+                int sc = bw_eth_rescan_ports();
+                (void)sc; /* only the debug build prints it */
+                scans++;
+                next_scan = now + 700u;
+#if BW_VENDOR_DEBUG
+                bw_log_text("[bootweb] portscan rc=0x");
+                bw_log_hex((uint64_t)(uint32_t)sc, 8);
+                bw_log_text(" enabled=0x");
+                bw_log_hex((uint64_t)bw_eth_ports_enabled(), 8);
+                bw_log_text("\r\n");
+#endif
+            } else {
+                scans = 24u; /* a port is forwarding again: nothing left to do */
+            }
+        }
+    }
+#endif
     hook = (uintptr_t *)bw_eth_hook_slot();
     if (!hook) return -1; /* structural scan found no RX hook slot */
     saved = *hook;
@@ -1379,6 +1504,9 @@ int bw_vendor_probe(struct bw_platform *p) {
     p->milliseconds = bw_milliseconds;
     p->reboot = bw_no_reboot;
     p->stop_requested = bw_no_stop;
+    /* First line on the wire: which build this is. /api/state reports the same
+     * string, so a serial log and the page can be matched without guessing. */
+    bw_log_text("[bootweb] version " BW_VERSION "\r\n");
 #if BW_VENDOR_WRITE_ENABLE
     bw_progress(p, "attach-gate-open (kernel+dtb writes need token+confirm)", 0, 0);
 #else

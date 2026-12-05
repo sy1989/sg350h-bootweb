@@ -26,6 +26,7 @@ int bw_http_parse(const void *v,size_t n,struct bw_request *r,char error[BW_ERRO
          bw_string(r->path,"/api/layouts")||bw_string(r->path,"/api/bootcmd")||
          bw_string(r->path,"/api/diag")||
          bw_string(r->path,"/api/key")||
+         bw_string(r->path,"/api/log")||
          bw_string(r->path,"/api/ubi-reset")||
          bw_string(r->path,"/api/ubi-reset/convert")||
          bw_string(r->path,"/api/ubi-reset/overlay")||
@@ -37,7 +38,11 @@ int bw_http_parse(const void *v,size_t n,struct bw_request *r,char error[BW_ERRO
          (b-a-1>sizeof("/api/upload/restore/")-1&&
           bw_equal(p+a+1,"/api/upload/restore/",sizeof("/api/upload/restore/")-1))||
          (b-a-1>sizeof("/api/upload/whole/")-1&&
-          bw_equal(p+a+1,"/api/upload/whole/",sizeof("/api/upload/whole/")-1))))
+          bw_equal(p+a+1,"/api/upload/whole/",sizeof("/api/upload/whole/")-1))||
+         (b-a-1>sizeof("/api/scan/")-1&&
+          bw_equal(p+a+1,"/api/scan/",sizeof("/api/scan/")-1))||
+         (b-a-1>sizeof("/api/read/")-1&&
+          bw_equal(p+a+1,"/api/read/",sizeof("/api/read/")-1))))
         return bw_fail(error,"route not allowed");
     at=e+2;
     while(at+2<n) {

@@ -107,6 +107,51 @@ dgRow(box,v.valid?(v.pressed?1:2):1,'mux='+v.mux+' '+v.dir,v.detail);
 $('keyNote').textContent=v.pressed?'按住状态：松开后再读一次应变「松开」':'松开状态：按住不放再读一次应变「按下」';
 }catch(e){box.textContent='读取失败：'+e.message;$('keyNote').textContent='';}
 };
+/* ---- 只读探测（页面版"串口命令"） --------------------------------------
+ * 设备不提供通用命令接口（页面里出现 /api/cmd 是被测试明令禁止的），所以
+ * 这里只认两个动词，翻译成两条固定的只读路由：
+ *   bad  [地址] [块数]   -> GET /api/scan/<地址>/<块数>
+ *   read <地址> [长度]   -> GET /api/read/<地址>/<长度>
+ * 两条都不擦不写，也不带令牌。 */
+function termAppend(text){const el=$('termOut');if(el.dataset.blank){el.textContent='';delete el.dataset.blank;}
+el.textContent+=text;el.scrollTop=el.scrollHeight;}
+const pad7=n=>'0x'+n.toString(16).padStart(7,'0');
+const asHex=v=>/^0x/i.test(v)?v:'0x'+v;
+const TERM_HELP='只支持两条只读命令：\n  bad  [地址] [块数]   默认 0x4300000 起 8 块（最多 64）\n  read <地址> [长度]   默认 0x20000（最多 0x100000）\n例：bad 0x4300000 8 / read 0x180000 0x80000\n';
+async function runCmd(){
+const q=$('cmdIn').value.trim();if(!q)return;
+termAppend('> '+q+'\n');
+const m=q.split(/\s+/),verb=(m[0]||'').toLowerCase();
+try{
+if(verb==='bad'){
+const off=m[1]?asHex(m[1]):'0x4300000',n=m[2]||'8';
+const r=await fetch('/api/scan/'+off+'/'+n,{cache:'no-store'}),v=await r.json();
+if(!r.ok)throw Error(v.error||('HTTP '+r.status));
+v.blocks.forEach(b=>termAppend('#'+b.n+' '+pad7(b.off)+' rc='+b.rc+(b.rc<0?'  查询失败（is_bad 返回 -1）':(b.rc?'  坏块':'  好'))+'\n'));
+termAppend('好='+v.good+'  坏='+v.bad+'  查询失败='+v.err+'\n');
+}else if(verb==='read'){
+if(!m[1])throw Error('用法：read <地址> [长度]');
+const off=asHex(m[1]),len=m[2]?asHex(m[2]):'0x20000';
+const r=await fetch('/api/read/'+off+'/'+len,{cache:'no-store'}),v=await r.json();
+if(!r.ok)throw Error(v.error||('HTTP '+r.status));
+v.chunks.forEach(c=>termAppend(pad7(c.off)+(c.rc?('  读失败 rc='+c.rc):('  '+c.head+'  非FF='+c.nonff+'/'+c.len))+'\n'));
+termAppend('成功='+v.ok+'  失败='+v.fail+'\n');
+}else if(verb==='help'||verb==='?'){termAppend(TERM_HELP);}
+else termAppend(TERM_HELP);
+}catch(e){termAppend('失败：'+e.message+'\n');}
+}
+$('cmdRun').onclick=runCmd;
+$('cmdIn').addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault();runCmd();}});
+$('cmdCopy').onclick=()=>{const t=$('termOut').textContent;if(navigator.clipboard)navigator.clipboard.writeText(t);};
+$('cmdClear').onclick=()=>{$('termOut').textContent='';};
+async function pollSerial(){
+try{
+const r=await fetch('/api/log',{cache:'no-store'});if(!r.ok)return;
+const t=await r.text();const el=$('serTail');
+if(el.textContent!==t){el.textContent=t||'(空)';el.scrollTop=el.scrollHeight;}
+}catch(e){}
+}
+setInterval(()=>{const v=$('viewDiag');if(v&&!v.hidden&&!document.hidden)pollSerial();},2000);
 const layoutNote=v=>v.layout==='f7005'?'（u-boot/others/parameter tags/kernel/ubi）':v.layout==='d840n-ubi'?'（boot/bootweb/kernel/dtb/ubi）':v.layout==='sg350h'||v.layout==='sg350h-stock'?'（左侧可切原厂/ZWRT 两张表）':'';
 const mb=n=>Math.round(n/1048576);
 const isSG=()=>state&&(state.layout==='sg350h'||state.layout==='sg350h-stock');
@@ -464,7 +509,16 @@ if(changed&&v.restore){
  warnTruncated(r.partition,r);}
 buttons();
 /* Last, so it wins over the availability hint buttons() just wrote. */
-if(/^upgrade/.test(v.phase))$('upgNote').textContent=v.phase==='upgrade'?'写入中 '+pctOf(v)+'%（请勿断电）':v.phase==='upgrade-done'?'已写入并回读校验':/good blocks/.test(v.error||'')?'好块不够：换一个更靠前的地址，或换更小的镜像':'写入失败';
+/* Last, so it wins over the availability hint buttons() just wrote. The
+ * failure branch must echo the device's own words: "not enough good blocks"
+ * and "bad-block query failed" are different faults that used to read the
+ * same, and only one of them is about the address. */
+if(/^upgrade/.test(v.phase)){
+ if(v.phase==='upgrade-done')$('upgNote').textContent='已写入并回读校验';
+ else if(v.phase==='upgrade-failed'){
+  const e=v.error||'未记录原因';
+  $('upgNote').textContent=/good blocks/.test(e)?'好块不够：换一个更靠前的地址，或换更小的镜像（'+e+'）':'写入失败：'+e;}
+ else $('upgNote').textContent='写入中 '+pctOf(v)+'%（请勿断电）';}
 if(/^ubi(-done|-failed)?$/.test(v.phase))$('ubiNote').textContent=v.phase==='ubi'?'重建中 '+pctOf(v)+'%（请勿断电）':v.phase==='ubi-done'?'重建完成':'重建失败';}
 async function refresh(){if(polling)return;polling=true;try{const r=await fetch('/api/state',{cache:'no-store'});if(!r.ok)throw Error('HTTP '+r.status);render(await r.json());}catch(e){const writing=state&&state.state==='writing';$('notice').textContent=writing?'擦写进行中，连接暂时不可用（请勿断电，页面会自动重连）':'连接中断：'+e.message+'。不会自动重试写入';$('notice').hidden=false;$('upload').disabled=$('confirm').disabled=$('reboot').disabled=true;}finally{polling=false;}}
 /* Advanced upgrade target: 128 KiB aligned, whole image must fit inside the

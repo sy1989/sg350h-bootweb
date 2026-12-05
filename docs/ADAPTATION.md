@@ -46,7 +46,7 @@ name[8], maxargs[4], padding[4], cmd_rep[8], cmd[8], usage[8], help[8], complete
 | `0x88065630` / `0x880656DC` | get_timer / udelay | 单位、溢出与运行异常级别 |
 | `0x8806677C` / `0x88008D88` | printf / env_get | 重定位、变参及生命周期 |
 | `0x8801CE94` / `0x8801CC68` | nand_read_skip_bad / nand_write_skip_bad | 参数、长度返回、边界与 ECC |
-| `0x880192C0` | mtd_block_isbad | mtd_info 来源、BBT 和错误返回 |
+| `0x880192C0` | mtd_block_isbad | mtd_info 来源、BBT 和错误返回。**按镜像分别测量**：D840N 为 `0x880192C0`，SG350H 的 boot.bin 为 `0x880192EC`（同一函数，两个二进制布局不同；混用会跳进前一个函数的收尾并返回残留寄存器） |
 | `0x8801C7FC` | nand_erase_opts | opts 结构与擦除精度，不猜结构 |
 | `0x88018EB4` / `0x88018F5C` | mtd_read_oob / mtd_write_oob | 仅供核对调用图，禁止拿 raw/OOB 接口绕开 ECC |
 

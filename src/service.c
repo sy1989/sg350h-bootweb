@@ -33,6 +33,10 @@ struct server {
     /* bootcmd probe result (SG350H): checked=0 means "not read yet/read
      * failed", so the page shows nothing instead of a false warning. */
     uint32_t bootcmd_checked, bootcmd_has_bootweb;
+    /* Why env_known is 0, verbatim from bw_env_check_block(): the page must be
+     * able to tell "a page cannot be read" (ECC) from "the bad-block query
+     * failed" (-1), because the two need completely different fixes. */
+    char env_error[BW_ERROR_SIZE];
     uint64_t window_end;
 };
 struct output {char data[6144];size_t n;int overflow;};
@@ -298,8 +302,29 @@ static void diag_item(struct output *o,unsigned *count,const char *id,int level,
     append(o,"{\"id\":\"");append(o,id);append(o,"\",\"level\":");number(o,level);
     append(o,",\"detail\":\"");append(o,detail);append(o,"\"}");
 }
+/* Tiny string builders for diag details: the page shows the numbers inline, so
+ * "3 好 / 0 坏 / 1 查询失败" tells the operator which of the three failures it
+ * is without a TTL cable. */
+static char *diag_put(char *d,const char *s) {while(*s)*d++=*s++;return d;}
+static char *diag_num(char *d,uint32_t v) {
+    char t[11];unsigned i=0;
+    do {t[i++]=(char)('0'+v%10);v/=10;} while(v);
+    while(i)*d++=t[--i];
+    return d;
+}
+/* The bootweb slot this board actually boots from. The SG350H offset is not
+ * universal: on a D840N 0x4300000 is rootfs, on an F7005 it is past the secure
+ * boot floor, so a self test that hard-coded it would report on flash the page
+ * never writes. "window" only exists as a concept on the SG350H layouts (that
+ * is the only board with a 4 MiB self-upgrade window). */
+static uint32_t self_slot(const struct server *s) {
+    if(s->task.layout==BW_LAYOUT_SG350H||s->task.layout==BW_LAYOUT_SG350H_STOCK)
+        return BW_SG350H_BOOTWEB_OFFSET;
+    if(s->task.layout==BW_LAYOUT_F7005)return 0x280000u; /* first block after secure boot */
+    return 0x200000u;                                    /* D840N: standalone 1 MiB bootweb */
+}
 static void diag_run(struct server *s,int fd) {
-    struct output o;uint32_t off,good=0;uint64_t t0,t1;const struct bw_partition *ps;unsigned pc,i,items=0;
+    struct output o;uint32_t off;uint64_t t0,t1;const struct bw_partition *ps;unsigned pc,i,items=0;
     bw_zero(&o,sizeof(o));
     t0=s->p->milliseconds?s->p->milliseconds(s->p->context):0;
     append(&o,"{\"items\":[");
@@ -328,19 +353,45 @@ static void diag_run(struct server *s,int fd) {
         diag_item(&o,&items,"layout",bad?0:2,bad?"分区部分重叠或越过 flash 末尾":"分区地址连续，未越过 flash");
     }
     diag_item(&o,&items,"base",s->base_known?2:0,s->base_known?"BTL 指纹在已知白名单":"BTL 指纹不在白名单");
-    if(!s->env_known)diag_item(&o,&items,"env",0,"env 块读取失败");
+    if(!s->env_known) {
+        /* The verbatim error decides the fix: "env block read failed" is a NAND
+         * read (ECC) problem, "env bad-block query failed" is is_bad returning
+         * -1, which is a query problem, not a bad block. */
+        char d[160];char *q=d;
+        q=diag_put(q,"env 块读取失败：");
+        q=diag_put(q,s->env_error[0]?s->env_error:"(未记录原因)");
+        *q=0;
+        diag_item(&o,&items,"env",0,d);
+    }
     else if(!s->env.crc_ok)diag_item(&o,&items,"env",0,"env CRC 异常");
     else diag_item(&o,&items,"env",2,"env CRC 正常");
     if(!s->bootcmd_checked)diag_item(&o,&items,"bootcmd",1,"尚未探测 bootcmd");
     else diag_item(&o,&items,"bootcmd",s->bootcmd_has_bootweb?2:0,
                    s->bootcmd_has_bootweb?"bootcmd 已加载本页":"bootcmd 缺启动链，重启不会进本页");
     /* The self-upgrade writes 512 KiB from the window start; four good blocks
-     * are what it needs, so report the count the executor will re-check. */
-    if(s->p->nand.is_bad)
-        for(off=BW_SG350H_BOOTWEB_OFFSET;off<BW_SG350H_BOOTWEB_OFFSET+BW_ERASE_SIZE*4;off+=BW_ERASE_SIZE)
-            if(!s->p->nand.is_bad(s->p->nand.context,off))good++;
-    if(!s->p->nand.is_bad)diag_item(&o,&items,"window",0,"没有坏块查询入口，无法确认窗口");
-    else diag_item(&o,&items,"window",good>=4?2:0,good>=4?"升级窗口 4 块全好":"升级窗口好块不足 4 个");
+     * are what it needs, so report the count the executor will re-check. A
+     * query that fails (-1) is NOT a bad block: say which one it is, because
+     * the two have different fixes. */
+    {unsigned good=0,badn=0,err=0;uint32_t slot=self_slot(s);
+     if(s->task.layout!=BW_LAYOUT_SG350H&&s->task.layout!=BW_LAYOUT_SG350H_STOCK)
+         diag_item(&o,&items,"window",1,"本布局没有 bootweb 自升级窗口（仅 SG350H）");
+     else if(!s->p->nand.is_bad)diag_item(&o,&items,"window",0,"没有坏块查询入口，无法确认窗口");
+     else {
+         for(off=slot;off<slot+BW_ERASE_SIZE*4;off+=BW_ERASE_SIZE) {
+             int b=s->p->nand.is_bad(s->p->nand.context,off);
+             if(b<0)err++;else if(b)badn++;else good++;
+         }
+         if(good>=4)diag_item(&o,&items,"window",2,"升级窗口 4 块全好");
+         else {
+             char d[96];char *q=d;
+             q=diag_put(q,"升级窗口 好=");q=diag_num(q,good);
+             q=diag_put(q," 坏=");q=diag_num(q,badn);
+             q=diag_put(q," 查询失败=");q=diag_num(q,err);
+             *q=0;
+             diag_item(&o,&items,"window",0,d);
+         }
+     }
+    }
     t1=s->p->milliseconds?s->p->milliseconds(s->p->context):0;
     diag_item(&o,&items,"clock",(t1&&t1>=t0)?2:0,(t1&&t1>=t0)?"计时器单调":"计时器异常");
     /* Same 32 bytes twice: catches a driver that returns stale or shifted data
@@ -418,6 +469,119 @@ static void key_read(struct server *s,int fd) {
 }
 static void reject(struct server *s,int fd,const char *msg) {
     struct output o;bw_zero(&o,sizeof(o));append(&o,"{\"error\":\"");append(&o,msg);append(&o,"\"}");reply(s,fd,409,"application/json",o.data,o.n);
+}
+/* ---- read-only flash probes (page) ---------------------------------------
+ * The page must never get a generic command interface: tests/test_bootweb.py
+ * pins that ("/api/cmd" and friends must not appear in the page), because a
+ * browser that can run arbitrary device commands is an attack surface nobody
+ * asked for. But the two questions an operator would otherwise answer over a
+ * TTL cable are fixed, and both can be answered safely:
+ *
+ *   GET /api/scan/<addr>[/<blocks>]   is_bad() for each 128 KiB block
+ *   GET /api/read/<addr>[/<len>]      one read() per 128 KiB chunk
+ *
+ * Both are strictly read-only -- no erase, no page write, no env change, no
+ * token -- and they go through the same mtd callbacks the writer uses, so what
+ * they report is exactly what a write would hit. */
+static int probe_u32(const char *s,uint32_t *out) {
+    uint64_t v=0;unsigned q=0,hex=0,any=0;
+    if(!s||!out||!s[0])return -1;
+    if(s[0]=='0'&&(s[1]=='x'||s[1]=='X')) {hex=1;q=2;}
+    for(;s[q];q++) {
+        unsigned d;
+        if(s[q]>='0'&&s[q]<='9')d=(unsigned)(s[q]-'0');
+        else if(hex&&s[q]>='a'&&s[q]<='f')d=(unsigned)(s[q]-'a'+10);
+        else if(hex&&s[q]>='A'&&s[q]<='F')d=(unsigned)(s[q]-'A'+10);
+        else return -1;
+        v=v*(hex?16u:10u)+d;any=1;
+        if(v>0xffffffffu)return -1;
+    }
+    if(!any)return -1;
+    *out=(uint32_t)v;return 0;
+}
+/* "0x4300000/8" -> "0x4300000" + "8" (the second half may be absent). */
+static void probe_split(const char *rest,char *first,size_t cap1,char *second,size_t cap2) {
+    size_t i=0,j=0;
+    while(rest[i]&&rest[i]!='/'&&i+1<cap1) {first[i]=rest[i];i++;}
+    first[i]=0;
+    if(rest[i]=='/') {i++;while(rest[i]&&j+1<cap2){second[j]=rest[i];j++;}}
+    second[j]=0;
+}
+static void probe_byte_hex(struct output *o,uint8_t v) {
+    static const char hex[]="0123456789abcdef";char one[2]={0,0};
+    one[0]=hex[v>>4];append(o,one);one[0]=hex[v&15u];append(o,one);
+}
+static void scan_route(struct server *s,int fd,const char *rest) {
+    struct output o;char a[16],b[16];uint32_t off=0,count=32,i,good=0,badn=0,err=0;
+    bw_zero(&o,sizeof(o));
+    probe_split(rest,a,sizeof(a),b,sizeof(b));
+    if(probe_u32(a,&off)) {reject(s,fd,"scan needs an address: /api/scan/0x4300000/8");return;}
+    if(b[0]&&(probe_u32(b,&count)||!count||count>64)) {reject(s,fd,"block count must be 1..64");return;}
+    if(!s->p->nand.is_bad) {reject(s,fd,"no bad-block query on this platform");return;}
+    if((off&(BW_ERASE_SIZE-1u))||(uint64_t)off+(uint64_t)count*BW_ERASE_SIZE>BW_FLASH_SIZE) {
+        reject(s,fd,"address must be 128 KiB aligned and inside flash");return;}
+    append(&o,"{\"off\":");number(&o,off);
+    append(&o,",\"count\":");number(&o,count);append(&o,",\"blocks\":[");
+    for(i=0;i<count;i++) {
+        uint32_t at=off+i*BW_ERASE_SIZE;
+        int rc=s->p->nand.is_bad(s->p->nand.context,at);
+        if(rc<0)err++;else if(rc)badn++;else good++;
+        if(i)append(&o,",");
+        append(&o,"{\"n\":");number(&o,at/BW_ERASE_SIZE);
+        append(&o,",\"off\":");number(&o,at);
+        append(&o,",\"rc\":");if(rc<0)append(&o,"-1");else number(&o,(uint64_t)rc);
+        append(&o,"}");
+        s->p->poll(s->p->context);
+    }
+    append(&o,"],\"good\":");number(&o,good);
+    append(&o,",\"bad\":");number(&o,badn);
+    append(&o,",\"err\":");number(&o,err);append(&o,"}");
+    reply(s,fd,200,"application/json; charset=utf-8",o.data,o.n);
+}
+static void read_route(struct server *s,int fd,const char *rest) {
+    struct output o;char a[16],b[16];uint32_t off=0,len=BW_ERASE_SIZE,at,ok=0,fail=0;
+    bw_zero(&o,sizeof(o));
+    probe_split(rest,a,sizeof(a),b,sizeof(b));
+    if(probe_u32(a,&off)) {reject(s,fd,"read needs an address: /api/read/0x180000/0x80000");return;}
+    if(b[0]&&(probe_u32(b,&len)||!len||len>0x100000u)) {reject(s,fd,"length must be 1..0x100000");return;}
+    if(!s->p->scratch||s->p->scratch_capacity<BW_ERASE_SIZE) {reject(s,fd,"no 128 KiB scratch buffer");return;}
+    if((off&(BW_PAGE_SIZE-1u))||(uint64_t)off+len>BW_FLASH_SIZE) {
+        reject(s,fd,"address must be page aligned and inside flash");return;}
+    append(&o,"{\"off\":");number(&o,off);
+    append(&o,",\"len\":");number(&o,len);append(&o,",\"chunks\":[");
+    for(at=off;at<off+len;at+=BW_ERASE_SIZE) {
+        uint32_t take=len-(at-off);uint8_t *buf=(uint8_t *)s->p->scratch;uint32_t i,nonff=0;
+        int rc;
+        if(take>BW_ERASE_SIZE)take=BW_ERASE_SIZE;
+        rc=s->p->nand.read(s->p->nand.context,at,buf,take);
+        if(rc)fail++;else ok++;
+        if(at!=off)append(&o,",");
+        append(&o,"{\"off\":");number(&o,at);
+        append(&o,",\"len\":");number(&o,take);
+        append(&o,",\"rc\":");number(&o,(uint64_t)(uint32_t)(rc<0?-1:rc));
+        append(&o,",\"head\":\"");
+        if(!rc)for(i=0;i<8&&i<take;i++)probe_byte_hex(&o,buf[i]);
+        append(&o,"\"");
+        if(!rc) {
+            for(i=0;i<take;i++)if(buf[i]!=0xffu)nonff++;
+            append(&o,",\"nonff\":");number(&o,nonff);
+        }
+        append(&o,"}");
+        s->p->poll(s->p->context);
+    }
+    append(&o,"],\"ok\":");number(&o,ok);
+    append(&o,",\"fail\":");number(&o,fail);append(&o,"}");
+    reply(s,fd,200,"application/json; charset=utf-8",o.data,o.n);
+}
+/* GET /api/log: the serial ring as plain text, so the page can show what the
+ * device is printing without a TTL cable. Read-only, no token. */
+static void log_tail(struct server *s,int fd) {
+    char buf[3200];
+    if(!s->p->serial_log) {
+        static const char msg[]="(this build captures no serial output)\n";
+        reply(s,fd,200,"text/plain; charset=utf-8",msg,sizeof(msg)-1);return;
+    }
+    {size_t n=s->p->serial_log(buf,sizeof(buf));reply(s,fd,200,"text/plain; charset=utf-8",buf,n);}
 }
 /* JSON string: bootcmd is operator text and may contain quotes/backslashes
  * (e.g. setenv bootargs "..."), so it must never be concatenated raw. */
@@ -562,6 +726,9 @@ static void serve_one(struct server *s,int fast) {
         else if(bw_string(r.path,"/api/bootcmd"))bootcmd_get(s,fd);
         else if(bw_string(r.path,"/api/diag"))diag_run(s,fd);
         else if(bw_string(r.path,"/api/key"))key_read(s,fd);
+        else if(bw_string(r.path,"/api/log"))log_tail(s,fd);
+        else if(prefix(r.path,"/api/scan/"))scan_route(s,fd,r.path+sizeof("/api/scan/")-1);
+        else if(prefix(r.path,"/api/read/"))read_route(s,fd,r.path+sizeof("/api/read/")-1);
         else reject(s,fd,"GET route not allowed");
         goto close;
     }
@@ -981,6 +1148,9 @@ int bw_serve(struct bw_platform *p) {
         char env_error[BW_ERROR_SIZE];env_error[0]=0;
         s.env_known=!bw_env_check_block(&s.writer,BW_ENV_SG350H_OFFSET,BW_ENV_SG350H_SIZE,
                                         p->scratch,p->scratch_capacity,&s.env,env_error);
+        /* Keep the reason: "env block read failed" (ECC) and "env bad-block
+         * query failed" (-1 from is_bad) look identical on the page otherwise. */
+        {size_t k=0;while(env_error[k]&&k+1<sizeof(s.env_error)){s.env_error[k]=env_error[k];k++;}s.env_error[k]=0;}
         bootcmd_probe(&s);
     } else {
         {char env_error[BW_ERROR_SIZE];env_error[0]=0;

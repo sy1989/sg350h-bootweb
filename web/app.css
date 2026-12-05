@@ -81,3 +81,13 @@ details summary{cursor:pointer;color:var(--muted);font-size:.86rem}
 .dg span{flex:1;line-height:1.45}
 
 #diagSerial{white-space:pre-wrap;word-break:break-all;font:12px/1.5 ui-monospace,monospace;background:var(--panel-2);border:1px solid var(--border);border-radius:8px;padding:10px;max-height:22em;overflow:auto;margin:8px 0}
+/* 串口 / 命令终端：上面回显，下面串口尾巴；两者都是等宽 pre，给个更小的字号
+ * 和更长的可视高度，免得 bad 32 块要滚半天。 */
+h3.sub{font-size:.9rem;margin:22px 0 8px;color:var(--fg);font-weight:600;letter-spacing:.01em}
+h3.sub::before{content:'';display:inline-block;width:5px;height:5px;border-radius:50%;background:var(--good);margin-right:8px;vertical-align:middle}
+#cmdIn{flex:1;min-width:0}
+#termOut,#serTail{max-height:320px;font-size:12px;line-height:1.55}
+#serTail{max-height:200px;color:var(--muted)}
+#termOut{min-height:3.2em}
+#serBox{margin-top:12px}
+#serBox summary{cursor:pointer;color:var(--muted);font-size:.84rem}

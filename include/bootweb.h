@@ -11,8 +11,12 @@
 #endif
 
 #define BW_BOARD "skyworth_sk-d840n"
-/* Displayed on the recovery page and /api/state; bump for every test build. */
-#define BW_VERSION "2026.12.03"
+/* Displayed on the recovery page and /api/state. tools/build.py overrides this
+ * with "<date>-<git sha>[-dirty]" so an image can never be mistaken for a
+ * different build; the literal is only what a bare editor compile sees. */
+#ifndef BW_VERSION
+#define BW_VERSION "unversioned"
+#endif
 /* F7005MV3: no vendor stage2 window (secure boot owns 0x0..0x280000), UBI root
  * and a completely different partition table (layout 1). Kept as separate
  * constants so the D840N builds cannot drift. */

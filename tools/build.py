@@ -9,6 +9,7 @@ import hashlib
 from pathlib import Path
 import subprocess
 import sys
+import time
 
 import page
 
@@ -85,6 +86,9 @@ def main():
                              "erase/write/verify/erase test inside the kernel window, choosing "
                              "only an already-erased block "
                              "(BW_F7005_WRITE_TEST=1; requires --f7005)")
+    parser.add_argument("--vendor-debug", action="store_true",
+                        help="print the vendor attach trace on the console (ethstate/ethinit rc/"
+                             "rxhook slot/poll rc); BW_VENDOR_DEBUG=1. Diagnostics only")
     args = parser.parse_args()
     if args.f7005_write_test and not (args.f7005 or args.f7005_base):
         parser.error("--f7005-write-test requires --f7005")
@@ -107,8 +111,23 @@ def main():
         ipv4 = (ipv4 << 8) | int(part)
     # The address, port and probe window are single defines: the lwIP netif, the
     # listener and /api/state all read them, so a build cannot half-move.
+    # The version is generated, never hand-edited: two images flashed on the
+    # same day must be tellable apart from the page alone, which is exactly the
+    # question "is this the build with the fix or the one before it".
+    def _git(*args):
+        try:
+            done = subprocess.run(["git", "-C", str(ROOT), *args],
+                                  capture_output=True, text=True, check=False)
+        except OSError:
+            return ""
+        return done.stdout.strip() if done.returncode == 0 else ""
+    build_version = "%s-%s%s" % (time.strftime("%Y.%m.%d"),
+                                 _git("rev-parse", "--short", "HEAD") or "nogit",
+                                 "-dirty" if _git("status", "--porcelain") else "")
     net_flags = ["-DBW_IPV4=%uu" % ipv4, "-DBW_PORT=%du" % args.port,
-                 "-DBW_PROBE_WINDOW_MS=%du" % args.probe_ms]
+                 "-DBW_PROBE_WINDOW_MS=%du" % args.probe_ms,
+                 '-DBW_VERSION="' + build_version + '"']
+    print("bootweb version: " + build_version)
     build = ROOT / ".build"
     build.mkdir(exist_ok=True)
     flags = ["-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-fno-builtin",
@@ -185,6 +204,8 @@ def main():
                       "-DBW_VENDOR_WRITE_ENABLE=1",
                       '-DBW_INSTALLED_BASE="' + INSTALLED_STAGE2 + '"',
                       '-DBW_BASE_F7005="' + args.f7005_base + '"', *sg_base, *platform]
+            if args.vendor_debug:
+                define.append("-DBW_VENDOR_DEBUG=1")
             if args.f7005 or args.f7005_base:
                 define.append("-DBW_PLATFORM_F7005=1")
             if uboot_mode:
