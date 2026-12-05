@@ -940,6 +940,39 @@ class SG350HTests(EngineHarness, unittest.TestCase):
                          "the dead block must be skipped, not rewritten")
         self.assertEqual(nand.read(0x240000 + 0x1000, 4), b"hsqs")
 
+    def test_shrunk_rootfs_pads_its_real_last_leb_to_a_full_leb(self):
+        """Regression for the (8).bin brick: an incremental flash onto a table
+        whose rootfs reserved_pebs is larger than the package leaves the real
+        last data LEB in the MIDDLE of the reserved range. The kernel's
+        validate_vid_hdr requires every static LEB before used_ebs-1 to carry
+        a full LEB of data ("bad data_size" -EINVAL), so the writer must pad
+        that LEB to a full LEB with 0xFF. The shape bootweb wrote before this
+        fix is exactly what ubiattach rejected on the real device at PEB 68."""
+        nand = SparseNand(b"B" * 0x200000, layout="sg350h", capabilities=0x1ff,
+                          sg350h_restore=True)
+        big = self.package({"rootfs.ubi": squashfs(400000)})   # 4 LEBs
+        rc, error = self.execute(big, nand, "sg350h")
+        self.assertEqual(rc, 0, error)
+        vtbl = nand.read(0x200000 + 0x1000, 172)
+        self.assertEqual(struct.unpack_from(">I", vtbl)[0], 4)
+        small = self.package()                                # 3 LEBs, tail 46048
+        root = squashfs()                                     # what small carries
+        rc, error = self.execute(small, nand, "sg350h")       # NOT forced
+        self.assertEqual(rc, 0, error)
+        # The table (and used_ebs=4) is reused, so LEB 2 -- the package's real
+        # last data LEB -- sits before used_ebs-1 and must be a full LEB.
+        vid = nand.read(0x240000 + 2 * 0x20000 + 0x800, 64)
+        self.assertEqual(vid[0:4], b"UBI!")
+        self.assertEqual(struct.unpack_from(">I", vid, 12)[0], 2)
+        self.assertEqual(struct.unpack_from(">I", vid, 20)[0], 126976,
+                         "a static middle LEB must carry a full LEB of data")
+        self.assertEqual(struct.unpack_from(">I", vid, 24)[0], 4)
+        data = nand.read(0x240000 + 2 * 0x20000 + 0x1000, 126976)
+        self.assertEqual(data[:46048], root[2 * 126976:],
+                         "the real data must be on flash, not just the VID")
+        self.assertEqual(data[46048:], b"\xff" * (126976 - 46048),
+                         "the pad tail must be erased space")
+
     def test_a_dtb_without_read_only_flags_is_accepted(self):
         """Some ImmortalWrt builds publish the 7-partition table without the
         `read-only` property on boot/others/tags/GN25L95_datas. The property

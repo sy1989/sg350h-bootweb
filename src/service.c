@@ -661,6 +661,7 @@ static void audit_route(struct server *s,int fd) {
     append(&o,"},\"rootfs\":{\"dups\":");number(&o,a.rootfs_dups);
     append(&o,",\"stale\":");number(&o,a.rootfs_stale);
     append(&o,",\"holes\":");number(&o,a.rootfs_holes);
+    append(&o,",\"badsize\":");number(&o,a.rootfs_badsize);
     append(&o,",\"highest_lnum\":");number(&o,a.rootfs_highest);
     append(&o,",\"used_ebs_min\":");number(&o,a.used_ebs_min);
     append(&o,",\"used_ebs_max\":");number(&o,a.used_ebs_max);

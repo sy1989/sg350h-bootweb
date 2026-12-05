@@ -91,6 +91,7 @@ struct bw_ubi_audit {
     uint32_t layout_pebs, rootfs_found, overlay_found, free_pebs;
     uint32_t no_ec, ec_bad, seq_bad, vid_bad, alien, unread;
     uint32_t rootfs_dups, rootfs_stale, rootfs_holes, rootfs_highest;
+    uint32_t rootfs_badsize;
     uint32_t used_ebs_min, used_ebs_max;
     const char *why;
 };

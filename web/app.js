@@ -162,6 +162,10 @@ const runningTable=()=>state&&state.layout==='sg350h-stock'?'stock':state&&state
 const states={idle:'等待上传',receiving:'接收中',validating:'校验中',ready:'校验通过，等待明确确认',queued:'已确认，等待执行',writing:'正在擦写及读回校验',success:'写入及读回完成；尚待重启验证',failed:'任务失败，未报告成功',cancelled:'任务已取消'};
 const pctOf=v=>v.total?Math.round(100*v.done/v.total):0;
 function log(s){const b=$('logs');b.hidden=false;b.textContent+=(new Date().toLocaleTimeString()+' '+s+'\n');b.scrollTop=b.scrollHeight;}
+/* A page-wide green banner for the moments that matter: something was just
+ * written successfully and the operator should see it without hunting through
+ * progress rows or the log. Stays until the next write starts overwrites it. */
+function win(t){const b=$('win');b.textContent='✅ '+t;b.hidden=false;b.scrollIntoView({behavior:'smooth',block:'nearest'});}
 /* A compacted restore stops at the partition end when new bad blocks leave no
  * slot for the tail. Say so once, with the size and whether it was padding. */
 function warnTruncated(name,r){if(!r||!r.truncated)return;
@@ -495,6 +499,7 @@ if(v.result){$('summary').textContent='类型：'+v.result.kind+'\n包 SHA256：
 if(changed&&(v.state==='failed'||v.state==='cancelled'))log(line);
 if(v.phase&&v.phase!==lastPhase){lastPhase=v.phase;
  if(v.phase==='ubi-done'){log('UBI 重建完成'+(v.ubi_skipped?'，跳过 '+v.ubi_skipped+' 个坏块':'')+'：重启后 overlay 会重新创建');
+  win('UBI 重建成功'+(v.ubi_skipped?'：跳过 '+v.ubi_skipped+' 个坏块':'')+'，重启后 overlay 会重新创建');
   if(ubiConverted){ubiConverted=false;
    log('设备已切到 ZWRT 表（无需重启）。kernel0 已被擦除，bootcmd 保持 zxboot 不改也能进系统：');
    log('zxboot 校验 kernel0 失败会打 "kernel0 is not valid, switch to kernel1" 并直接起 kernel1，不写 BootImageNum、不重启。');
@@ -618,6 +623,7 @@ async function slotInfo(file){
 }
 function sysProg(kind,pct,txt){
  const ids=SYS_CARDS[kind],row=$(ids.row),bar=$(ids.bar),st=$(ids.st);
+ if(pct===0&&!/完成/.test(txt||''))$('win').hidden=true;   /* a new write replaces the old success banner */
  row.hidden=false;if(pct!=null)bar.value=Math.max(0,Math.min(100,Math.round(pct)));
  st.textContent=txt||'';st.className=/失败|超时|取消|中断/.test(txt||'')?'bad':'hint';}
 async function sysCheck(kind){
@@ -674,6 +680,7 @@ async function runClear(){
   const s=await waitClear();
   sysProg('clear',100,'完成：释放 '+(s.ubi_cleared||0)+' 个块，重启后是默认配置');
   log('overlay 已清空：释放 '+(s.ubi_cleared||0)+' 个块；重启后配置恢复默认');
+  win('清空配置成功：已释放 '+(s.ubi_cleared||0)+' 个块，重启后恢复默认配置');
  }catch(e){sysProg('clear',null,e.message);log('清空 overlay 失败：'+e.message);}
  sending=false;buttons();refresh();}
 async function runSys(kind){
@@ -699,6 +706,7 @@ async function runSys(kind){
   const bytes=((s.result&&s.result.writes)||[]).reduce((a,w)=>a+w.length,0);
   sysProg(kind,100,'完成：写 '+names+'（'+(bytes/1048576).toFixed(1)+' MiB），重启后验证');
   log('系统刷写完成：'+names+'；重启验证能否启动');
+  win('刷写成功：'+names+' 共 '+(bytes/1048576).toFixed(1)+' MiB 已写入并回读校验通过，请重启设备验证');
  }catch(e){sysProg(kind,null,e.message);log('系统刷写失败：'+e.message);}
  sending=false;buttons();refresh();}
 $('sysRamFile').onchange=()=>sysCheck('ram');
@@ -745,7 +753,8 @@ log('已写 '+q.name+' '+hex(q.offset)+' + '+(q.len/1048576).toFixed(1)+' MiB（
 if(doneState&&doneState.state!=='success')throw Error(q.name+'：'+(doneState.error||('状态 '+doneState.state)));}
 $('uploadText').textContent=(sent/1048576).toFixed(1)+' / '+(total/1048576).toFixed(1)+' MiB · 完成';
 cardProg(card,100,'完成：写 '+(sent/1048576).toFixed(1)+' MiB');
-log('恢复结束：共写入 '+(sent/1048576).toFixed(1)+' MiB');}
+log('恢复结束：共写入 '+(sent/1048576).toFixed(1)+' MiB');
+win('分区刷写成功：共写入 '+(sent/1048576).toFixed(1)+' MiB，全部回读校验通过');}
 /* Whole-flash slices via the absolute-address route. The device names the
  * target by flash address, so one request can cross partition boundaries; the
  * per-card progress follows the address currently being written, and the
@@ -770,7 +779,8 @@ for(let i=0;i<plan.length;i++){const q=plan[i];
      (doneState&&doneState.restore&&doneState.restore.skipped?'，跳过 '+doneState.restore.skipped+' 个坏块':''));
  if(doneState&&doneState.state!=='success')throw Error('整片 '+hex(q.addr)+'：'+(doneState.error||('状态 '+doneState.state)));}
 $('uploadText').textContent=(sent/1048576).toFixed(1)+' / '+(total/1048576).toFixed(1)+' MiB · 完成';
-log('整片写结束：共写入 '+(sent/1048576).toFixed(1)+' MiB');}
+log('整片写结束：共写入 '+(sent/1048576).toFixed(1)+' MiB');
+win('整片写成功：共写入 '+(sent/1048576).toFixed(1)+' MiB，全部回读校验通过');}
 /* Per-partition cards only take their OWN file. Whole-flash dumping moved to
  * the dedicated page, so a card never borrows the dump selected over there. */
 async function restoreOne(c){const file=c.file&&c.file.files[0];

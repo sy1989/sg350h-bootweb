@@ -20,7 +20,7 @@ from host.platform import ACCEPT, CLOSE, INIT, LISTEN, LOG, NOW, POLL, RECV, SEN
 from host.simulator import SparseNand
 from fixtures import (F7005_PREFIX, SG350H_PREFIX, bootweb_uimage, fdt_f7005, overlay_peb,
                       fdt_d840nubi, meta_sg350h, meta_sg350h_stock, nand_seed,
-                      nand_seed_f7005, sys_parts_f7005, sys_parts_sg350h,
+                      nand_seed_f7005, squashfs, sys_parts_f7005, sys_parts_sg350h,
                       sys_parts_sg350h_stock, system)
 
 # The SG350H test build gates on the fake BTL hash: sha256(b"D"*0x20000),
@@ -710,6 +710,36 @@ class SG350HInstallServiceTests(unittest.TestCase):
         self.assertEqual(body["rootfs"]["stale"], 1)
         self.assertEqual(body["attach"], "fail")
         self.assertIn("check_av error 1", body["why"])
+
+    def test_audit_flags_a_partial_static_leb_before_used_ebs_minus_one(self):
+        """The real (8).bin brick: an incremental flash onto a 163-PEB table
+        wrote the package's last data LEB (lnum 66, data_size 57344) with
+        used_ebs=163. The kernel's validate_vid_hdr rejects it with
+        "bad data_size" -EINVAL, which the audit must predict exactly."""
+        package = system({**sys_parts_sg350h(), "rootfs.ubi": squashfs(400000)},
+                         prefix=SG350H_PREFIX)
+        first = self.transport()
+        self.install(first, "/api/upload/zwrt", package)
+        nand = first.nand
+        seq = struct.unpack_from(">I", nand.read(0x200000 + 24, 4))[0]
+        reserved = struct.unpack_from(">I", nand.read(0x200000 + 0x1000, 4))[0]
+        self.assertEqual(reserved, 4)
+        # Rewrite the VID of rootfs LEB 2 into the shape the old writer
+        # produced: the package's partial last chunk (46048 bytes) while
+        # claiming used_ebs=reserved, i.e. a static MIDDLE LEB.
+        at = 0x240000 + 2 * 0x20000
+        peb = bytearray(nand.read(at, 0x20000))
+        struct.pack_into(">I", peb, 0x800 + 20, 46048)
+        struct.pack_into(">I", peb, 0x800 + 60,
+                         zlib.crc32(bytes(peb[0x800:0x840 - 4])) ^ 0xFFFFFFFF)
+        nand.place(at, bytes(peb))
+        audit = self.transport(nand)
+        audit.add("GET", "/api/audit")
+        self.assertEqual(audit.run(), 0)
+        body = audit.responses[0]["body"]
+        self.assertEqual(body["rootfs"]["badsize"], 1)
+        self.assertEqual(body["attach"], "fail")
+        self.assertIn("bad data_size", body["why"])
 
 
 class SG350HUpgradeServiceTests(unittest.TestCase):

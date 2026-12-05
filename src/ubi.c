@@ -526,7 +526,7 @@ static int sg_verify(const struct bw_port *p,const uint8_t *map,
         return bw_fail(error,"ubi0 readback failed: rootfs reserved_pebs wrong for the package");
     bw_zero(seen,sizeof(seen));
     for(k=0;k<SG_UBI_PEBS;k++) {
-        uint32_t phys,lnum,vol,want;unsigned j;
+        uint32_t phys,lnum,vol,want,chunk;unsigned j;
         if(sg_is_bad(map,k))continue;
         phys=sg_peb_at(k);
         if(p->read(p->context,phys,buf,UBI_DATA_OFFSET))
@@ -559,14 +559,24 @@ static int sg_verify(const struct bw_port *p,const uint8_t *map,
         want=lnum>=expected?UBI_LEB_SIZE:
              (uint32_t)(root_len-(size_t)lnum*UBI_LEB_SIZE);
         if(want>UBI_LEB_SIZE)want=UBI_LEB_SIZE;
+        /* A shrunk rootfs pads its real last LEB to a full LEB: a static LEB
+         * sitting before used_ebs-1 must carry a full LEB of data (kernel
+         * validate_vid_hdr). */
+        if(p0>expected&&lnum==expected-1&&want<UBI_LEB_SIZE)
+            want=UBI_LEB_SIZE;
         if(bw_be32(buf+UBI_VID_OFFSET+20)!=want)
             return bw_fail(error,"ubi0 verify failed: rootfs LEB data_size mismatch");
         if(sg_read_peb(p,phys,buf,error))return -1;
-        if(lnum>=expected) {
-            for(j=0;j<UBI_LEB_SIZE;j++)if(buf[UBI_DATA_OFFSET+j]!=0xffu)
-                return bw_fail(error,"ubi0 verify failed: pad LEB is not empty");
-        } else if(!bw_equal(buf+UBI_DATA_OFFSET,root+(size_t)lnum*UBI_LEB_SIZE,want))
+        /* chunk bytes must match the package, everything behind them (the
+         * pad tail of a padded last LEB, or a whole pad LEB) must be erased
+         * 0xFF. */
+        chunk=lnum>=expected?0:(uint32_t)(root_len-(size_t)lnum*UBI_LEB_SIZE);
+        if(chunk>UBI_LEB_SIZE)chunk=UBI_LEB_SIZE;
+        if(lnum<expected&&!bw_equal(buf+UBI_DATA_OFFSET,
+                                    root+(size_t)lnum*UBI_LEB_SIZE,chunk))
             return bw_fail(error,"ubi0 verify failed: rootfs LEB data mismatch");
+        for(j=chunk;j<UBI_LEB_SIZE;j++)if(buf[UBI_DATA_OFFSET+j]!=0xffu)
+            return bw_fail(error,"ubi0 verify failed: pad LEB is not empty");
     }
     for(k=0;k<p0;k++)if(!(seen[k>>3]&(uint8_t)(1u<<(k&7u))))
         return bw_fail(error,"ubi0 verify failed: rootfs LEB missing after write");
@@ -640,9 +650,18 @@ int bw_sg350h_audit(const struct bw_port *p,void *work,size_t work_bytes,
         lnum=bw_be32(buf+UBI_VID_OFFSET+12);
         if(vol==UBI_LAYOUT_ID) {a->layout_pebs++;continue;}
         if((int)vol==rec0) {
+            uint32_t ds=bw_be32(buf+UBI_VID_OFFSET+20);
             used=bw_be32(buf+UBI_VID_OFFSET+24);
             if(!a->used_ebs_min||used<a->used_ebs_min)a->used_ebs_min=used;
             if(used>a->used_ebs_max)a->used_ebs_max=used;
+            /* io.c validate_vid_hdr, the static-volume data_size rules that
+             * reject attach with -EINVAL "bad data_size": every LEB before
+             * used_ebs-1 carries a full LEB of data, only the last one may
+             * be partial. A shrunk incremental flash violates exactly this. */
+            if(a->rootfs_static&&used) {
+                if(lnum+1<used&&ds!=UBI_LEB_SIZE)a->rootfs_badsize++;
+                else if(lnum+1==used&&(!ds||ds>UBI_LEB_SIZE))a->rootfs_badsize++;
+            }
             if(lnum>=a->rootfs_pebs) {a->rootfs_stale++;continue;}
             if(lnum>a->rootfs_highest)a->rootfs_highest=lnum;
             if(seen[lnum>>3]&(uint8_t)(1u<<(lnum&7u)))a->rootfs_dups++;
@@ -665,6 +684,7 @@ int bw_sg350h_audit(const struct bw_port *p,void *work,size_t work_bytes,
     else if(a->rootfs_stale)a->why="rootfs LEB beyond the reserved range (check_av error 1)";
     else if(a->used_ebs_max>a->rootfs_pebs)a->why="rootfs used_ebs beyond reserved (check_av error 4)";
     else if(a->rootfs_dups)a->why="duplicate rootfs lnum";
+    else if(a->rootfs_badsize)a->why="rootfs static LEB partial before used_ebs-1 (validate_vid_hdr: bad data_size)";
     else if(a->rootfs_holes)a->why="rootfs LEB hole: attach survives but squashfs mount will fail";
     return 0;
 }
@@ -725,9 +745,25 @@ static int sg_clear_overlay(const uint8_t *root,size_t root_len,
                 size_t done=(size_t)lnum*UBI_LEB_SIZE;
                 uint32_t chunk=(uint32_t)(root_len-done);
                 if(chunk>UBI_LEB_SIZE)chunk=UBI_LEB_SIZE;
-                vid_header(buf+UBI_VID_OFFSET,lseq,(uint32_t)rec0,lnum,UBI_STATIC,
-                           chunk,old_pebs,bw_crc32_ubi(root+done,chunk),0);
-                bw_copy(buf+UBI_DATA_OFFSET,root+done,chunk);
+                if(new_pebs<old_pebs&&lnum==new_pebs-1) {
+                    /* Kernel rule (io.c validate_vid_hdr): a static LEB that
+                     * is not the volume's last (lnum < used_ebs-1) must
+                     * carry a full LEB of data. A shrunk rootfs puts its
+                     * real last LEB in the MIDDLE of the reserved range, so
+                     * pad it to a full LEB with 0xFF -- squashfs stops at
+                     * bytes_used and never reads the pad. Writing the bare
+                     * chunk here is exactly the "bad data_size" -EINVAL
+                     * that bricked incremental flashes. */
+                    bw_copy(buf+UBI_DATA_OFFSET,root+done,chunk);
+                    vid_header(buf+UBI_VID_OFFSET,lseq,(uint32_t)rec0,lnum,
+                               UBI_STATIC,UBI_LEB_SIZE,old_pebs,
+                               bw_crc32_ubi(buf+UBI_DATA_OFFSET,UBI_LEB_SIZE),0);
+                } else {
+                    vid_header(buf+UBI_VID_OFFSET,lseq,(uint32_t)rec0,lnum,
+                               UBI_STATIC,chunk,old_pebs,
+                               bw_crc32_ubi(root+done,chunk),0);
+                    bw_copy(buf+UBI_DATA_OFFSET,root+done,chunk);
+                }
             } else {
                 /* Pad a shrunk rootfs: a static volume needs every LEB valid. */
                 vid_header(buf+UBI_VID_OFFSET,lseq,(uint32_t)rec0,lnum,UBI_STATIC,
