@@ -317,11 +317,12 @@ static char *diag_num(char *d,uint32_t v) {
  * boot floor, so a self test that hard-coded it would report on flash the page
  * never writes. "window" only exists as a concept on the SG350H layouts (that
  * is the only board with a 4 MiB self-upgrade window). */
+/* Every layout in this tree is an SG350H table, so the bootweb slot is the
+ * same 4 MiB window in "others" that bootcmd loads. Kept as a function so the
+ * self test has one place to change if the window ever moves. */
 static uint32_t self_slot(const struct server *s) {
-    if(s->task.layout==BW_LAYOUT_SG350H||s->task.layout==BW_LAYOUT_SG350H_STOCK)
-        return BW_SG350H_BOOTWEB_OFFSET;
-    if(s->task.layout==BW_LAYOUT_F7005)return 0x280000u; /* first block after secure boot */
-    return 0x200000u;                                    /* D840N: standalone 1 MiB bootweb */
+    (void)s;
+    return BW_SG350H_BOOTWEB_OFFSET;
 }
 static void diag_run(struct server *s,int fd) {
     struct output o;uint32_t off;uint64_t t0,t1;const struct bw_partition *ps;unsigned pc,i,items=0;
@@ -1118,11 +1119,10 @@ int bw_serve(struct bw_platform *p) {
          p->poll(p->context);if(p->nand.read(p->nand.context,off,p->scratch,BW_ERASE_SIZE))return -1;
          bw_hash_add(&h,p->scratch,BW_ERASE_SIZE);
      }bw_hash_end(&h,base);}
-    /* F7005: N19 and N22 share one image. An unknown base still starts the
-     * service, but state() exposes a warning and the user decides whether to
-     * flash. Other layouts keep the original fail-closed check. */
+    /* The installed-code fingerprint decides whether this image may touch the
+     * flash at all: it fails closed, there is no "unknown board, try anyway". */
     s.base_known=(uint32_t)bw_base_known(p->layout,base);
-    if(!s.base_known&&p->layout!=BW_LAYOUT_F7005)return -1;
+    if(!s.base_known)return -1;
     if(bw_task_init(&s.task,p->upload,p->upload_capacity,base,p->layout,p->token))return -1;    s.writer.context=&s;s.writer.capabilities=p->nand.capabilities;s.writer.is_bad=bad;s.writer.read=read_nand;
     s.writer.erase=erase;s.writer.write_page=write_page;s.writer.verify_boot=verify_boot;s.writer.watchdog=watchdog;s.writer.progress=report_progress;
     /* Spare size of the part in the socket: an OOB dump is only valid for the
@@ -1130,45 +1130,20 @@ int bw_serve(struct bw_platform *p) {
      * compiled-in 64/128 pair. */
     s.writer.oob_bytes=p->nand.oob_bytes;s.task.chip_oob=p->nand.oob_bytes;
     bw_zero(&s.env,sizeof(s.env));s.env.needs_repair=1;
-    /* The F7005 env is a standard CRC block at 0x280000 without envver. Check
-     * it read-only for display; the built-in repair template is D840N-only, so
-     * the F7005 env is never repaired here. */
-    if(p->layout==BW_LAYOUT_F7005) {
-        char env_error[BW_ERROR_SIZE];env_error[0]=0;
-        s.env_known=!bw_env_check_at(&s.writer,BW_ENV_F7005_OFFSET,p->scratch,
-                                     p->scratch_capacity,&s.env,0,env_error);
-    } else if(p->layout==BW_LAYOUT_SG350H||p->layout==BW_LAYOUT_SG350H_STOCK) {
-        /* The SG350H env is 512 KiB at 0x180000 with the CRC over the whole
-         * block and no envver. bw_env_check_at() only knows the 128 KiB D840N
-         * block, so it must not run here: its verdict would be a false
-         * needs_repair, and the template repair behind it would erase 512 KiB
-         * of vendor variables with a foreign list. Check the block read-only
-         * with its own CRC instead, so the page can show the real state before
-         * the operator opens the bootcmd editor. */
-        char env_error[BW_ERROR_SIZE];env_error[0]=0;
-        s.env_known=!bw_env_check_block(&s.writer,BW_ENV_SG350H_OFFSET,BW_ENV_SG350H_SIZE,
-                                        p->scratch,p->scratch_capacity,&s.env,env_error);
-        /* Keep the reason: "env block read failed" (ECC) and "env bad-block
-         * query failed" (-1 from is_bad) look identical on the page otherwise. */
-        {size_t k=0;while(env_error[k]&&k+1<sizeof(s.env_error)){s.env_error[k]=env_error[k];k++;}s.env_error[k]=0;}
-        bootcmd_probe(&s);
-    } else {
-        {char env_error[BW_ERROR_SIZE];env_error[0]=0;
-         s.env_known=!bw_env_check(&s.writer,p->scratch,p->scratch_capacity,&s.env,env_error);}
-        /* 方案 B（2026-11-08）：env 是哨兵/坏时自动修复，浏览器刷机无需手动点按钮。
-         * 修复失败也继续起服务（/api/state 会报 needs_repair），不阻断启动。 */
-        if(s.env_known && (s.writer.capabilities&BW_CAP_ENV_REPAIR)) {
-            int need=s.env.needs_repair || !s.env.ethaddr[0]
-                     || bw_equal(s.env.ethaddr,"f4:a2:12:34:56:78",17);
-            if(need) {
-                char rerr[BW_ERROR_SIZE];rerr[0]=0;
-                if(!bw_env_repair(&s.writer,p->token,p->scratch,p->scratch_capacity,rerr)) {
-                    char ee[BW_ERROR_SIZE];ee[0]=0;
-                    s.env_known=!bw_env_check(&s.writer,p->scratch,p->scratch_capacity,&s.env,ee);
-                }
-            }
-        }
-    }
+    /* The SG350H env is 512 KiB at 0x180000 with the CRC over the whole
+     * block and no envver. bw_env_check_at() only knows the 128 KiB block of
+     * the retired D840N table, so it must not run here: its verdict would be a
+     * false needs_repair, and the template repair behind it would erase
+     * 512 KiB of vendor variables with a foreign list. Check the block
+     * read-only with its own CRC instead, so the page can show the real state
+     * before the operator opens the bootcmd editor. */
+    {char env_error[BW_ERROR_SIZE];env_error[0]=0;
+     s.env_known=!bw_env_check_block(&s.writer,BW_ENV_SG350H_OFFSET,BW_ENV_SG350H_SIZE,
+                                     p->scratch,p->scratch_capacity,&s.env,env_error);
+     /* Keep the reason: "env block read failed" (ECC) and "env bad-block
+      * query failed" (-1 from is_bad) look identical on the page otherwise. */
+     {size_t k=0;while(env_error[k]&&k+1<sizeof(s.env_error)){s.env_error[k]=env_error[k];k++;}s.env_error[k]=0;}
+     bootcmd_probe(&s);}
     if(p->listen(p->context,BW_IPV4,BW_PORT))return -1;
     bw_set_poll(watchdog,&s);
     /* Armed only for the unattended entry: the explicit `serve` flag leaves

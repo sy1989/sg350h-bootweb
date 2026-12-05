@@ -16,17 +16,13 @@ static int hash_flash(const struct bw_port *p,uint32_t off,uint32_t n,uint8_t *s
     bw_hash_end(&s,hash);return 0;
 }
 struct region {uint32_t offset,size;};
-/* Everything that must survive a flash operation. D840N V13 holds layer2+env
- * and the standalone bootweb below 0x300000; F7005 holds u-boot, the env erase
- * window, others (including bootweb) and the stock parameter tags below
- * 0x700000. Nothing in either range is writable through a package.
- * SG350H has no such contiguous boot range: kernel1 sits between the two UBI
- * concat halves, so the read-only partitions are listed one by one (boot with
- * BTL/U-Boot/env, others with the BootImageNum tag and the ZXICVID selector,
- * the vendor parameter store (JFFS2-shaped records, holds SN/MAC and the
- * optics tables) and the GN25L95 calibration block). */
+/* Everything that must survive a flash operation. SG350H has no contiguous
+ * boot range: kernel1 sits between the two UBI concat halves, so the read-only
+ * partitions are listed one by one (boot with BTL/U-Boot/env, others with the
+ * BootImageNum tag and the ZXICVID selector, the vendor parameter store
+ * (JFFS2-shaped records, holds SN/MAC and the optics tables) and the GN25L95
+ * calibration block). */
 static unsigned protected_regions(uint32_t layout,struct region r[4]) {
-    if(layout==BW_LAYOUT_F7005) {r[0].offset=0;r[0].size=0x700000;return 1;}
     if(layout==BW_LAYOUT_SG350H||layout==BW_LAYOUT_SG350H_STOCK) {
         /* SG350H write policy (2026-12-03, operator decision): the ONLY
          * standing protection is the vendor boot loader itself -- BTL +

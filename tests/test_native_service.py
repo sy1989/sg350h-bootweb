@@ -169,7 +169,7 @@ class NativeServiceTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         suffix = ".dll" if sys.platform == "win32" else ".so"
-        path = ROOT / ".build" / ("bootweb-service-test" + suffix)
+        path = ROOT / ".build" / ("bootweb-service-test-sg350h" + suffix)
         if not path.is_file():
             raise unittest.SkipTest("build with --test-service to exercise the C HTTP server")
         cls.lib = C.CDLL(str(path))
@@ -444,7 +444,7 @@ class SG350HServiceTests(unittest.TestCase):
             self.assertNotIn("writer is not implemented", response["body"]["error"])
         # On the D840N/F7005 service build the override is rejected outright.
         main_suffix = ".dll" if sys.platform == "win32" else ".so"
-        main = C.CDLL(str(ROOT / ".build" / ("bootweb-service-test" + main_suffix)))
+        main = C.CDLL(str(ROOT / ".build" / ("bootweb-service-test-sg350h" + main_suffix)))
         main.bw_test_build.restype = C.c_int
         self.assertEqual(main.bw_test_build(), 1)
         main.bw_serve.argtypes, main.bw_serve.restype = [C.POINTER(Platform)], C.c_int
@@ -651,7 +651,7 @@ class SG350HUpgradeServiceTests(unittest.TestCase):
 
     def test_upgrade_refused_on_non_sg350h_build(self):
         suffix = ".dll" if sys.platform == "win32" else ".so"
-        main = C.CDLL(str(ROOT / ".build" / ("bootweb-service-test" + suffix)))
+        main = C.CDLL(str(ROOT / ".build" / ("bootweb-service-test-sg350h" + suffix)))
         main.bw_test_build.restype = C.c_int
         self.assertEqual(main.bw_test_build(), 1)
         main.bw_serve.argtypes, main.bw_serve.restype = [C.POINTER(Platform)], C.c_int
@@ -744,7 +744,7 @@ class SG350HRestoreServiceTests(unittest.TestCase):
             self.assertFalse(boot["writable"])
             self.assertEqual(boot["protected"], [{"offset": 0, "size": 0x180000}])
         # A non-SG350H build has nothing to switch.
-        main = C.CDLL(str(ROOT / ".build" / ("bootweb-service-test" + (
+        main = C.CDLL(str(ROOT / ".build" / ("bootweb-service-test-sg350h" + (
             ".dll" if sys.platform == "win32" else ".so"))))
         main.bw_test_build.restype = C.c_int
         main.bw_test_build()
@@ -787,7 +787,7 @@ class SG350HRestoreServiceTests(unittest.TestCase):
         self.assertEqual(transport.nand.events, [])
 
     def test_restore_table_prefix_refused_on_other_boards(self):
-        main = C.CDLL(str(ROOT / ".build" / ("bootweb-service-test" + (
+        main = C.CDLL(str(ROOT / ".build" / ("bootweb-service-test-sg350h" + (
             ".dll" if sys.platform == "win32" else ".so"))))
         main.bw_test_build.restype = C.c_int
         main.bw_test_build()

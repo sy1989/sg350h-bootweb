@@ -50,20 +50,12 @@ def main():
                         help="build the validation-only native ELF instead of the device image: "
                              "the unverified adapter answers -1 to every call, so the output is "
                              "not flashable. Only the offline verification report wants it")
-    parser.add_argument("--f7005", action="store_true",
-                        help="select the F7005MV3 (layout 1) platform adapter: base window "
-                             "0x0..0x20000, kernel/ubi write windows, bootweb in the others "
-                             "tail, no env repair")
-    parser.add_argument("--f7005-base", metavar="SHA256", default="",
-                        help="expected SHA256 of the F7005 read-only 0x0..0x20000 block "
-                             "(implies --f7005). Empty logs the measured value and fails closed")
     parser.add_argument("--sg350h-base", metavar="SHA256", default="",
                         help="expected SHA256 of the SG350H read-only 0x0..0x20000 BTL block. "
                              "Empty keeps the value measured on the reference unit")
-    parser.add_argument("--sg350h", action="store_true",
-                        help="select the SG350H platform (layouts 2/3, picked at runtime): the "
-                             "device image uses the F7005-style runtime discovery. Combine with "
-                             "--unadapted for a validation-only build")
+    # SG350H is the only board in this tree, so the switch is kept only so old
+    # commands keep working.
+    parser.add_argument("--sg350h", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--allow-uboot-write", nargs="?", const="all",
                         choices=("code", "all"), default=None, metavar="{code,all}",
                         help="SG350H only: lift the default lock on the vendor boot region "
@@ -81,19 +73,10 @@ def main():
                         help="unattended boot (no `serve` flag) listens this long for GET /recover "
                              "before returning to U-Boot so the bootcmd continues; 0 disables the "
                              "window and keeps explicit `serve` as the only entry")
-    parser.add_argument("--f7005-write-test", action="store_true",
-                        help="ALSO enable the F7005 erase/page-write path and run a single-block "
-                             "erase/write/verify/erase test inside the kernel window, choosing "
-                             "only an already-erased block "
-                             "(BW_F7005_WRITE_TEST=1; requires --f7005)")
     parser.add_argument("--vendor-debug", action="store_true",
                         help="print the vendor attach trace on the console (ethstate/ethinit rc/"
                              "rxhook slot/poll rc); BW_VENDOR_DEBUG=1. Diagnostics only")
     args = parser.parse_args()
-    if args.f7005_write_test and not (args.f7005 or args.f7005_base):
-        parser.error("--f7005-write-test requires --f7005")
-    if args.allow_uboot_write and not args.sg350h:
-        parser.error("--allow-uboot-write only applies to --sg350h")
     if args.allow_uboot_write and args.unadapted:
         parser.error("--allow-uboot-write needs the device build: --unadapted has no attach, "
                      "so an unlocked region would be dead code")
@@ -135,7 +118,6 @@ def main():
              "-I" + str(ROOT / "include"), "-I" + str(ROOT / "src"), "-I" + str(build)]
     suffix = ".dll" if sys.platform == "win32" else ".so"
     fake = hashlib.sha256(b"B" * 0x160000).hexdigest()
-    fake_f7005 = hashlib.sha256(b"B" * 0x20000).hexdigest()
     fake_sg350h = hashlib.sha256(b"D" * 0x20000).hexdigest()
     # The SG350H default fingerprint is measured (see include/bootweb.h), so an
     # override is only forwarded when one was asked for.
@@ -144,13 +126,11 @@ def main():
     command = [str(zig), "cc", *host_flags, *map(str, SOURCES), "-shared"]
     if sys.platform != "win32":
         command += ["-fPIC"]
-    subprocess.run([*command, '-DBW_BASE_F7005="' + args.f7005_base + '"', *sg_base,
+    subprocess.run([*command, *sg_base,
                     "-o", str(build / ("bootweb" + suffix))], check=True)
     if args.test_core:
         subprocess.run([*command, '-DBW_TEST_BASE="' + fake + '"',
-                        '-DBW_TEST_BASE_F7005="' + fake_f7005 + '"',
-                        '-DBW_TEST_BASE_SG350H="' + fake_sg350h + '"',
-                        '-DBW_TEST_BASE_V13="' + fake + '"', "-o",
+                        '-DBW_TEST_BASE_SG350H="' + fake_sg350h + '"', "-o",
                         str(build / ("bootweb-test" + suffix))], check=True)
     if not args.host_only or args.test_service:
         # web/ is split into markup, CSS and two scripts for review and for
@@ -164,19 +144,11 @@ def main():
             "static const unsigned char bw_page[]={" + ",".join(map(str, html)) + "};\n",
             encoding="utf-8", newline="\n")
     if args.test_service:
-        # Enable the F7005 fallback so the shared service test can preset
-        # layout 1 without an on-flash marker; D840N still probes its DTB.
+        # The service test presets layout 2 (an SG350H unit has no on-flash
+        # partition DTB to probe) and exercises the cross-target routes
+        # /api/upload/{stock,zwrt}.
         subprocess.run([*command, str(ROOT / "src/service.c"), '-DBW_TEST_BASE="' + fake + '"',
-                        '-DBW_TEST_BASE_F7005="' + fake_f7005 + '"',
-                        '-DBW_TEST_BASE_SG350H="' + fake_sg350h + '"',
-                        '-DBW_TEST_BASE_V13="' + fake + '"', "-DBW_PLATFORM_F7005=1",
-                        "-o", str(build / ("bootweb-service-test" + suffix))], check=True)
-        # Same harness for the SG350H: the test presets layout 2 (no on-flash
-        # partition DTB) and the cross-target routes /api/upload/{stock,zwrt}.
-        subprocess.run([*command, str(ROOT / "src/service.c"), '-DBW_TEST_BASE="' + fake + '"',
-                        '-DBW_TEST_BASE_F7005="' + fake_f7005 + '"',
-                        '-DBW_TEST_BASE_SG350H="' + fake_sg350h + '"',
-                        '-DBW_TEST_BASE_V13="' + fake + '"', "-DBW_PLATFORM_SG350H=1",
+                        '-DBW_TEST_BASE_SG350H="' + fake_sg350h + '"', "-DBW_PLATFORM_SG350H=1",
                         "-o", str(build / ("bootweb-service-test-sg350h" + suffix))], check=True)
     if not args.host_only or args.test_net:
         lwip = args.lwip_dir.resolve()
@@ -195,43 +167,32 @@ def main():
         # layout/window checks and the runtime fingerprint gate all stay in
         # the path. --unadapted swaps in the unconditional hard stop for the
         # offline verification report.
-        platform = ["-DBW_PLATFORM_SG350H=1"] if args.sg350h else []
+        platform = ["-DBW_PLATFORM_SG350H=1"]
         if args.unadapted:
             attach = [str(ROOT / "adapter/vendor_unverified.c"), *sg_base, *platform]
-            name = "bootweb-unadapted" + ("-sg350h" if args.sg350h else "")
+            name = "bootweb-unadapted-sg350h"
         else:
             define = ["-DBW_VENDOR_RAM_ENABLE=1",
                       "-DBW_VENDOR_WRITE_ENABLE=1",
                       '-DBW_INSTALLED_BASE="' + INSTALLED_STAGE2 + '"',
-                      '-DBW_BASE_F7005="' + args.f7005_base + '"', *sg_base, *platform]
+                      *sg_base, *platform]
             if args.vendor_debug:
                 define.append("-DBW_VENDOR_DEBUG=1")
-            if args.f7005 or args.f7005_base:
-                define.append("-DBW_PLATFORM_F7005=1")
             if uboot_mode:
                 define.append("-DBW_UBOOT_WRITE_MODE=%d" % uboot_mode)
-            name = "bootweb"
-            if args.f7005_write_test:
-                define.append("-DBW_F7005_WRITE_TEST=1")
-                name += "-wtest"
-            if args.f7005 or args.f7005_base:
-                name += "-f7005"
-            if args.sg350h:
-                name += "-sg350h"
-                if uboot_mode == 1:
-                    name += "-ubootcode"
-                elif uboot_mode == 2:
-                    name += "-ubootwrite"
+            name = "bootweb-sg350h"
+            if uboot_mode == 1:
+                name += "-ubootcode"
+            elif uboot_mode == 2:
+                name += "-ubootwrite"
             attach = [str(ROOT / "adapter/vendor_ram.c"), *define]
         elf = build / (name + ".elf")
         ld = ROOT / "adapter/standalone.ld"
-        if args.f7005 or args.f7005_base or args.sg350h:
-            # Both boards load bootweb at 0x93000000 (F7005: vendor bootcmd;
-            # SG350H: docs/INSTALL-SG350H.md install procedure).
-            ld = build / "standalone-93000000.ld"
-            ld.write_text(
-                (ROOT / "adapter/standalone.ld").read_text(encoding="utf-8")
-                .replace("0x98000000", "0x93000000"), encoding="utf-8")
+        # bootweb is loaded at 0x93000000 (docs/INSTALL-SG350H.md).
+        ld = build / "standalone-93000000.ld"
+        ld.write_text(
+            (ROOT / "adapter/standalone.ld").read_text(encoding="utf-8")
+            .replace("0x98000000", "0x93000000"), encoding="utf-8")
         link = ["-Wl,-T," + str(ld), "-Wl,-e,bootweb_standalone"]
         subprocess.run([str(zig), "cc", *flags, "-target", "aarch64-freestanding-none",
                         "-ffreestanding", "-ffixed-x18", "-fno-stack-protector", "-mno-outline-atomics", "-nostdlib",
@@ -244,31 +205,23 @@ def main():
                         str(build / (name + ".bin"))], check=True)
     if args.unadapted:
         print("Built C core. Native output is UNADAPTED / NOT FLASHABLE; no device was contacted.")
-    elif args.sg350h:
-            if uboot_mode == 2:
-                open_text = ("the whole vendor boot region 0x0..0x180000 (BTL + U-Boot) is "
-                             "OPEN -- a bad write there removes the only on-flash writer and "
-                             "needs the TTL recovery procedure")
-            elif uboot_mode == 1:
-                open_text = ("the U-Boot code 0x20000..0x180000 is OPEN (opt-in); only the BTL "
-                             "erase block 0x0..0x20000 stays closed, so a bad U-Boot write is "
-                             "still recoverable over TTL")
-            else:
-                open_text = ("the U-Boot code region 0x0..0x180000 stays closed (the default "
-                             "policy; use --allow-uboot-write code|all for an opt-in build)")
-            print("Built C core. Device build: single-partition restore, the bootcmd editor, the "
-                  "UBI rebuild and the whole-system install are live above 0x%06x; "
-                  % (0 if uboot_mode == 2 else 0x20000 if uboot_mode == 1 else 0x180000) +
-                  open_text + "; the bootweb window inside others is "
-                  "writable now; stage2/recovery stay locked. No device was contacted.")
-    elif args.f7005_write_test:
-        print("Built C core. Device build + F7005 WRITE TEST: erase/_write_oob run once on an "
-              "already-erased block in 0xb00000..0xf00000, then the block is erased again. "
-              "No other partition is written.")
     else:
-        print("Built C core. Device build: erase/page-write/reset are live for root+kernel "
-              "(D840N also dtb), plus the gated env-repair block; stage2/recovery stay locked. "
-              "No device was contacted.")
+        if uboot_mode == 2:
+            open_text = ("the whole vendor boot region 0x0..0x180000 (BTL + U-Boot) is "
+                         "OPEN -- a bad write there removes the only on-flash writer and "
+                         "needs the TTL recovery procedure")
+        elif uboot_mode == 1:
+            open_text = ("the U-Boot code 0x20000..0x180000 is OPEN (opt-in); only the BTL "
+                         "erase block 0x0..0x20000 stays closed, so a bad U-Boot write is "
+                         "still recoverable over TTL")
+        else:
+            open_text = ("the U-Boot code region 0x0..0x180000 stays closed (the default "
+                         "policy; use --allow-uboot-write code|all for an opt-in build)")
+        print("Built C core. Device build: single-partition restore, the bootcmd editor, the "
+              "UBI rebuild and the whole-system install are live above 0x%06x; "
+              % (0 if uboot_mode == 2 else 0x20000 if uboot_mode == 1 else 0x180000) +
+              open_text + "; the bootweb window inside others is "
+              "writable now; stage2/recovery stay locked. No device was contacted.")
 
 
 if __name__ == "__main__":

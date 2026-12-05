@@ -344,13 +344,11 @@ int bootweb_entry(int argc,char *const argv[]) {
         return 0;
     }
 #endif
-    if(!gate&&(p.layout==BW_LAYOUT_F7005||
-               p.layout==BW_LAYOUT_SG350H||
+    if(!gate&&(p.layout==BW_LAYOUT_SG350H||
                p.layout==BW_LAYOUT_SG350H_STOCK)) {
-        /* F7005MV3: its env template is unknown. SG350H: the env is the 512 KiB
-         * vendor block whose service policy is not wired yet, so the image
-         * serves only on the explicit `serve` flag and every unattended boot
-         * stays a normal boot. */
+        /* SG350H: an unattended boot must stay a normal boot, so the service
+         * is only reached through the explicit `serve` flag or the bootcmd
+         * probe window above. */
         bw_led_off(); bw_led_restore();
         return 0;
     }

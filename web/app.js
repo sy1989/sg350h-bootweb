@@ -1,6 +1,6 @@
 'use strict';
 const $=id=>document.getElementById(id);let state=null,token='',sending=false,polling=false,maxUpload=144*1024*1024;
-const models={'skyworth_sk-d840n':'SK-D840N','zte_f7005mv3':'F7005MV3','star_sg350h':'SG350H'};
+const models={'star_sg350h':'SG350H'};
 const model=()=>state&&(state.model||models[state.board]||state.board)||'设备';
 const themeKey='bootweb-theme';
 function applyTheme(mode){const dark=mode==='dark'||(mode!=='light'&&!matchMedia('(prefers-color-scheme: light)').matches);document.documentElement.dataset.theme=dark?'dark':'light';$('theme').textContent=dark?'亮色':'暗色';}
@@ -152,7 +152,7 @@ if(el.textContent!==t){el.textContent=t||'(空)';el.scrollTop=el.scrollHeight;}
 }catch(e){}
 }
 setInterval(()=>{const v=$('viewDiag');if(v&&!v.hidden&&!document.hidden)pollSerial();},2000);
-const layoutNote=v=>v.layout==='f7005'?'（u-boot/others/parameter tags/kernel/ubi）':v.layout==='d840n-ubi'?'（boot/bootweb/kernel/dtb/ubi）':v.layout==='sg350h'||v.layout==='sg350h-stock'?'（左侧可切原厂/ZWRT 两张表）':'';
+const layoutNote=v=>v.layout==='sg350h'||v.layout==='sg350h-stock'?'（左侧可切原厂/ZWRT 两张表）':'';
 const mb=n=>Math.round(n/1048576);
 const isSG=()=>state&&(state.layout==='sg350h'||state.layout==='sg350h-stock');
 const runningTable=()=>state&&state.layout==='sg350h-stock'?'stock':state&&state.layout==='sg350h'?'zwrt':'';

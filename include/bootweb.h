@@ -10,20 +10,18 @@
 #define BW_API __attribute__((visibility("default")))
 #endif
 
-#define BW_BOARD "skyworth_sk-d840n"
+/* This tree targets exactly one board: ZTE/STAR SG350H (ZX279133). BW_BOARD is
+ * the fallback name when no layout table matched; every layout that survives
+ * here is an SG350H table. */
+#define BW_BOARD "star_sg350h"
 /* Displayed on the recovery page and /api/state. tools/build.py overrides this
  * with "<date>-<git sha>[-dirty]" so an image can never be mistaken for a
  * different build; the literal is only what a bare editor compile sees. */
 #ifndef BW_VERSION
 #define BW_VERSION "unversioned"
 #endif
-/* F7005MV3: no vendor stage2 window (secure boot owns 0x0..0x280000), UBI root
- * and a completely different partition table (layout 1). Kept as separate
- * constants so the D840N builds cannot drift. */
-#define BW_BOARD_F7005 "zte_f7005mv3"
-#define BW_FDT_F7005 "zte,f7005mv3"
-/* ZTE/STAR SG350H (ZX279133). The OpenWrt image names the board star_sg350h and
- * the device tree keeps star,sg350h as the first compatible string. */
+/* The OpenWrt image names the board star_sg350h and the device tree keeps
+ * star,sg350h as the first compatible string. */
 #define BW_BOARD_SG350H "star_sg350h"
 #define BW_FDT_SG350H "star,sg350h"
 /* The vendor kernel (stock firmware) ships a different DTB: its root
@@ -41,21 +39,6 @@
 #else
 #define BW_BASE BW_TEST_BASE
 #endif
-/* F7005 fingerprint window is the read-only first erase block (0x0..0x20000).
- * Empty by default: an unmeasured build fails closed for layout 1 instead of
- * accepting any board. Supply -DBW_BASE_F7005="..." from tools/build.py. */
-#ifndef BW_BASE_F7005
-#ifdef BW_TEST_BASE_F7005
-#define BW_BASE_F7005 BW_TEST_BASE_F7005
-#else
-#define BW_BASE_F7005 ""
-#endif
-#endif
-/* F7005 boards in the field use at least these two U-Boot builds. Keep one
- * bootweb image usable on both; a base outside the whitelist still starts the
- * service, but the page shows a warning and the user decides whether to flash. */
-#define BW_BASE_F7005_N19 "becab8d8baae720bfd80600863f9272bf2431632aa5245935bc27df861539ae0"
-#define BW_BASE_F7005_N22 "8b8a9c40d6a3834b01900cb551d4c5194e27b226f6a9fb6ed9dee474ae7b4940"
 #define BW_FLASH_SIZE 0x10000000u
 #define BW_ERASE_SIZE 0x20000u
 #define BW_PAGE_SIZE 0x800u
@@ -88,39 +71,10 @@
 #define BW_PROBE_WINDOW_MS 5000u
 #endif
 
-/* d840n-ubi: D840N after the 2026-11-17 rebuild (docs/
- * PARTITION-UBI-D840N-20261117.md §2). bootweb moved out of the boot tail
- * block into a standalone 1 MiB partition @0x200000; kernel grew to 16 MiB
- * @0x300000; the vendor "parameter tags" and sealed "factory" slots are gone;
- * the data area is one 236 MiB UBI container @0x1400000 (squashfs "rootfs"
- * static volume + ubifs "rootfs_data"). The boot partition is read-only after
- * migration, so the fingerprint window stays stage2 and the write floor rises
- * to the kernel partition. */
-#define BW_UBI_D840N_OFFSET 0x1400000u
-#define BW_UBI_D840N_CAPACITY 0xec00000u
-#define BW_KERNEL_D840N_OFFSET 0x300000u
-#define BW_KERNEL_D840N_CAPACITY 0x1000000u
-#define BW_DTB_D840N_OFFSET 0x1300000u
-/* V13 layer2 fingerprint (2026-11-18): stage2 window 0x20000..0x180000 of the
- * V13 boot image (block 4 default env reads bootweb from its own partition).
- * The only D840N table verifies against this value. */
-#ifndef BW_BASE_V13
-#ifdef BW_TEST_BASE_V13
-#define BW_BASE_V13 BW_TEST_BASE_V13
-#else
-#define BW_BASE_V13 "0909b96af91909eda0b005cc7bf89712bb60ff9dc38ecb1b0af9b9d801ed6ab7"
-#endif
-#endif
-/* Only three tables are supported. Counts below are DT nodes, not just writable
- * partitions: D840N has 5 usable partitions plus a read-only u-boot-env node
- * overlapping boot (6 nodes); F7005 has 7 usable partitions (u-boot,
- * u-boot-env, others, parameter tags, bootweb, kernel, ubi) plus the
- * "whole flash" aggregate node (8 nodes); SG350H has 7 real partitions and no
- * alias/env node, and the kernel additionally sees the concat view (see the
- * BW_SG350H_* block). Older D840N generations are intentionally not
- * recognised; such a unit must be re-flashed with the current table first. */
-enum bw_layout { BW_LAYOUT_D840N = 0, BW_LAYOUT_F7005 = 1,
-                 BW_LAYOUT_SG350H = 2, BW_LAYOUT_SG350H_STOCK = 3,
+/* Only the two SG350H tables exist: the ZWRT/ImmortalWrt table and the stock
+ * vendor table for the same hardware. The enum keeps the historical values
+ * (2 and 3) so nothing that already speaks "layout 2/3" has to change. */
+enum bw_layout { BW_LAYOUT_SG350H = 2, BW_LAYOUT_SG350H_STOCK = 3,
                  BW_LAYOUT_COUNT = 4 };
 /* SG350H (ZX279133, ZWRT/ImmortalWrt) physical NAND table, measured from the
  * installed sg350h-inner.dtb (the /soc/nand-controller@1000000 and

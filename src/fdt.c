@@ -84,18 +84,6 @@ static int string_list_count(const uint8_t *p,size_t n,const char *want) {
 }
 static int string_list(const uint8_t *p,size_t n,const char *want) {return string_list_count(p,n,want)==1;}
 struct discovery {char parent[384],children[16][512];unsigned parents,count;};
-static int discover(void *v,const char *path,const char *name,const uint8_t *p,size_t n) {
-    struct discovery *d=v;
-    if(name&&bw_string(name,"compatible")) {
-        int count=string_list_count(p,n,"fixed-partitions");
-        if(count<0||count>1)return -1;
-        if(count) {
-            size_t len=slen(path);if(++d->parents!=1||len>=sizeof(d->parent))return -1;
-            bw_copy(d->parent,path,len+1);
-        }
-    }
-    return 0;
-}
 static int children(void *v,const char *path,const char *name,const uint8_t *p,size_t n) {
     struct discovery *d=v;size_t len=slen(d->parent),i;(void)p;(void)n;
     if(name||slen(path)<=len+1||!bw_equal(path,d->parent,len)||path[len]!='/')return 0;
@@ -103,158 +91,23 @@ static int children(void *v,const char *path,const char *name,const uint8_t *p,s
     if(d->count==16)return -1;
     bw_copy(d->children[d->count++],path,slen(path)+1);return 0;
 }
-static int aliases(void *v,const char *path,const char *name,const uint8_t *p,size_t n) {
-    unsigned max=*(unsigned *)v;(void)p;(void)n;
-    if(!name||!bw_string(path,"/aliases")||slen(name)<4||!bw_equal(name,"mtd",3))return 0;
-    if(name[3]>='0'&&name[3]<='9'&&(slen(name)!=4||name[3]<'1'||(unsigned char)name[3]>'0'+max))return -1;
-    return 0;
-}
 static int enabled(struct tree *t,const char *path,struct query *q) {
     if(get(t,path,"status",q))return 0;
     return !q->found||(q->size==5&&bw_equal(q->value,"okay",5))||(q->size==3&&bw_equal(q->value,"ok",3));
 }
-/* Layout 5 (d840n-ubi): CONFIG_CMDLINE_FROM_BOOTLOADER adopts a non-empty
- * /chosen bootargs verbatim, so the string must carry the full UBI root
- * semantics (layer2's bootcmd passes the identical string via setenv); the
- * old jffs2/mtdblock5 spelling is rejected outright. */
-static int ubi_bootargs(const uint8_t *p,size_t n) {
-    size_t at=0,i;unsigned roots=0,types=0,attach=0;
-    if(!n||n>4096||p[n-1])return 0;
-    for(i=0;i+1<n;i++)if(p[i]<32||p[i]>126)return 0;
-    while(at+1<n) {
-        size_t end;
-        if(p[at]==' '){at++;continue;}
-        for(end=at;end+1<n&&p[end]!=' ';end++){}
-        if(end-at>=5&&bw_equal(p+at,"root=",5)) {
-            if(++roots!=1||end-at!=21||!bw_equal(p+at,"root=/dev/ubiblock0_0",21))return 0;
-        } else if(end-at>=11&&bw_equal(p+at,"rootfstype=",11)) {
-            if(++types!=1||end-at!=19||!bw_equal(p+at,"rootfstype=squashfs",19))return 0;
-        } else if(end-at>=11&&bw_equal(p+at,"ubi.mtd=ubi",11)) {
-            if(attach++)return 0;
-        } else if(end-at>=9&&bw_equal(p+at,"mtdparts=",9))return 0;
-        at=end;
-    }
-    return roots==1&&types==1&&attach==1;
-}
-/* Layout 4 (F7005MV3) differs structurally from the D840N tables: there are no
- * mtdN aliases (DT order is the /dev/mtdN numbering) and /chosen carries no
- * bootargs because CONFIG_CMDLINE_FROM_BOOTLOADER makes the U-Boot environment
- * authoritative. The optional leading "whole flash" view is ignored: it is not
- * a real partition and bootweb never writes it. */
+/* The SG350H DTBs publish their flash map as one or more "fixed-partitions"
+ * subnodes (the ZWRT DTB has a single 7-entry table; the stock DTB has
+ * /part@256 and /part@128 pointing at the same node type). Collect every node
+ * that declares fixed-partitions, then validate the table that matches the
+ * selected layout. */
+struct sgtables {unsigned count;char path[4][384];};
+/* /dev/mtdN is DT order on this board; an mtdN alias would renumber it, so any
+ * alias at all is refused instead of being silently accepted. */
 static int no_mtd_alias(void *v,const char *path,const char *name,const uint8_t *p,size_t n) {
     unsigned *count=v;(void)p;(void)n;
     if(!name||!bw_string(path,"/aliases")||slen(name)<3||!bw_equal(name,"mtd",3))return 0;
     ++*count;return -1;
 }
-static int f7005(struct tree *t,char *error) {
-    static const char *names[5]={"u-boot","others","parameter tags","kernel","ubi"};
-    static const uint32_t offs[5]={0,0x300000,0x500000,0x700000,0x1700000};
-    static const uint32_t sizes[5]={0x300000,0x200000,0x200000,0x1000000,0xe900000};
-    static const unsigned readonly[5]={1,1,1,0,0};
-    const char *parts[5];
-    struct discovery d;struct query q;char ancestor[384];size_t len;unsigned i,mtd=0,real=0;
-    bw_zero(&d,sizeof(d));
-    if(walk(t,discover,&d)||d.parents!=1||walk(t,children,&d))
-        return bw_fail(error,"invalid/ambiguous FDT partition tree");
-    if(get(t,"","compatible",&q)||!q.found||!string_list(q.value,q.size,BW_FDT_F7005))
-        return bw_fail(error,"wrong FDT board");
-    if(get(t,"/chosen","bootargs",&q)||q.found)
-        return bw_fail(error,"FDT must not carry bootargs (U-Boot env owns them)");
-    if(get(t,d.parent,"#address-cells",&q)||!q.found||q.size!=4||bw_be32(q.value)!=1||
-       get(t,d.parent,"#size-cells",&q)||!q.found||q.size!=4||bw_be32(q.value)!=1)
-        return bw_fail(error,"unsupported FDT partition cells");
-    if(d.count<5||d.count>6)return bw_fail(error,"FDT must describe 5 partitions");
-    if(!enabled(t,d.parent,&q)||walk(t,no_mtd_alias,&mtd))
-        return bw_fail(error,"disabled FDT table / unexpected mtd alias");
-    bw_copy(ancestor,d.parent,slen(d.parent)+1);
-    for(;;) {
-        if(!enabled(t,ancestor,&q))return bw_fail(error,"disabled FDT flash ancestor");
-        len=slen(ancestor);if(!len)break;
-        while(len&&ancestor[len-1]!='/')len--;
-        ancestor[len?len-1:0]=0;
-    }
-    for(i=0;i<d.count;i++) {
-        if(get(t,d.children[i],"label",&q)||!q.found)
-            return bw_fail(error,"FDT partition label missing");
-        if(q.size==12&&bw_equal(q.value,"whole flash",12))continue;
-        if(real==5)return bw_fail(error,"FDT describes more than 5 partitions");
-        parts[real++]=d.children[i];
-    }
-    if(real!=5)return bw_fail(error,"FDT must describe 5 partitions");
-    for(i=0;i<5;i++) {
-        if(get(t,parts[i],"label",&q)||!q.found||q.size!=slen(names[i])+1||
-           !bw_equal(q.value,names[i],q.size))
-            return bw_fail(error,"FDT partition order/label changed");
-        if(get(t,parts[i],"reg",&q)||!q.found||q.size!=8||
-           bw_be32(q.value)!=offs[i]||bw_be32(q.value+4)!=sizes[i])
-            return bw_fail(error,"FDT layout mismatch (u-boot/others/tags/kernel/ubi)");
-        if(!enabled(t,parts[i],&q))return bw_fail(error,"disabled FDT partition");
-        if(readonly[i]&&(get(t,parts[i],"read-only",&q)||!q.found||q.size))
-            return bw_fail(error,"FDT omits protected read-only partition");
-    }
-    return 0;
-}
-/* Layout 5 (d840n-ubi): rebuilt D840N table, six partitions plus the
- * read-only u-boot-env aux node (docs/PARTITION-UBI-D840N-20261117.md §2):
- *   boot 2M@0x0 (read-only: layer2 + env; bootweb moved out),
- *   bootweb 1M@0x200000, kernel 16M@0x300000, dtb 1M@0x1300000,
- *   ubi 236M@0x1400000, env 128K@0x180000 (last, overlaps boot).
- * /chosen carries the UBI bootargs and the mtdN aliases pin
- * boot=1 bootweb=2 kernel=3 dtb=4 ubi=5 (no mtd6/mtd7). */
-static int d840nubi(struct tree *t,char *error) {
-    static const char *names[6]={"boot","bootweb","kernel","dtb","ubi","u-boot-env"};
-    static const uint32_t offs[6]={0,0x200000,0x300000,0x1300000,0x1400000,0x180000};
-    static const uint32_t sizes[6]={0x200000,0x100000,0x1000000,0x100000,0xec00000,0x20000};
-    static const unsigned readonly[6]={1,0,0,0,0,1};
-    static const unsigned mtds[6]={0,2,3,4,5,0}; /* 0 = no alias (env aux) */
-    struct discovery d;struct query q;char ancestor[384];size_t len;unsigned i,mtd=5;
-    bw_zero(&d,sizeof(d));
-    if(walk(t,discover,&d)||d.parents!=1||walk(t,children,&d))
-        return bw_fail(error,"invalid/ambiguous FDT partition tree");
-    if(get(t,"","compatible",&q)||!q.found||!string_list(q.value,q.size,"skyworth,sk-d840n"))
-        return bw_fail(error,"wrong FDT board");
-    if(get(t,"/chosen","bootargs",&q)||!q.found||!ubi_bootargs(q.value,q.size))
-        return bw_fail(error,"FDT bootargs must carry the UBI root semantics");
-    if(get(t,d.parent,"#address-cells",&q)||!q.found||q.size!=4||bw_be32(q.value)!=1||
-       get(t,d.parent,"#size-cells",&q)||!q.found||q.size!=4||bw_be32(q.value)!=1)
-        return bw_fail(error,"unsupported FDT partition cells");
-    if(d.count!=6)return bw_fail(error,"FDT must describe exactly 6 partitions");
-    if(!enabled(t,d.parent,&q)||walk(t,aliases,&mtd))
-        return bw_fail(error,"disabled FDT table / unexpected mtd alias");
-    bw_copy(ancestor,d.parent,slen(d.parent)+1);
-    for(;;) {
-        if(!enabled(t,ancestor,&q))return bw_fail(error,"disabled FDT flash ancestor");
-        len=slen(ancestor);if(!len)break;
-        while(len&&ancestor[len-1]!='/')len--;
-        ancestor[len?len-1:0]=0;
-    }
-    for(i=0;i<6;i++) {
-        if(get(t,d.children[i],"label",&q)||!q.found||q.size!=slen(names[i])+1||
-           !bw_equal(q.value,names[i],q.size))
-            return bw_fail(error,"FDT partition order/label changed");
-        if(get(t,d.children[i],"reg",&q)||!q.found||q.size!=8||
-           bw_be32(q.value)!=offs[i]||bw_be32(q.value+4)!=sizes[i])
-            return bw_fail(error,"FDT layout mismatch (boot/bootweb/kernel/dtb/ubi)");
-        if(!enabled(t,d.children[i],&q))return bw_fail(error,"disabled FDT partition");
-        if(readonly[i]&&(get(t,d.children[i],"read-only",&q)||!q.found||q.size))
-            return bw_fail(error,"FDT omits protected read-only partition");
-        if(!mtds[i])continue;	/* u-boot-env aux node has no alias */
-        {char alias[5]={'m','t','d',(char)('0'+mtds[i]),0};
-         if(get(t,"/aliases",alias,&q)||!q.found||q.size!=slen(d.children[i])+1||
-            !bw_equal(q.value,d.children[i],q.size))
-            return bw_fail(error,"FDT mtd aliases changed (boot=1..ubi=5)");}
-    }
-    return 0;
-}
-/* Layout 2 (SG350H): ZWRT publishes the same 7-partition table under two flash
- * nodes (nand-controller and the SPI controller; the boot-mode register picks
- * one, both must agree) and additionally describes the concat view that ubi0 is
- * attached over. Every table present is verified, so a DTB cannot ship one
- * correct and one shifted copy. Like F7005 there are no mtd aliases (DT order is
- * the /dev/mtdN numbering) and /chosen carries no bootargs: the U-Boot env owns
- * the cmdline. No size is trusted from the image: offsets and sizes are compared
- * against the measured table before anything is written. */
-struct sgtables {char path[4][384];unsigned count;};
 static int sg_tables(void *v,const char *path,const char *name,const uint8_t *p,size_t n) {
     struct sgtables *d=v;int count;
     if(!name||!bw_string(name,"compatible"))return 0;
@@ -500,25 +353,21 @@ int bw_fit_dtb(const uint8_t *data,size_t length,const uint8_t **out,size_t *out
     return 0;
 }
 int bw_fdt_layout(const uint8_t *data,size_t length,uint32_t layout,char *error) {
-    /* Four tables exist. The FDT only validates the DTB that is about to be
-     * written; it never selects the layout (the vendor probe uses the layout
-     * declared in the build/env, because during a first install no DTB exists
-     * at all). */
+    /* The FDT only validates the DTB that is about to be written; it never
+     * selects the layout (the vendor probe uses the run-time ubiconcat0 probe,
+     * because during a first install no DTB exists at all). */
     struct tree t;
     if(layout>=BW_LAYOUT_COUNT)
         return bw_fail(error,"unsupported partition layout id");
     if(open_tree(&t,data,length))
         return bw_fail(error,"invalid/ambiguous FDT partition tree");
-    if(layout==BW_LAYOUT_F7005)return f7005(&t,error);
     if(layout==BW_LAYOUT_SG350H)return sg350h(&t,error);
     if(layout==BW_LAYOUT_SG350H_STOCK)return sg350h_stock(&t,error);
-    return d840nubi(&t,error);
+    return bw_fail(error,"unsupported partition layout id");
 }
 int bw_fdt_detect(const uint8_t *data,size_t length,uint32_t *layout) {
     char error[BW_ERROR_SIZE];
     if(!layout)return -1;
-    if(!bw_fdt_layout(data,length,BW_LAYOUT_D840N,error)){*layout=BW_LAYOUT_D840N;return 0;}
-    if(!bw_fdt_layout(data,length,BW_LAYOUT_F7005,error)){*layout=BW_LAYOUT_F7005;return 0;}
     if(!bw_fdt_layout(data,length,BW_LAYOUT_SG350H,error)){*layout=BW_LAYOUT_SG350H;return 0;}
     if(!bw_fdt_layout(data,length,BW_LAYOUT_SG350H_STOCK,error)){*layout=BW_LAYOUT_SG350H_STOCK;return 0;}
     return -1;
