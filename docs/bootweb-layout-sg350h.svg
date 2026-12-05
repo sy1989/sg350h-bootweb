@@ -93,7 +93,6 @@
     </g>
     <g stroke="#bfdbfe" stroke-width="1" stroke-dasharray="3 3">
       <path d="M270 428 L270 450 M307.5 428 L307.5 450"/>
-      <path d="M570 428 L570 450 M607.5 428 L607.5 450"/>
     </g>
 
     <g stroke="#cbd5e1" stroke-width="1">
@@ -107,7 +106,6 @@
       <text x="196" y="474">空闲 1 MiB</text>
       <text x="982" y="474" text-anchor="middle">@+0x580000</text>
       <text x="289" y="498" text-anchor="middle" fill="#1e40af">运行槽 0x4300000</text>
-      <text x="589" y="498" text-anchor="middle" fill="#1e40af">可选第二副本 0x4500000 · 非启动地址</text>
     </g>
 
     <!-- ============ legend ============ -->
