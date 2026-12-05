@@ -44,7 +44,7 @@
    nand read 0x93000000 0x4300000 0x80000
    bootm 0x93000000 serve
    ```
-   串口打印 `attach-readonly-net-ready`、MAC 和 token 后，浏览器打开 `http://192.168.1.2/`。
+   串口打印 `[bootweb] window open: ...`、MAC 和 token 后，浏览器打开 `http://192.168.1.2/`。
 6. 页面能打开、「自检」正常，再写 bootcmd（页面「bootweb 与 env」或串口二选一）：
    ```
    setenv bootcmd 'nand read 0x93000000 0x4300000 0x80000; bootm 0x93000000; zxboot'
@@ -128,7 +128,7 @@ sync; reboot
 
 窗口内 ICMP 由 lwIP 应答，`ping 192.168.1.2` 可先确认设备在线。`POST /api/boot`（页面「启动已安装系统」）不写 flash、不重启，直接把控制权交回 bootcmd。
 
-进门来源会写进日志，方便调试：串口与 `GET /api/log` 都有 `[bootweb] entry: reset-key (Reset hold 3000 ms, window 10000 ms)`（或 `entry: /recover (HTTP)`、`entry: serve`），`/api/state` 的 `entry` 字段和页面「设备信息」的「进入方式」也显示同一个结论。
+进门来源会写进日志，方便调试：串口与 `GET /api/log` 都有 `[bootweb] entry: /recover (HTTP) (Reset hold 3000 ms, window 10000 ms)`（Reset 键进入时 trigger 是 `reset-key`，TTL `serve` 是 `serve`），`/api/state` 的 `entry` 字段和页面「设备信息」的「进入方式」也显示同一个结论。
 
 Reset 键：gpio0 line0 = pinctrl pin14，mux 在 `0x10e20000[30:29]`（GPIO = 01），DATA 在 `0x10d10014` bit0（低 = 按下）。厂商 U-Boot 从不使用这个键，开机时该字段是 `00`，所以窗口期间做一次「读原值 → 写 01 → 读回校验 → 每次网络轮询采样 → 窗口结束写回原值」，只碰这 2 位，**不写 DIR 和输出寄存器**；claim 读回校验失败只关闭按键触发，`/recover` 仍可用。日志会打印 `[bootweb] reset: mux=xxxxxxxx ... data=xxxxxxxx`，那一行就是这套映射的现场证据。
 
@@ -145,7 +145,7 @@ Reset 键：gpio0 line0 = pinctrl pin14，mux 在 `0x10e20000[30:29]`（GPIO = 0
 「系统刷写」页有四张卡，越往下越彻底，都不碰 U-Boot 区：
 
 1. **刷临时内存系统**——无 UBI 单槽包（`rootsz=0`，如 initramfs/过渡固件）：只写启动槽，ZWRT 写 `kernel1`，原厂写 `kernel0`，**UBI 一个字节不动**。适合保留现场做诊断。
-2. **刷正式系统**——有 UBI 的 squashfs-sysupgrade tar 或带根的单槽包：只有卷表与本工具布局一致才只重写 `rootfs` 并释放旧 overlay，否则自动整片重建 `ubi0`；「强制擦除重建」默认勾选；写完按内核视角回读自检，最后写启动槽。支持增量收缩：新 rootfs 比旧卷表小时复用卷表、多出的尾巴 LEB 填充成整块（满足内核 `validate_vid_hdr` 对 static 卷中间块必须满块的要求）；任何形状不满足内核 attach 规则时自动降级为整片重建。
+2. **刷正式系统**——有 UBI 的 squashfs-sysupgrade tar 或带根的单槽包：只有卷表与本工具布局一致才只重写 `rootfs` 并释放旧 overlay，否则自动整片重建 `ubi0`；「强制擦除重建」默认勾选；写完按内核视角回读自检，最后写启动槽。增量收缩（新 rootfs 比旧卷表小）时复用卷表，并把最后一块真数据 LEB 填充成整块——内核 `validate_vid_hdr` 要求 static 卷 `used_ebs-1` 之前的每个 LEB 都满块，否则报 `bad data_size` 拒 attach（2026-12-05 真机坐实的变砖根因，见「技术细节」）；卷表由 `ubimkvol` 建的 dynamic 卷或形状不兼容时自动降级为整片重建。
 3. **清空配置**——只释放映射过的 overlay 块，等价 factoryreset，不重建 UBI，不换固件。
 4. **重建 UBI**——把两个拼接半区格式化成空 UBI，连 `rootfs` 卷都没有，等价 `ubiformat`；重建后必须重启，首启的 `ubimkvol` 会新建 `rootfs_data`，此时系统是空的。
 
@@ -318,7 +318,7 @@ bootweb 住在 **others 分区尾部的 4 MiB 窗口 `0x4300000..0x4700000`**（
 | `0x07E00000` | 30 MiB | `osgi1` |
 | `0x09C00000` | 99 MiB | `plugin_data`（API 名 `plugin`） |
 
-**MTD 编号取自原厂 DTB 分区顺序**（`src/fdt.c:366` 的 `sg350h_stock()`，DTB 里 `whole` 是 mtd0），不是内部表的行号——env 是 boot 尾部的 512 KiB 子区，没有自己的 mtd。原厂 256 MiB 表：
+**MTD 编号取自原厂 DTB 分区顺序**（`src/fdt.c` 的 `sg350h_stock()`，DTB 里 `whole` 是 mtd0），不是内部表的行号——env 是 boot 尾部的 512 KiB 子区，没有自己的 mtd。原厂 256 MiB 表：
 
 | mtd | 标签 | mtd | 标签 |
 |---|---|---|---|
@@ -339,7 +339,7 @@ ZWRT 表 7 个 mtd：`boot`(0)、`ubiconcat0`(1)、`kernel1`(2)、`others`(3)、
 |---|---|---|
 | `0x04300000` | 运行槽 | `bootcmd` 里 `nand read 0x93000000 0x4300000 0x80000; bootm 0x93000000` 读的就是这里；默认读 512 KiB，镜像更大时读长度随镜像按 128 KiB 上取整 |
 
-镜像最小填充到 `0x80000`（512 KiB，4 个 128 KiB 整块；代码+页面约 294 KiB，其余是 `0xFF` 填充），超出时按 128 KiB 向上增长，`bootcmd` 的读长度跟着镜像实际大小走；写入是**紧凑**的：镜像第 k 块落到从目标地址起的第 k 个好块，坏块跳过而不是拒写，与 `bootcmd` 的 `nand read`（`nand_read_skip_bad`）同一顺序；窗口内好块不够放下镜像时 fail-closed 拒写，并提示换一个更靠前的地址。
+镜像最小填充到 `0x80000`（512 KiB，4 个 128 KiB 整块；当前镜像正好占满这 4 块，没有富余），超出时按 128 KiB 向上增长，`bootcmd` 的读长度跟着镜像实际大小走；写入是**紧凑**的：镜像第 k 块落到从目标地址起的第 k 个好块，坏块跳过而不是拒写，与 `bootcmd` 的 `nand read`（`nand_read_skip_bad`）同一顺序；窗口内好块不够放下镜像时 fail-closed 拒写，并提示换一个更靠前的地址。
 
 #### 两种 NAND 载体
 
@@ -412,7 +412,7 @@ nand write 0x93000000 0x200000 <0x200000 或 0x400000>
 3. **未接受的形状**：4 KiB 页/256 KiB 块、128 MiB SKU。
 4. 原厂 kernel0 的整机 FIT 内嵌 6 个 flat_dt，包级 DTB 提取只接受单个 flat_dt，这类 FIT 暂不能直接作包成员。
 5. `tools/page.py` 的预算检查在服务端跑：预算一超表现是「页面 500」，改页面后先 `python tools/page.py > /dev/null` 过一遍。
-6. 本机 Windows 上 `test_bootweb.HttpTests` 的两个 loopback 用例（`test_disconnect_after_confirmation_continues_once_and_status_stays_available`、`test_real_loopback_server_upload_fail_and_locked_confirm`）会在 `recv_into` 报 `WinError 10053`；干净基线同样复现，属本机网络/防火墙环境，其余用例通过。`tools/verify.py` 因此会把 `offline_pass` 记为 `false`。
+6. `test_bootweb.HttpTests` 的两个 loopback 用例（`test_disconnect_after_confirmation_continues_once_and_status_stays_available`、`test_real_loopback_server_upload_fail_and_locked_confirm`）仍用已退役的 `d840n-ubi` 布局起 demo 服务，报 `layout has no configured base fingerprint`（布局表已移除），与 SG350H 无关。`tools/verify.py` 会把 `offline_pass` 记为 `false`。SG350H 专属套件（`test_bootweb.py -k SG350H`，29 项）与原生服务套件（`test_native_service.py`，56 项）均全绿；本机资源紧张时全量跑偶发 `MemoryError`，单跑或重跑即过。
 
 ## 源码与文档
 
