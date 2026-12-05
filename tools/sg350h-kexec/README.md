@@ -27,8 +27,42 @@
 > 现行方案：`sy1989/ZWRT` 分支 `feat/sg350h-unlocked-build`，DTS 里 `read-only` 8→4，
 > `sysupgrade -n` 换掉内核 + 重建 UBI 即可，不需要串口。
 >
-> **唯一不改 flash 的例外**：编一个 `ofpart` 忽略 `read-only` 的诊断内核，用
-> `kexec_file_load` 加载它 + initramfs 写一次。见下面「方案 B：诊断内核 Image-diag」。
+> **2026-12-05 追加定案：`kexec_file_load` 加载能成功，`-e` 一定失败，根因在固件。**
+>
+> 设备上实测 `kexec -l ... Image-diag` 全部 `rc=0`、`/sys/kernel/kexec_loaded` 从 0 变 1，
+> 但 `kexec -f -e` 之后新内核从未跑起来（initramfs 里的 `/init` 一个字节都没写出去，
+> mtd3+0x200000 始终全 FF）。5 次尝试（裸 Image / 带 initrd / 带 cmdline / 不带 cmdline /
+> 带 mem-min）现象完全一致 —— 说明失败点不在我们传的参数上。
+>
+> 真正的失败点在 `kernel_kexec()` 的 `machine_shutdown()`：arm64 必须先 park 所有从核，
+> `smp_shutdown_nonboot_cpus()` → `cpu_down()` → `cpu_die()` →
+> `arch/arm64/kernel/psci.c: psci_cpu_die()` → `psci_ops.cpu_off()`（PSCI `CPU_OFF`）。
+> 这块板子的 BL31 没把 `CPU_OFF` 做对，SMC 不返回（或返回失败后
+> `panic("psci: cpu %d failed to shutdown")`），于是永远跳不到新内核。
+>
+> **用 CPU 热插拔验证**（走的是同一条 `cpu_die` 路径，零风险、不写 flash）：
+>
+> ```sh
+> echo 0 > /sys/devices/system/cpu/cpu1/online
+> ```
+>
+> 实测结果：命令挂住、ssh 立刻断、整机失联，约 30 秒后由看门狗复位（`uptime` 归零，
+> `dmesg` 无任何 `CPU1 is now offline`）。固件 `psci: PSCIv1.0 detected`、`method = smc`、
+> `compatible = "arm,psci-0.2"`，u-boot 里没有任何 PSCI 实现（只有 7 处属性名字符串），
+> 所以改不了 —— 这是 BL31 的问题，不是内核配置问题。
+>
+> **`--mem-min/--mem-max` 不用再试**：`kexec_file_load` 的 syscall 签名
+> `(kernel_fd, initrd_fd, cmdline_len, cmdline_ptr, flags)` 里根本没有内存范围参数，
+> 那是 legacy `kexec_load` 专用。file 模式对 `--dtb` 也是静默忽略（传不存在的文件都 `rc=0`）。
+>
+> **唯一理论出路：`maxcpus=1`。** 只有 CPU0 在线时 `smp_shutdown_nonboot_cpus()` 无事可做，
+> 不会碰 `CPU_OFF`，kexec 就能过去。但 `maxcpus=1` 必须出现在 **boot cmdline** 里，而
+> cmdline 来自 kernel1 里 FIT 的 DTB（`zxboot` 用 `get_dts_neglect_bootargs_up_mode_info`，
+> u-boot 的 `bootargs` env 变量并不生效）。改它要写 kernel1（mtd2 本身可写），
+> 改坏就没有 TTL 可救 —— 风险和收益都不如直接刷解锁固件。
+>
+> **结论：这台机器上 kexec 不通，别再试。** 走 `sysupgrade -n` 刷解锁固件。
+> 下面「方案 B：诊断内核 Image-diag」只在**固件 PSCI 正常**的板子（如 F7005MV3）上成立。
 >
 > 下面 kexec / fdtpatch / mtdblkwrite 的内容保留作背景，**不要再执行**。
 
