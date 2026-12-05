@@ -604,16 +604,17 @@ const SYS_PHASE={'ubi-scan':'扫描坏块','ubi-rebuild':'重建 UBI（整片擦
                  'ubi-wipe':'清空 overlay（只擦用过的块）',
                  'ubi-clear':'清空 overlay（只擦用过的块）',
                  'ubi':'写 UBI','kernel':'写启动槽','complete':'完成','upgrade-done':'完成','upgrade-failed':'失败'};
-/* Only the 512-byte ZTE header is read: offset 92/84 point at the FIT, 100/108
- * at the optional squashfs root. A root length of 0 is exactly what makes the
- * device treat the package as a RAM system. */
+/* Only the 512-byte ZTE header is read: @88 is the FIT length, @92 its offset
+ * (480), @84 the whole slot image length, @100/@108 the optional squashfs
+ * root. A root length of 0 is exactly what makes the device treat the package
+ * as a RAM system. */
 async function slotInfo(file){
  if(file.size<512)return null;
  const b=new Uint8Array(await file.slice(0,512).arrayBuffer());
  const be=o=>((b[o]<<24)|(b[o+1]<<16)|(b[o+2]<<8)|b[o+3])>>>0;
  const le=o=>(b[o]|(b[o+1]<<8)|(b[o+2]<<16)|(b[o+3]<<24))>>>0;
  if(be(0)!==0x99999999)return null;
- return {foff:le(92),fsz:le(84),roff:le(100),rsz:le(108),tot:le(104)};
+ return {foff:le(92),fsz:le(88),slot:le(84),roff:le(100),rsz:le(108),tot:le(104)};
 }
 function sysProg(kind,pct,txt){
  const ids=SYS_CARDS[kind],row=$(ids.row),bar=$(ids.bar),st=$(ids.st);
@@ -630,7 +631,7 @@ async function sysCheck(kind){
  else if(kind==='ram'){
   if(!info){text=f.name+' · '+size+'：不是带 480 B ZTE 头的槽镜像，这个入口只收内存系统镜像';bad=true;}
   else if(info.rsz){text=f.name+' · '+size+'：这个包带 squashfs 根（'+(info.rsz/1048576).toFixed(1)+' MiB），会重写 UBI，请用下面的「刷正式系统」';bad=true;}
-  else {text=f.name+' · '+size+' → 只写 '+slot+'（FIT '+(info.tot/1048576).toFixed(1)+' MiB），UBI 与 overlay 不动';}
+  else {text=f.name+' · '+size+' → 只写 '+slot+'（FIT '+(info.fsz/1048576).toFixed(1)+' MiB），UBI 与 overlay 不动';}
  }else{
   if(info&&!info.rsz){text=f.name+' · '+size+'：这是内存系统镜像（不带根），不会建 UBI，请用上面的「刷临时内存系统」';bad=true;}
   else if(info){text=f.name+' · '+size+' → rootfs '+(info.rsz/1048576).toFixed(1)+' MiB 写进 ubi0 + kernel1 槽';}

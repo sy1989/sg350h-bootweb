@@ -370,8 +370,8 @@ def zte_slot(fit_bytes, rootfs=b"", rootfs_ofs=None):
     struct.pack_into(">IIII", hdr, 0, 0x99999999, 0x44444444, 0x55555555, 0xAAAAAAAA)
     hdr[48:60] = b"ImmortalWrt "
     struct.pack_into("<I", hdr, 20, 1)
-    struct.pack_into("<I", hdr, 84, len(fit_bytes))
-    struct.pack_into("<I", hdr, 88, len(fit_bytes))
+    struct.pack_into("<I", hdr, 84, total)          # whole slot image length
+    struct.pack_into("<I", hdr, 88, len(fit_bytes)) # FIT data length
     struct.pack_into("<I", hdr, 92, 480)
     struct.pack_into("<I", hdr, 100, rootfs_ofs)
     struct.pack_into("<I", hdr, 104, total)

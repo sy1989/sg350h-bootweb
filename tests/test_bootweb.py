@@ -874,6 +874,36 @@ class SG350HTests(EngineHarness, unittest.TestCase):
             self.assertIn(message, str(raised.exception))
         return raised.exception
 
+    def test_vendor_header_field_84_is_the_slot_length_not_the_fit_length(self):
+        """Regression for the real ImmortalWrt sysupgrade.bin (ZWRT Beta
+        1.4.0): LE32 @84 is the length of the WHOLE kernel member (7,284,816),
+        LE32 @88 is the FIT length (7,284,328, equal to the FIT totalsize),
+        LE32 @92 is the FIT offset (480). Reading @84 as the FIT length made
+        `480 + <whole image> > <whole image>` and rejected every release
+        package with "kernel slot FIT offset/size is out of range"."""
+        import struct
+        fit_bytes = fit(dtb=fdt_sg350h())
+        slot = bytearray(zte_slot(fit_bytes))
+        self.assertEqual(struct.unpack_from("<I", slot, 84)[0], len(slot))
+        self.assertEqual(struct.unpack_from("<I", slot, 88)[0], len(fit_bytes))
+        self.assertEqual(struct.unpack_from("<I", slot, 92)[0], 480)
+        self.core.validate(self.package({"kernel": bytes(slot)}), layout="sg350h")
+        # The FIT span is still bounded: a header claiming more FIT bytes than
+        # the member carries must not reach the erase path.
+        bad = bytearray(slot)
+        struct.pack_into("<I", bad, 88, len(slot))
+        self.reject(self.package({"kernel": bytes(bad)}),
+                    "kernel slot FIT offset/size is out of range")
+
+    def test_single_slot_vendor_image_uses_field_88_for_the_fit(self):
+        """The same header is also accepted when uploaded as one standalone
+        slot image (480 B header + FIT + squashfs root), not only in a tar."""
+        image = zte_slot(fit(dtb=fdt_sg350h()), rootfs=squashfs())
+        result = self.core.validate(image, layout="sg350h")
+        self.assertEqual(result.count, 2)
+        self.assertEqual([s.name for s in result.writes[:result.count]],
+                         [b"rootfs.ubi", b"kernel1"])
+
     def test_recognises_the_table_and_plans_both_targets(self):
         result = self.core.validate(self.package(), layout="sg350h")
         self.assertEqual(result.count, 2)

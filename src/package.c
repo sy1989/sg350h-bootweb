@@ -99,21 +99,29 @@ static int fwtool(const uint8_t *p,size_t n,uint32_t layout,size_t *end,char *er
     }
     return bw_fail(error,"missing fwtool metadata");
 }
-/* SG350H/SG351 kernel slot: 480-byte ZTE container, FIT at +0x1e0. The header
- * carries the FIT total size (LE32 @84) and offset (LE32 @92); both are
- * checked so a truncated member cannot be flashed. */
+/* SG350H/SG351 kernel slot: 480-byte ZTE container, FIT at +0x1e0. Vendor
+ * header layout (confirmed against a real ImmortalWrt sysupgrade.bin and
+ * tools/mk_sg350h_kernel0_img.py):
+ *   LE32 @84  whole slot image length (header + FIT + padding / + rootfs)
+ *   LE32 @88  FIT data length
+ *   LE32 @92  FIT offset (480)
+ *   LE32 @96  FIT CRC     @100 rootfs offset   @104 total   @108 rootfs size
+ * @84 is NOT the FIT length. Reading @84 here made 480 + <whole image> exceed
+ * the member size and rejected every release sysupgrade.bin with "kernel slot
+ * FIT offset/size is out of range". The FIT span is bounded by @88 so a
+ * truncated member still cannot be flashed. */
 static int zte_slot(const uint8_t *p,size_t n,size_t *ofs_out,size_t *len_out,char *error) {
-    uint32_t ofs,total;
+    uint32_t ofs,fit_len;
     if(n<512)return bw_fail(error,"kernel member too small for the ZTE slot header");
     if(bw_be32(p)!=0x99999999u||bw_be32(p+4)!=0x44444444u||
        bw_be32(p+8)!=0x55555555u||bw_be32(p+12)!=0xaaaaaaaau)
         return bw_fail(error,"kernel member has no ZTE slot magic");
-    ofs=bw_le32(p+92);total=bw_le32(p+84);
-    if(ofs!=480u||total<8u||(uint64_t)ofs+total>n)
+    ofs=bw_le32(p+92);fit_len=bw_le32(p+88);
+    if(ofs!=480u||fit_len<8u||(uint64_t)ofs+fit_len>n)
         return bw_fail(error,"kernel slot FIT offset/size is out of range");
     if(bw_be32(p+ofs)!=0xd00dfeed)
         return bw_fail(error,"kernel slot does not carry a FIT");
-    *ofs_out=ofs;*len_out=total;
+    *ofs_out=ofs;*len_out=fit_len;
     return 0;
 }
 static void span(struct bw_span *s,const uint8_t *p,struct member m,const char *name,uint32_t off,uint32_t cap) {
@@ -139,7 +147,9 @@ static int validate(const void *v,size_t n,const char *base,uint32_t layout,stru
      * first (BootImageNum=0); on ZWRT it is kernel1. */
     if((layout==BW_LAYOUT_SG350H||layout==BW_LAYOUT_SG350H_STOCK)&&
        n>=512&&bw_be32(p)==0x99999999u) {
-        uint32_t foff=bw_le32(p+92),fsz=bw_le32(p+84);
+        /* @84 is the whole slot image length; @88 is the FIT length. Using
+         * @84 as fsz rejects real vendor/ImmortalWrt single-slot images. */
+        uint32_t foff=bw_le32(p+92),fsz=bw_le32(p+88);
         uint32_t roff=bw_le32(p+100),rsz=bw_le32(p+108),tot=bw_le32(p+104);
         uint32_t koff=layout==BW_LAYOUT_SG350H_STOCK?BW_SG350H_STOCK_KERNEL0_OFFSET:
                                                     BW_SG350H_KERNEL1_OFFSET;
