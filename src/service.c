@@ -533,7 +533,10 @@ static void probe_split(const char *rest,char *first,size_t cap1,char *second,si
     size_t i=0,j=0;
     while(rest[i]&&rest[i]!='/'&&i+1<cap1) {first[i]=rest[i];i++;}
     first[i]=0;
-    if(rest[i]=='/') {i++;while(rest[i]&&j+1<cap2){second[j]=rest[i];j++;}}
+    if(rest[i]=='/') {
+        i++;
+        while(rest[i]&&j+1<cap2) {second[j]=rest[i];i++;j++;}
+    }
     second[j]=0;
 }
 static void probe_byte_hex(struct output *o,uint8_t v) {
@@ -602,6 +605,71 @@ static void read_route(struct server *s,int fd,const char *rest) {
     append(&o,",\"fail\":");number(&o,fail);append(&o,"}");
     reply(s,fd,200,"application/json; charset=utf-8",o.data,o.n);
 }
+/* GET /api/dump/<addr>/<len> -- raw flash bytes, Content-Type
+ * application/octet-stream, len<=0x8000, page aligned. The summary /api/read
+ * returns is not enough for forensics: when a flashed image refuses to
+ * attach, the interesting bytes (volume table, VID headers) live at fixed
+ * offsets and an operator without TTL can pull them over HTTP and audit them
+ * on the host. Read failure answers 502; no token, same mtd entry as the
+ * writer. */
+static void dump_route(struct server *s,int fd,const char *rest) {
+    char a[16],b[16];uint32_t off=0,len=0;uint8_t *buf;
+    probe_split(rest,a,sizeof(a),b,sizeof(b));
+    if(probe_u32(a,&off)) {reject(s,fd,"dump needs an address: /api/dump/0x200000/0x1000");return;}
+    if(!b[0]||probe_u32(b,&len)||!len||len>0x8000u)
+        {reject(s,fd,"length must be 1..0x8000");return;}
+    if(!s->p->nand.read||!s->p->scratch||s->p->scratch_capacity<len)
+        {reject(s,fd,"no flash read entry or scratch buffer");return;}
+    if((off&(BW_PAGE_SIZE-1u))||(uint64_t)off+(uint64_t)len>BW_FLASH_SIZE)
+        {reject(s,fd,"address must be page aligned and inside flash");return;}
+    buf=(uint8_t *)s->p->scratch;
+    if(s->p->nand.read(s->p->nand.context,off,buf,len))
+        {reject(s,fd,"flash read failed");return;}
+    reply(s,fd,200,"application/octet-stream",buf,len);
+}
+/* GET /api/audit -- run the kernel-equivalent structural audit of ubi0
+ * (bw_sg350h_audit) and render it. Never writes, never erases. */
+static void audit_route(struct server *s,int fd) {
+    struct output o;struct bw_ubi_audit a;char error[BW_ERROR_SIZE];
+    bw_zero(&o,sizeof(o));
+    if(!s->p->nand.read||!s->p->nand.is_bad)
+        {reject(s,fd,"audit needs a flash read entry on this platform");return;}
+    if(!s->p->scratch||s->p->scratch_capacity<BW_ERASE_SIZE)
+        {reject(s,fd,"no 128 KiB scratch buffer");return;}
+    if(bw_sg350h_audit(&s->p->nand,s->p->scratch,s->p->scratch_capacity,&a,error))
+        {reject(s,fd,error);return;}
+    append(&o,"{\"good_pebs\":");number(&o,a.good_pebs);
+    append(&o,",\"layouts\":");number(&o,(uint64_t)a.layouts);
+    append(&o,",\"seq_match\":");append(&o,a.seq_match?"true":"false");
+    append(&o,",\"image_seq\":");number(&o,a.image_seq);
+    append(&o,",\"vtbl\":{\"ok\":");append(&o,a.vtbl_ok?"true":"false");
+    append(&o,",\"rootfs\":{\"reserved\":");number(&o,a.rootfs_pebs);
+    append(&o,",\"static\":");append(&o,a.rootfs_static?"true":"false");
+    append(&o,"},\"rootfs_data\":{\"reserved\":");number(&o,a.data_pebs);
+    append(&o,",\"dynamic\":");append(&o,a.data_dynamic?"true":"false");
+    append(&o,"}}");
+    append(&o,",\"pebs\":{\"layout\":");number(&o,a.layout_pebs);
+    append(&o,",\"rootfs\":");number(&o,a.rootfs_found);
+    append(&o,",\"overlay\":");number(&o,a.overlay_found);
+    append(&o,",\"free\":");number(&o,a.free_pebs);
+    append(&o,",\"no_ec\":");number(&o,a.no_ec);
+    append(&o,",\"ec_bad\":");number(&o,a.ec_bad);
+    append(&o,",\"seq_bad\":");number(&o,a.seq_bad);
+    append(&o,",\"vid_bad\":");number(&o,a.vid_bad);
+    append(&o,",\"alien\":");number(&o,a.alien);
+    append(&o,",\"unread\":");number(&o,a.unread);
+    append(&o,"},\"rootfs\":{\"dups\":");number(&o,a.rootfs_dups);
+    append(&o,",\"stale\":");number(&o,a.rootfs_stale);
+    append(&o,",\"holes\":");number(&o,a.rootfs_holes);
+    append(&o,",\"highest_lnum\":");number(&o,a.rootfs_highest);
+    append(&o,",\"used_ebs_min\":");number(&o,a.used_ebs_min);
+    append(&o,",\"used_ebs_max\":");number(&o,a.used_ebs_max);
+    append(&o,"},\"attach\":");append(&o,a.why?"\"fail\"":"\"ok\"");
+    append(&o,",\"why\":\"");
+    if(a.why)append_json_text(&o,a.why);
+    append(&o,"\"}");
+    reply(s,fd,200,"application/json; charset=utf-8",o.data,o.n);
+}
 /* ---- whole-env access ---------------------------------------------------
  * The page's old "read env" only fed the bootcmd editor, so an operator who
  * wanted to see or keep the environment had nothing to click. Both routes
@@ -643,16 +711,19 @@ static void env_text(struct server *s,int fd) {
     append(&h,"HTTP/1.1 200 OK\r\nConnection: close\r\nCache-Control: no-store\r\n"
               "X-Content-Type-Options: nosniff\r\n"
               "Content-Type: text/plain; charset=utf-8\r\nContent-Length: ");
-    number(&h,end-BW_ENV_SG350H_OFFSET);append(&h,"\r\n\r\n");
+    /* The body starts after the 4-byte CRC header, exactly like the scan
+     * above: serving the raw CRC bytes would show up as four garbage
+     * characters in front of the first variable. */
+    number(&h,end-BW_ENV_SG350H_OFFSET-4);append(&h,"\r\n\r\n");
     if(h.overflow||transmit(s,fd,h.data,h.n))return;
     /* Pass 2: send it. The separator is already NUL, and every NUL becomes a
      * newline in place, so the byte count is identical to pass 1. */
     for(at=BW_ENV_SG350H_OFFSET;at<end;at+=BW_ERASE_SIZE) {
-        uint32_t i,n=BW_ERASE_SIZE;
+        uint32_t i,skip=(at==BW_ENV_SG350H_OFFSET)?4u:0u,n=BW_ERASE_SIZE;
         if(end-at<n)n=end-at;
         if(s->p->nand.read(s->p->nand.context,at,buf,n))return;
-        for(i=0;i<n;i++)if(!buf[i])buf[i]='\n';
-        if(transmit(s,fd,buf,n))return;
+        for(i=skip;i<n;i++)if(!buf[i])buf[i]='\n';
+        if(transmit(s,fd,buf+skip,n-skip))return;
         s->p->poll(s->p->context);
     }
 }
@@ -853,6 +924,8 @@ static void serve_one(struct server *s,int fast) {
         else if(bw_string(r.path,"/api/log"))log_tail(s,fd);
         else if(prefix(r.path,"/api/scan/"))scan_route(s,fd,r.path+sizeof("/api/scan/")-1);
         else if(prefix(r.path,"/api/read/"))read_route(s,fd,r.path+sizeof("/api/read/")-1);
+        else if(prefix(r.path,"/api/dump/"))dump_route(s,fd,r.path+sizeof("/api/dump/")-1);
+        else if(bw_string(r.path,"/api/audit"))audit_route(s,fd);
         else reject(s,fd,"GET route not allowed");
         goto close;
     }

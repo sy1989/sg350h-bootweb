@@ -129,7 +129,6 @@ static int sg350h(struct tree *t,char *error) {
     static const uint32_t sizes[7]={BW_SG350H_BOOT_SIZE,BW_SG350H_UBICONCAT0_SIZE,
         BW_SG350H_KERNEL1_SIZE,BW_SG350H_OTHERS_SIZE,BW_SG350H_TAGS_SIZE,
         BW_SG350H_UBICONCAT1_SIZE,BW_SG350H_VID_SIZE};
-    static const unsigned readonly[7]={1,0,0,1,1,0,1};
     struct sgtables tb;struct discovery d;struct query q;char ancestor[384];size_t len;
     unsigned i,j,phys=0,concat=0,mtd=0;
     bw_zero(&tb,sizeof(tb));
@@ -174,8 +173,12 @@ static int sg350h(struct tree *t,char *error) {
                bw_be32(q.value)!=offs[j]||bw_be32(q.value+4)!=sizes[j])
                 return bw_fail(error,"FDT layout mismatch (boot/ubiconcat0/kernel1/others/tags/ubiconcat1/GN25L95)");
             if(!enabled(t,d.children[j],&q))return bw_fail(error,"disabled FDT partition");
-            if(readonly[j]&&(get(t,d.children[j],"read-only",&q)||!q.found||q.size))
-                return bw_fail(error,"FDT omits protected read-only partition");
+            /* No read-only enforcement: the property only changes how the
+             * flashed system mounts these partitions, and what runs on the
+             * device afterwards is the owner's business. This writer never
+             * touches boot/others/tags/vid regardless, so protection here
+             * would not add anything but would reject legitimate builds
+             * whose DTB omits the flag. */
         }
     }
     if(!phys)return bw_fail(error,"FDT carries no NAND partition table");

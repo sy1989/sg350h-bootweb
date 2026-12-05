@@ -151,7 +151,7 @@ python tools/mk_sg350h_img.py --bin .build/bootweb-sg350h-ubootcode.bin \
 | 厂商适配（SG350H） | 运行时发现 mtd/eth/RX hook + BTL 指纹门禁；只做映像范围校验，写 ABI 偏移待板级确认 |
 | 裸分区恢复 / 整片恢复 / 重建 UBI / 自升级 | 已实现；用设备真实备份在本机执行器上验证，未做首次真机写入 |
 | env / bootcmd 编辑 | 512 KiB 单副本；按原厂 `nand_read_skip_bad` 语义跳过坏块、紧凑成逻辑镜像，CRC 覆盖紧凑后的整块；只擦写逻辑首块对应的物理好块（首块坏时写第二块），其余好块原样保留；编辑后按同一顺序整块回读校验 |
-| 整包 sysupgrade 写入器 | ZWRT 布局已实现：吃原厂 `…squashfs-sysupgrade.bin`（tar）或带根的 ZTE 单槽包；卷表健康时就地重写 rootfs 并释放用过的 overlay 块，否则整片重建 ubi0（旧 overlay 不复用），最后写 kernel1；页面可勾「强制擦除重建」跳过卷表判断；另有不换固件的「清空配置」（只释放映射过的 overlay 块，等价 factoryreset）；原厂 14 分区整片还原仍未实现 |
+| 整包 sysupgrade 写入器 | ZWRT 布局已实现：**无 UBI 的单槽包**（`rootsz=0`，rootfs 内嵌 kernel slot，如 initramfs/过渡固件）只写 kernel1，UBI 一个字节不动；**有 UBI 的 tar 包**（1.4 起 `root` 独立成 squashfs）必须建 ubi0——卷表与本工具布局完全一致（static `rootfs` + dynamic `rootfs_data`、两份 layout、`image_seq` 一致、留出坏块预留）才就地重写 rootfs 并释放用过的 overlay 块，否则自动整片重建，不会再复用 `ubimkvol` 建的 dynamic 卷表造成内核 `check_av` 拒绝 attach；页面「强制擦除重建」默认勾选；写完全部按内核视角回读自检（两份 layout + 卷表/VID 类型一致 + 真实 rootfs LEB），最后才写 kernel1；另有不换固件的「清空配置」；原厂 14 分区整片还原仍未实现 |
 | 写保护 | 唯一锁定区是 BTL + U-Boot 代码 `0x0..0x180000`（BTL `0x0..0x20000`、U-Boot `0x20000..0x180000`）；其余分区（含 bootweb 自身、env、tags、vid）在写版固件中可写 |
 
 除页面显式确认的操作外，本程序不修改设备分区、不刷机、不重启。构建产物不能当作 `uboot.bin`、串口救援镜像或 Linux 内核使用。
@@ -279,7 +279,7 @@ SPI-NAND（`spi-nand0`，2 KiB 页 / 128 KiB 块 / 256 MiB / OOB 128 B）与并�
 
 页面左栏五个页：**系统刷写**、**分区刷写**、**整片写**、**bootweb 与 env**、**自检**，是同一文档的显示切换，切回来时文件选择、日志都还在。ZWRT 表（bootweb 装完就是这个布局）下「系统刷写」排在「分区刷写」上面，并且就是打开时停在的页；原厂表保持「整片写 → 分区刷写 → 系统刷写」的顺序、默认停在「分区刷写」。「NAND 布局」下拉在五个页里都常驻最上面（它决定写入按哪张表校验），只有下面的分区列表属于「分区刷写」页（列表按 `mtd1（boot）` 的写法排，mtd 编号在左成列、名称在括号里，点一下跳到对应卡片；卡片上仍写 `boot（mtd1）`，因为读卡片先看分区名）；选中 ZWRT 表时「整片写」按钮不出现（那一页固定按原厂表切片）。左栏顶部切换三张表：跟随设备 / 原厂 14 分区 / ZWRT 7 分区。`GET /api/layouts` 一次取回两张表。
 
-「系统刷写」页有四张卡：**刷临时内存系统**（只写启动槽：ZWRT 写 `kernel1`，原厂写 `kernel0`，不动 UBI/overlay）、**刷正式系统**（吃 ZWRT/ImmortalWrt 的 squashfs-sysupgrade tar 或带 ZTE 头的单槽包，卷表健康时只重写 `rootfs` 并释放旧 overlay，否则整片重建 `ubi0`，最后写启动槽）、**清空配置**（只释放映射过的 overlay 块，等价 factoryreset，不重建 UBI）、**重建 UBI**（把两个拼接半区格式化成空 UBI，连 `rootfs` 卷都没有，等价 `ubiformat`；和上面三张一样都不碰 U-Boot 区）。两个不换固件的操作排在最后，越往下越彻底。
+「系统刷写」页有四张卡：**刷临时内存系统**（无 UBI 单槽包：只写启动槽，ZWRT 写 `kernel1`，原厂写 `kernel0`，不动 UBI/overlay）、**刷正式系统**（有 UBI 的 squashfs-sysupgrade tar 或带根的单槽包：只有卷表与本工具布局一致才只重写 `rootfs` 并释放旧 overlay，否则自动整片重建 `ubi0`；「强制擦除重建」默认勾选；写完按内核视角回读自检，最后写启动槽）、**清空配置**（只释放映射过的 overlay 块，等价 factoryreset，不重建 UBI）、**重建 UBI**（把两个拼接半区格式化成空 UBI，连 `rootfs` 卷都没有，等价 `ubiformat`；和上面三张一样都不碰 U-Boot 区）。两个不换固件的操作排在最后，越往下越彻底。
 
 「自检」页是**只读**的：`GET /api/diag` 在服务循环里跑一遍十项检查（mtd 入口与 OOB 几何、分区表连续性、BTL 指纹、env CRC、bootcmd 链、升级窗口 4 块好坏、计时器单调、同一块两次读取是否一致、栈与 `__bss_end` 的距离、上传缓冲是否越出 DRAM），不擦除、不写入、不改 env，所以 bootcmd 已经写坏、页面还没接上启动命令时照样能跑。设备只回 `level`（2 通过 / 1 提醒 / 0 失败）和一句说明，**页面只按 `level` 上色**，改文案不会把红的变绿；`ms` 是整轮耗时。**自检不会自动跑**：进入本页只显示按钮，点一次才发请求——这一页是唯一不点就碰硬件的入口，所以触发权留给操作者。另有一个**手动**项：`GET /api/key` 读 `0x10e20000` 的 pin14 mux 位、`0x10d10000` 的 DIR bit0、`0x10d10014` 的 DATA bit0，用来核对 Reset 键（松开读一次、按住读一次，两次结论不同即说明引脚与极性都对）。开机时该字段是 `00`，这条路由会像 gate 一样**临时**写 01、采样、立刻还原，返回里 `mux_orig` 是原值、`claimed` 表示确实切换过；写回不生效则报「读数无效」而不猜。它不加进自动自检，因为读的是 U-Boot 未必映射的寄存器，踩空会当场异常。
 

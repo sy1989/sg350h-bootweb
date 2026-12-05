@@ -456,7 +456,7 @@ bootweb 与固件包都不写它。
 | 卡 | 收什么包 | 写什么 | UBI |
 |---|---|---|---|
 | 刷临时内存系统 | 带 480 B ZTE 头的 FIT，**没有** squashfs 根（`sg350h-initramfs-zteheader.bin`，约 19.7 MiB） | 只写启动槽：原厂表 `kernel0`、ZWRT 表 `kernel1` | 一个字节都不动 |
-| 刷正式系统 | 原厂 `immortalwrt-…-squashfs-sysupgrade.bin`（tar：kernel + root），或带根的单槽包 | `ubi0` + 最后写 `kernel1` | 卷表健康且新包不更大 → 就地重写 `rootfs`、释放用过的 overlay 块（`ubi-wipe`）；否则整片重建（`ubi-rebuild`，211 MiB）。旧 overlay 一律不保留。勾了「强制擦除重建」则不做判断，永远整片重建 |
+| 刷正式系统 | 有 UBI：`immortalwrt-…-squashfs-sysupgrade.bin`（tar：kernel + root）或带根单槽包；无 UBI：`rootsz=0` 的单槽 initramfs/过渡固件 | 有 UBI：`ubi0` + 最后写 `kernel1`；无 UBI：**只写 `kernel1`，ubi0 不动** | 有 UBI 时「强制擦除重建」默认勾选 → 整片重建（`ubi-rebuild`，211 MiB）；未勾选则先校验卷表/VID 类型兼容，兼容才就地重写 `rootfs`（`ubi-wipe`），不兼容自动整片重建。写完按内核视角回读自检。旧 overlay 一律不保留 |
 | 清空配置 | 不收包 | 只释放 `rootfs_data` 已映射的 PEB（`ubi-clear`） | 卷表、`rootfs`、`kernel1` 都不动，等价 `factoryreset` |
 
 四张卡里要传包的两张都先完整上传、逐项校验（CONTROL/BOARD、FIT、
@@ -489,26 +489,35 @@ squashfs 现算 LEB。
 
 判定与顺序固定：
 
-1. 扫 1688 个 PEB 记坏块，`reserved_pebs` 按**好块数**算（不是总块数），`rootfs_data`
-   吃掉剩余全部 PEB——留空会命中首启 `avail>=32` 的 `ubirmvol + ubimkvol` 分支，白擦一次；
-2. 除非勾了「强制擦除重建」，看现有卷表：
-   - **健康**（两份 layout 可解析、`rootfs` + `rootfs_data` 都在）且新 squashfs 的 LEB 数
-     不超过旧 `rootfs` 卷 → **就地重写**：擦 `rootfs` 的那些 PEB 写新数据，把旧
-     `rootfs_data` 已映射的 LEB 擦成空闲块。卷表和 `image_seq` 都不动，空闲 PEB 保持原样，
-     所以 attach 时不会因为序列不一致去清整片（`phase` = `ubi-wipe`）；
-   - **不可用、新固件更大，或勾了「强制擦除重建」** → 整片重建：擦掉两段里每一个好块，
-     写 2 个 layout PEB、`rootfs` 静态卷、其余好块 EC 头，统一新 `image_seq`
-     （`phase` = `ubi-rebuild`，211 MiB，十几到几十秒）；
-
-   勾选框默认**不勾**：卷表正常情况下，就地路径已经和 ZWRT 官方升级擦一样多的块，整片
-   重建只是多擦 1600 多块。它只用于卷表可疑的场合——上次刷写中途断电、手改过卷表、
-   两套布局来回换过；这些情况下卷表本身不能信，就别再拿它做增量。
-3. 回读校验卷表里 `rootfs`/`rootfs_data` 都在，**最后**才写 `kernel1` 并回读。
+1. 扫 1688 个 PEB 记坏块，`reserved_pebs` 按**好块数**算；`rootfs_data` 只吃
+   **扣掉内核坏块预留后的剩余 PEB**（`CONFIG_MTD_UBI_BEB_LIMIT=20/1024`，约 33 块，再留
+   8 块余量）。把好块占满会让卷表 `reserved_pebs` 总和超过 `avail_pebs`，内核
+   `init_volumes()` 直接 `-ENOSPC` 拒绝 attach；
+2. **先分有 UBI / 无 UBI**（这是 1.4 前后最容易踩的坑）：
+   - `root_generated=0`：单槽 ZTE 头且 `rootsz=0`，rootfs 内嵌在 kernel slot 里
+     （1.2/1.3/过渡固件/initramfs）→ **只写 kernel1，ubi0 一个字节不动**。这类包启动
+     根本不读 UBI，所以 bootweb 的 UBI 写得对不对，历史上一直看不出来；
+   - `root_generated=1`：1.4 起的 tar 包（`kernel` 里 `rootsz=0` + 独立 `root` squashfs），
+     或带根的单槽包 → rootfs **只在 UBI 里**，UBI 挂不上就一定起不来，继续第 3 步；
+3. 「强制擦除重建」**默认勾选**，跳过判断直接整片重建。未勾选时也先做卷表兼容性检查：
+   `rootfs` 必须是 STATIC 卷、`rootfs_data` DYNAMIC、alignment=1、data_pad=0、两份
+   layout 都在且 `image_seq` 一致、卷表总和没超过「好块数 − 坏块预留」。**任何一条
+   不满足就自动整片重建**——ZWRT 自己 `ubimkvol` 建的是 dynamic `rootfs` 卷，复用那张
+   表却写 static VID 头，内核 `check_av` 会报 `bad attaching information, error 3`
+   拒绝 attach，设备就反复复位回到 10 秒恢复窗口；
+   - 兼容且新 squashfs 的 LEB 数不超过旧 `rootfs` 卷 → **就地重写**：擦 `rootfs` 的
+     那些 PEB 写新数据，把旧 `rootfs_data` 已映射的 LEB 擦成空闲块。卷表和
+     `image_seq` 都不动（`phase` = `ubi-wipe`）；
+   - 否则整片重建：擦掉两段里每一个好块，写 2 个 layout PEB、`rootfs` 静态卷、
+     其余好块 EC 头，统一新 `image_seq`（`phase` = `ubi-rebuild`，211 MiB）；
+4. 按**内核视角**回读自检：两份 layout 可解析且 `image_seq` 一致、卷表两条记录
+   CRC 正常且类型匹配、能找到同类型的真实 `rootfs` LEB；不通过就报错，不假装成功。
+   **最后**才写 `kernel1` 并回读。
 
 **旧 `rootfs_data` 的内容一律不保留**——就地路径也会把它的 LEB 全部释放，只是省掉了
 空闲 PEB 的擦除（见下一节）。
 
-第 3 步放最后是有意的：UBI 阶段失败时 `kernel1` 还是原来那个（原厂或内存版），设备
+第 4 步放最后是有意的：UBI 阶段失败时 `kernel1` 还是原来那个（原厂或内存版），设备
 还能起；只有最后一步失败才会失去引导，而那时 UBI 已经是好的。
 
 ### 为什么不保留 `rootfs_data`

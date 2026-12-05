@@ -423,6 +423,9 @@ class SG350HServiceTests(unittest.TestCase):
         self.assertEqual(transport.run(), 0)
         text, export = transport.responses
         self.assertEqual(text["status"], 200)
+        self.assertTrue(text["body"].startswith(b"bootcmd="),
+                        "the 4-byte CRC header must not leak into the text")
+        self.assertEqual(int(text["headers"][b"Content-Length"]), len(text["body"]))
         self.assertIn(b"bootcmd=", text["body"])
         self.assertIn(b"ethaddr=", text["body"])
         self.assertNotIn(b"\0", text["body"], "the separator must already be a newline")
@@ -627,6 +630,86 @@ class SG350HInstallServiceTests(unittest.TestCase):
         self.assertEqual(state["phase"], "ubi-clear-failed")
         self.assertIn("no volume table", state["error"])
         self.assertEqual(transport.nand.events, [], "nothing may be erased")
+
+    # ---- /api/audit + /api/dump: the no-TTL forensics pair ----------------
+
+    @staticmethod
+    def forge_peb(seq, vol_id, lnum, used_ebs, data_size):
+        """A hand-built UBI PEB (bare EC + static VID header, empty data)."""
+        peb = bytearray(b"\xff" * 0x20000)
+        ec = bytearray(64)
+        ec[0:4] = b"UBI#"
+        ec[4] = 1
+        struct.pack_into(">Q", ec, 8, 1)
+        struct.pack_into(">I", ec, 16, 0x800)
+        struct.pack_into(">I", ec, 20, 0x1000)
+        struct.pack_into(">I", ec, 24, seq)
+        struct.pack_into(">I", ec, 60, zlib.crc32(bytes(ec[:60])) ^ 0xFFFFFFFF)
+        peb[0:64] = ec
+        vid = bytearray(64)
+        vid[0:4] = b"UBI!"
+        vid[4] = 1
+        vid[5] = 2  # static
+        vid[7] = 0  # compat none
+        struct.pack_into(">I", vid, 8, vol_id)
+        struct.pack_into(">I", vid, 12, lnum)
+        struct.pack_into(">I", vid, 20, data_size)
+        struct.pack_into(">I", vid, 24, used_ebs)
+        struct.pack_into(">I", vid, 60, zlib.crc32(bytes(vid[:60])) ^ 0xFFFFFFFF)
+        peb[0x800:0x840] = vid
+        return bytes(peb)
+
+    def test_audit_and_dump_describe_a_healthy_image_after_install(self):
+        package = system(sys_parts_sg350h(), prefix=SG350H_PREFIX)
+        first = self.transport()
+        self.install(first, "/api/upload/zwrt", package)
+        nand = first.nand
+        audit = self.transport(nand)
+        audit.add("GET", "/api/audit")
+        audit.add("GET", "/api/dump/0x200000/0x2000")
+        self.assertEqual(audit.run(), 0)
+        self.assertEqual(audit.errors, [])
+        status, body = audit.responses[0]["status"], audit.responses[0]["body"]
+        self.assertEqual(status, 200)
+        self.assertEqual(body["layouts"], 2)
+        self.assertTrue(body["seq_match"])
+        self.assertTrue(body["vtbl"]["ok"])
+        self.assertTrue(body["vtbl"]["rootfs"]["static"])
+        self.assertTrue(body["vtbl"]["rootfs_data"]["dynamic"])
+        self.assertEqual(body["rootfs"]["dups"], 0)
+        self.assertEqual(body["rootfs"]["stale"], 0)
+        self.assertEqual(body["rootfs"]["holes"], 0)
+        self.assertEqual(body["pebs"]["no_ec"], 0)
+        self.assertEqual(body["pebs"]["seq_bad"], 0)
+        self.assertEqual(body["attach"], "ok")
+        self.assertEqual(body["why"], "")
+        # The dump returns the layout PEB raw: cross-check the volume table's
+        # first record (rootfs reserved_pebs) against the audit's own answer.
+        self.assertEqual(audit.responses[1]["status"], 200)
+        self.assertEqual(audit.responses[1]["headers"][b"Content-Type"],
+                         b"application/octet-stream")
+        raw = audit.responses[1]["body"]
+        self.assertEqual(raw[0:4], b"UBI#")
+        self.assertEqual(raw[0x800:0x804], b"UBI!")
+        self.assertEqual(struct.unpack_from(">I", raw, 0x1000)[0],
+                         body["vtbl"]["rootfs"]["reserved"])
+
+    def test_audit_flags_a_stale_rootfs_leb_beyond_the_reserved_range(self):
+        package = system(sys_parts_sg350h(), prefix=SG350H_PREFIX)
+        first = self.transport()
+        self.install(first, "/api/upload/zwrt", package)
+        nand = first.nand
+        seq = struct.unpack_from(">I", nand.read(0x200000 + 24, 4))[0]
+        # A free PEB forging a rootfs LEB with lnum 200: the kernel's check_av
+        # answers "bad attaching information, error 1" and refuses to attach.
+        nand.place(0x800000, self.forge_peb(seq, 0, 200, 3, 126976))
+        audit = self.transport(nand)
+        audit.add("GET", "/api/audit")
+        self.assertEqual(audit.run(), 0)
+        body = audit.responses[0]["body"]
+        self.assertEqual(body["rootfs"]["stale"], 1)
+        self.assertEqual(body["attach"], "fail")
+        self.assertIn("check_av error 1", body["why"])
 
 
 class SG350HUpgradeServiceTests(unittest.TestCase):

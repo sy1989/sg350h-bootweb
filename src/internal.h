@@ -77,7 +77,25 @@ int bw_sg350h_install(const void *, size_t, const struct bw_result *, uint32_t f
  * overlay. rootfs, the volume table, kernel1 and every free PEB stay as they
  * are, so this never rebuilds UBI. *dropped is the number of freed PEBs. */
 BW_API int bw_sg350h_clear_overlay(const struct bw_port *, void *work, size_t work_bytes,
-                            uint32_t *dropped, char error[BW_ERROR_SIZE]);int bw_hex64(const char *);
+                            uint32_t *dropped, char error[BW_ERROR_SIZE]);
+/* Kernel-equivalent structural audit of ubi0 exactly as it lies on the flash,
+ * read-only. Mirrors what the attach code enforces (validate_ec_hdr,
+ * validate_vid_hdr, check_av) plus the LEB coverage a static rootfs needs to
+ * mount, so an operator without TTL can read out over /api/audit what the
+ * kernel will dislike about the current image. why is 0 when nothing objects. */
+struct bw_ubi_audit {
+    int layouts, seq_match;
+    uint32_t image_seq;
+    int vtbl_ok, rootfs_static, data_dynamic;
+    uint32_t rootfs_pebs, data_pebs, good_pebs;
+    uint32_t layout_pebs, rootfs_found, overlay_found, free_pebs;
+    uint32_t no_ec, ec_bad, seq_bad, vid_bad, alien, unread;
+    uint32_t rootfs_dups, rootfs_stale, rootfs_holes, rootfs_highest;
+    uint32_t used_ebs_min, used_ebs_max;
+    const char *why;
+};
+BW_API int bw_sg350h_audit(const struct bw_port *, void *work, size_t work_bytes,
+                           struct bw_ubi_audit *, char error[BW_ERROR_SIZE]);int bw_hex64(const char *);
 /* True when base is in the known whitelist for this layout. F7005 accepts the
  * field U-Boot builds N19 and N22; other layouts keep the single build base. */
 int bw_base_known(uint32_t layout, const char *base);

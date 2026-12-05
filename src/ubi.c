@@ -27,6 +27,14 @@
 /* Keep the same bad-block reserve the released F7005 image used:
  * 1856 PEBs - 2 layout - 198 rootfs - 1614 rootfs_data = 42. */
 #define UBI_RESERVE_PEBS  42u
+/* CONFIG_MTD_UBI_BEB_LIMIT defaults to 20 per 1024 PEBs. During attach the
+ * kernel subtracts those from avail_pebs (vtbl.c: init_volumes fails with
+ * -ENOSPC when the volume table reserves more), and wl.c warns when none are
+ * left for bad-block replacement. Never give rootfs_data the whole device. */
+#define UBI_BEB_LIMIT_PER_1024 20u
+static uint32_t ubi_beb_reserve(uint32_t good) {
+    return (uint32_t)(((uint64_t)good*UBI_BEB_LIMIT_PER_1024)/1024u)+8u;
+}
 
 static void be16(uint8_t *p, uint16_t v) {p[0]=(uint8_t)(v>>8);p[1]=(uint8_t)v;}
 static void be32(uint8_t *p, uint32_t v) {
@@ -107,6 +115,13 @@ int bw_ubi_plan_init_ex(struct bw_ubi_plan *pl,const void *root,size_t root_len,
     if(stream_len)*stream_len=0;
     if(!pl||!root||!stream_len||root_len<4)return bw_fail(error,"empty squashfs root");
     if(!bw_equal(root,"hsqs",4))return bw_fail(error,"root is not a squashfs image");
+    /* Even when the caller asks for 0, keep the kernel's bad-PEB reserve free.
+     * A table that claims every good PEB cannot be attached (init_volumes
+     * compares the sum of reserved_pebs against avail_pebs). */
+    {
+        uint32_t minimum=ubi_beb_reserve(peb_count);
+        if(reserve<minimum)reserve=minimum;
+    }
     if(!peb_count||peb_count<=UBI_LAYOUT_PEBS+reserve+1)
         return bw_fail(error,"UBI partition is too small");
     pl->root=root;pl->root_len=root_len;
@@ -354,12 +369,28 @@ static int sg_free_peb(const struct bw_port *p,uint32_t phys,uint8_t *buf,
     ec_header(buf,lseq);
     return write_pages(p,phys,buf,1,error);
 }
+/* Read the first page of every OOB-clean block and retire the ones the mark
+ * does not cover: a PEB lost to erase/program failure reads back all-zero
+ * (the kernel's ubi_io_read reports it as a bad header, scan moves it to
+ * bad_peb_list and writes the OOB mark only once it runs). The OOB factory
+ * mark alone therefore trails the kernel's view, and a volume table built on
+ * that stale count claims PEBs the attach cannot provide -- init_volumes
+ * answers -ENOSPC and the box bootloops even though kernel1 is bit-perfect.
+ * Reading at most one page per block costs a few seconds over 1688 blocks.
+ * Retiring an alien-data block here is harmless: the kernel would not count
+ * it either, and erring on the low side keeps reserved_pebs <= avail_pebs. */
 static int sg_scan(const struct bw_port *p,uint8_t *map,uint32_t *good,
-                   char error[BW_ERROR_SIZE]) {
+                   uint8_t *buf,char error[BW_ERROR_SIZE]) {
     uint32_t k;*good=0;bw_zero(map,SG_BAD_BYTES);
     for(k=0;k<SG_UBI_PEBS;k++) {
         int b=p->is_bad(p->context,sg_peb_at(k));
         if(b<0)return bw_fail(error,"UBI bad-block query failed");
+        if(!b) {
+            unsigned j;int all_zero=1;
+            if(p->read(p->context,sg_peb_at(k),buf,BW_PAGE_SIZE))all_zero=1;
+            else for(j=0;j<BW_PAGE_SIZE;j++)if(buf[j]){all_zero=0;break;}
+            if(all_zero)b=1;
+        }
         if(b)map[k>>3]|=(uint8_t)(1u<<(k&7u));else (*good)++;
         if((k&255u)==0)sg_step(p,k,"ubi-scan");
     }
@@ -430,6 +461,213 @@ static int sg_vtbl_find(const uint8_t *vtbl,const char *name) {
     }
     return -1;
 }
+/* An attach is rejected by the kernel when the volume table and the VID
+ * headers disagree (drivers/mtd/ubi/vtbl.c check_av: "bad attaching
+ * information, error 3"). ZWRT creates rootfs with `ubimkvol` (a DYNAMIC
+ * volume), while this writer emits STATIC VID headers. Reusing a table built
+ * by the running system therefore produces a mixed UBI image that never
+ * mounts -- the classic symptom "kernel1 is bit-perfect, UBI has all its
+ * data, yet the box reboots into the recovery window". Only a table that
+ * describes exactly the layout written below may be reused; anything else
+ * has to fall back to sg_build(), where the table and every LEB come from
+ * the same generator. This is independent of old/new partition layouts. */
+static int sg_table_compatible(const struct bw_port *p,const uint8_t *vtbl,
+                               int rec0,int rec1,uint32_t good,
+                               const uint8_t *map,uint8_t *buf,
+                               uint32_t lseq,char error[BW_ERROR_SIZE]) {
+    const uint8_t *r0=vtbl+(size_t)rec0*UBI_VTBL_RECORD;
+    const uint8_t *r1=vtbl+(size_t)rec1*UBI_VTBL_RECORD;
+    uint32_t p0=bw_be32(r0),p1=bw_be32(r1),phys2=0,seq2=0;
+    int r;
+    if(r0[12]!=UBI_STATIC||r1[12]!=UBI_DYNAMIC)return 0;
+    if(bw_be32(r0+4)!=1u||bw_be32(r1+4)!=1u)return 0;   /* alignment */
+    if(bw_be32(r0+8)||bw_be32(r1+8))return 0;            /* data_pad */
+    if(r0[13]||r1[13]||r0[144]||r1[144])return 0;        /* upd_marker/flags */
+    if(!p0||!p1||p0+p1+UBI_LAYOUT_PEBS+ubi_beb_reserve(good)>good)return 0;
+    r=sg_find_layout(p,map,buf,&phys2,&seq2,1,error);
+    if(r<0)return -1;
+    if(r>0||seq2!=lseq)return 0;   /* one copy or mixed image_seq: rebuild */
+    return 1;
+}
+/* Readback from the kernel's point of view, over every byte that was written:
+ * both layout copies must parse and agree on image_seq, the volume table must
+ * name both volumes with the right types, and EVERY rootfs LEB must exist
+ * exactly once with a consistent EC + VID header (foreign image_seq, wrong
+ * used_ebs, stale lnum, duplicate) and a data area byte-identical to the
+ * package (all-0xFF for the pad tail of a shrunk rootfs). A failure here
+ * means the flashed UBI cannot attach or mount, so the install must not
+ * claim success and must name the problem instead. */
+static int sg_verify(const struct bw_port *p,const uint8_t *map,
+                     const uint8_t *root,size_t root_len,uint8_t *buf,
+                     char error[BW_ERROR_SIZE]) {
+    uint8_t vtbl[UBI_VTBL_SIZE],seen[SG_BAD_BYTES];
+    uint32_t phys0=0,seq0=0,phys1=0,seq1=0,k,rec0,rec1,p0,expected;
+    int r;
+    r=sg_find_layout(p,map,buf,&phys0,&seq0,0,error);
+    if(r<0)return -1;
+    if(r>0)return bw_fail(error,"ubi0 readback failed: layout volume copy 0 missing");
+    r=sg_find_layout(p,map,buf,&phys1,&seq1,1,error);
+    if(r<0)return -1;
+    if(r>0)return bw_fail(error,"ubi0 readback failed: layout volume copy 1 missing");
+    if(seq0!=seq1)return bw_fail(error,"ubi0 readback failed: layout copies disagree on image_seq");
+    if(sg_read_peb(p,phys0,buf,error))return -1;
+    bw_copy(vtbl,buf+UBI_DATA_OFFSET,UBI_VTBL_SIZE);
+    rec0=(uint32_t)sg_vtbl_find(buf+UBI_DATA_OFFSET,"rootfs");
+    rec1=(uint32_t)sg_vtbl_find(buf+UBI_DATA_OFFSET,"rootfs_data");
+    if((int)rec0<0||(int)rec1<0)
+        return bw_fail(error,"ubi0 readback failed: volume table mismatch");
+    if(buf[UBI_DATA_OFFSET+(size_t)rec0*UBI_VTBL_RECORD+12]!=UBI_STATIC)
+        return bw_fail(error,"ubi0 readback failed: rootfs volume type mismatch");
+    if(buf[UBI_DATA_OFFSET+(size_t)rec1*UBI_VTBL_RECORD+12]!=UBI_DYNAMIC)
+        return bw_fail(error,"ubi0 readback failed: rootfs_data volume type mismatch");
+    p0=bw_be32(vtbl+(size_t)rec0*UBI_VTBL_RECORD);
+    expected=(uint32_t)((root_len+UBI_LEB_SIZE-1)/UBI_LEB_SIZE);
+    if(!p0||p0<expected||p0>SG_UBI_PEBS)
+        return bw_fail(error,"ubi0 readback failed: rootfs reserved_pebs wrong for the package");
+    bw_zero(seen,sizeof(seen));
+    for(k=0;k<SG_UBI_PEBS;k++) {
+        uint32_t phys,lnum,vol,want;unsigned j;
+        if(sg_is_bad(map,k))continue;
+        phys=sg_peb_at(k);
+        if(p->read(p->context,phys,buf,UBI_DATA_OFFSET))
+            return bw_fail(error,"ubi0 verify failed: PEB read error");
+        /* No valid EC header is what an erased or power-cut PEB looks like:
+         * attach does not reject it (scan_peb schedules the erase), so neither
+         * does the verify. Only a GOOD EC header with a foreign image_seq is
+         * fatal (attach answers -EINVAL "bad image sequence number"). */
+        if(bw_be32(buf)!=0x55424923u||
+           buf[4]!=1u||bw_be32(buf+16)!=UBI_VID_OFFSET||
+           bw_be32(buf+20)!=UBI_DATA_OFFSET||bw_crc32_ubi(buf,60)!=bw_be32(buf+60))
+            continue;
+        if(bw_be32(buf+24)!=seq0)
+            return bw_fail(error,"ubi0 verify failed: PEB carries a foreign image_seq");
+        if(!sg_vid_ok(buf+UBI_VID_OFFSET))continue;    /* free PEB */
+        vol=bw_be32(buf+UBI_VID_OFFSET+8);
+        lnum=bw_be32(buf+UBI_VID_OFFSET+12);
+        if(vol==UBI_LAYOUT_ID)continue;
+        if(vol!=rec0)
+            return bw_fail(error,"ubi0 verify failed: non-rootfs volume data still mapped");
+        if(lnum>=p0)
+            return bw_fail(error,"ubi0 verify failed: rootfs LEB beyond the reserved range");
+        if(seen[lnum>>3]&(uint8_t)(1u<<(lnum&7u)))
+            return bw_fail(error,"ubi0 verify failed: duplicate rootfs LEB");
+        seen[lnum>>3]|=(uint8_t)(1u<<(lnum&7u));
+        if(buf[UBI_VID_OFFSET+5]!=UBI_STATIC)
+            return bw_fail(error,"ubi0 verify failed: rootfs LEB VID type disagrees with the volume table");
+        if(bw_be32(buf+UBI_VID_OFFSET+24)!=p0)
+            return bw_fail(error,"ubi0 verify failed: rootfs LEB used_ebs mismatch");
+        want=lnum>=expected?UBI_LEB_SIZE:
+             (uint32_t)(root_len-(size_t)lnum*UBI_LEB_SIZE);
+        if(want>UBI_LEB_SIZE)want=UBI_LEB_SIZE;
+        if(bw_be32(buf+UBI_VID_OFFSET+20)!=want)
+            return bw_fail(error,"ubi0 verify failed: rootfs LEB data_size mismatch");
+        if(sg_read_peb(p,phys,buf,error))return -1;
+        if(lnum>=expected) {
+            for(j=0;j<UBI_LEB_SIZE;j++)if(buf[UBI_DATA_OFFSET+j]!=0xffu)
+                return bw_fail(error,"ubi0 verify failed: pad LEB is not empty");
+        } else if(!bw_equal(buf+UBI_DATA_OFFSET,root+(size_t)lnum*UBI_LEB_SIZE,want))
+            return bw_fail(error,"ubi0 verify failed: rootfs LEB data mismatch");
+    }
+    for(k=0;k<p0;k++)if(!(seen[k>>3]&(uint8_t)(1u<<(k&7u))))
+        return bw_fail(error,"ubi0 verify failed: rootfs LEB missing after write");
+    return 0;
+}
+
+/* Kernel-equivalent structural audit of ubi0 as it lies on the flash right
+ * now, strictly read-only. Every rule below is the rule the attach code
+ * (drivers/mtd/ubi io.c validate_ec_hdr/validate_vid_hdr, vtbl.c check_av)
+ * enforces, plus the LEB coverage a static rootfs needs to mount. This is
+ * the diagnosis channel for an operator who cannot attach TTL: the browser
+ * reads out exactly what the kernel will dislike about the current image. */
+int bw_sg350h_audit(const struct bw_port *p,void *work,size_t work_bytes,
+                    struct bw_ubi_audit *a,char error[BW_ERROR_SIZE]) {
+    uint8_t bad[SG_BAD_BYTES],seen[SG_BAD_BYTES];
+    uint8_t vtbl[UBI_VTBL_SIZE],*buf=work;
+    uint32_t k,good=0,lphys=0,seq0=0,seq1=0;
+    int rec0,rec1,r;
+    if(error)error[0]=0;
+    if(!a)return bw_fail(error,"audit needs an output record");
+    bw_zero(a,sizeof(*a));
+    if(!p||!buf||work_bytes<UBI_PEB_SIZE||!p->read||!p->is_bad)
+        return bw_fail(error,"audit needs flash read and a 128 KiB buffer");
+    bw_zero(bad,sizeof(bad));
+    for(k=0;k<SG_UBI_PEBS;k++) {
+        int b=p->is_bad(p->context,sg_peb_at(k));
+        if(b<0)return bw_fail(error,"UBI bad-block query failed");
+        if(b)bad[k>>3]|=(uint8_t)(1u<<(k&7u));else good++;
+        if((k&255u)==0)sg_step(p,k,"ubi-audit");
+    }
+    a->good_pebs=good;
+    r=sg_find_layout(p,bad,buf,&lphys,&seq0,0,error);
+    if(r<0)return -1;
+    if(r>0) {a->why="no UBI image on ubi0";return 0;}
+    a->layouts=1;a->image_seq=seq0;
+    if(sg_read_peb(p,lphys,buf,error))return -1;
+    bw_copy(vtbl,buf+UBI_DATA_OFFSET,UBI_VTBL_SIZE);
+    rec0=sg_vtbl_find(vtbl,"rootfs");
+    rec1=sg_vtbl_find(vtbl,"rootfs_data");
+    if(rec0!=0||rec1<0) {a->why="volume table does not name rootfs/rootfs_data";return 0;}
+    a->vtbl_ok=1;
+    a->rootfs_pebs=bw_be32(vtbl+(size_t)rec0*UBI_VTBL_RECORD);
+    a->data_pebs=bw_be32(vtbl+(size_t)rec1*UBI_VTBL_RECORD);
+    a->rootfs_static=vtbl[(size_t)rec0*UBI_VTBL_RECORD+12]==UBI_STATIC;
+    a->data_dynamic=vtbl[(size_t)rec1*UBI_VTBL_RECORD+12]==UBI_DYNAMIC;
+    r=sg_find_layout(p,bad,buf,&lphys,&seq1,1,error);
+    if(r<0)return -1;
+    if(!r) {a->layouts=2;a->seq_match=(seq1==seq0);}
+    if(a->rootfs_pebs>SG_UBI_PEBS) {a->why="volume table claims more PEBs than the partition";return 0;}
+    bw_zero(seen,sizeof(seen));
+    for(k=0;k<SG_UBI_PEBS;k++) {
+        uint32_t phys,vol,lnum,used;
+        if(sg_is_bad(bad,k))continue;
+        phys=sg_peb_at(k);
+        if(p->read(p->context,phys,buf,2*UBI_PAGE_SIZE)) {a->unread++;continue;}
+        if(bw_be32(buf)!=0x55424923u) {a->no_ec++;continue;}
+        if(buf[4]!=1u||bw_be32(buf+16)!=UBI_VID_OFFSET||
+           bw_be32(buf+20)!=UBI_DATA_OFFSET||bw_crc32_ubi(buf,60)!=bw_be32(buf+60)) {
+            a->ec_bad++;continue;
+        }
+        if(bw_be32(buf+24)!=seq0) {a->seq_bad++;continue;}
+        /* A PEB whose VID magic is not "UBI!" has no VID header at all: an
+         * erased/free block that only carries its EC header (the kernel
+         * treats it as free too). Counting nothing here leaves it in
+         * free_pebs by subtraction, and it must not fall through to the
+         * volume parsing below, which would read garbage as vol_id. Only a
+         * PRESENT but corrupt VID header is vid_bad. */
+        if(bw_be32(buf+UBI_VID_OFFSET)!=0x55424921u)continue;
+        if(!sg_vid_ok(buf+UBI_VID_OFFSET)) {a->vid_bad++;continue;}
+        vol=bw_be32(buf+UBI_VID_OFFSET+8);
+        lnum=bw_be32(buf+UBI_VID_OFFSET+12);
+        if(vol==UBI_LAYOUT_ID) {a->layout_pebs++;continue;}
+        if((int)vol==rec0) {
+            used=bw_be32(buf+UBI_VID_OFFSET+24);
+            if(!a->used_ebs_min||used<a->used_ebs_min)a->used_ebs_min=used;
+            if(used>a->used_ebs_max)a->used_ebs_max=used;
+            if(lnum>=a->rootfs_pebs) {a->rootfs_stale++;continue;}
+            if(lnum>a->rootfs_highest)a->rootfs_highest=lnum;
+            if(seen[lnum>>3]&(uint8_t)(1u<<(lnum&7u)))a->rootfs_dups++;
+            else {seen[lnum>>3]|=(uint8_t)(1u<<(lnum&7u));a->rootfs_found++;}
+            continue;
+        }
+        if((int)vol==rec1) {a->overlay_found++;continue;}
+        a->alien++;
+    }
+    for(k=0;k<a->rootfs_pebs;k++)if(!(seen[k>>3]&(uint8_t)(1u<<(k&7u))))a->rootfs_holes++;
+    a->free_pebs=a->good_pebs-(a->layout_pebs+a->rootfs_found+a->rootfs_stale+
+                               a->overlay_found+a->no_ec+a->ec_bad+a->seq_bad+
+                               a->vid_bad+a->alien+a->unread);
+    /* The verdict, check_av by check_av. */
+    if(a->layouts<2)a->why="layout volume copy missing";
+    else if(!a->seq_match)a->why="layout copies disagree on image_seq";
+    else if(!a->vtbl_ok)a->why="volume table unreadable";
+    else if(!a->rootfs_static||!a->data_dynamic)
+        a->why="volume types disagree with the ZWRT writer (static rootfs + dynamic rootfs_data)";
+    else if(a->rootfs_stale)a->why="rootfs LEB beyond the reserved range (check_av error 1)";
+    else if(a->used_ebs_max>a->rootfs_pebs)a->why="rootfs used_ebs beyond reserved (check_av error 4)";
+    else if(a->rootfs_dups)a->why="duplicate rootfs lnum";
+    else if(a->rootfs_holes)a->why="rootfs LEB hole: attach survives but squashfs mount will fail";
+    return 0;
+}
 /* Reflash rootfs in place and wipe the overlay, touching only the PEBs that
  * carry data. The volume table, the image_seq and every free PEB stay as they
  * are, so the next attach finds no foreign sequence and does not erase the
@@ -442,7 +680,8 @@ static int sg_vtbl_find(const uint8_t *vtbl,const char *name) {
  * 0 = done, 1 = cannot (caller rebuilds), -1 = error. */
 static int sg_clear_overlay(const uint8_t *root,size_t root_len,
                             const struct bw_port *p,uint8_t *buf,
-                            const uint8_t *map,char error[BW_ERROR_SIZE]) {
+                            const uint8_t *map,uint32_t good,
+                            char error[BW_ERROR_SIZE]) {
     uint8_t vtbl[UBI_VTBL_SIZE];
     uint32_t lphys=0,lseq=0,old_pebs,data_pebs,new_pebs,k,seen=0;
     int rec0,rec1,r;
@@ -459,6 +698,15 @@ static int sg_clear_overlay(const uint8_t *root,size_t root_len,
     data_pebs=bw_be32(vtbl+(size_t)rec1*UBI_VTBL_RECORD);
     new_pebs=(uint32_t)((root_len+UBI_LEB_SIZE-1)/UBI_LEB_SIZE);
     if(!old_pebs||!data_pebs||!new_pebs||new_pebs>old_pebs)return 1;
+    /* The table must describe exactly the image we are about to write. A
+     * table produced by the running system (ubimkvol dynamic rootfs) or by a
+     * different UBI layout is NOT reusable: rebuilding is the only shape the
+     * kernel will attach. This is the automatic fallback for an operator who
+     * did not tick 强制擦除重建. */
+    r=sg_table_compatible(p,vtbl,rec0,rec1,good,map,buf,lseq,error);
+    if(r<0)return -1;
+    if(!r)return 1;
+    if(sg_read_peb(p,lphys,buf,error))return -1;  /* restore the PEB buffer */
     for(k=0;k<SG_UBI_PEBS;k++) {
         uint32_t phys,lnum=0;int kind;
         if(sg_is_bad(map,k))continue;
@@ -513,7 +761,7 @@ int bw_sg350h_clear_overlay(const struct bw_port *p,void *work,size_t work_bytes
     if(!p||!buf||work_bytes<UBI_PEB_SIZE||!p->is_bad||!p->read||!p->erase||
        !p->write_page)
         return bw_fail(error,"overlay clear needs read/erase/write and a 128 KiB buffer");
-    if(sg_scan(p,bad,&good,error))return -1;
+    if(sg_scan(p,bad,&good,buf,error))return -1;
     r=sg_find_layout(p,bad,buf,&lphys,&lseq,0,error);
     if(r<0)return -1;
     if(r>0)return bw_fail(error,"ubi0 has no volume table: nothing to clear");
@@ -590,7 +838,7 @@ int bw_sg350h_install(const void *pkg,size_t pkg_len,const struct bw_result *r,
     const struct bw_span *kr;
     uint8_t bad[SG_BAD_BYTES];
     uint8_t *buf=work;
-    uint32_t good=0,phys=0,seq=0;
+    uint32_t good=0;
     int rc;
     (void)pkg_len;
     if(error)error[0]=0;
@@ -612,7 +860,7 @@ int bw_sg350h_install(const void *pkg,size_t pkg_len,const struct bw_result *r,
     root=(const uint8_t *)pkg+r->root_source_offset;
     kr=&r->writes[1];
     if(!bw_equal(root,"hsqs",4))return bw_fail(error,"root is not a squashfs image");
-    if(sg_scan(p,bad,&good,error))return -1;
+    if(sg_scan(p,bad,&good,buf,error))return -1;
     if((uint32_t)((r->root_source_length+UBI_LEB_SIZE-1)/UBI_LEB_SIZE)+2>=good)
         return bw_fail(error,"rootfs does not fit the good PEBs of ubi0");
     /* Healthy table with room for the new squashfs: rewrite the rootfs LEBs in
@@ -623,18 +871,19 @@ int bw_sg350h_install(const void *pkg,size_t pkg_len,const struct bw_result *r,
         if(sg_build(root,(size_t)r->root_source_length,p,buf,bad,good,error))
             return -1;
     } else {
-        rc=sg_clear_overlay(root,(size_t)r->root_source_length,p,buf,bad,error);
+        rc=sg_clear_overlay(root,(size_t)r->root_source_length,p,buf,bad,good,error);
         if(rc<0)return -1;
+        /* rc>0 = the existing table is not the layout we write (ZWRT's own
+         * ubimkvol table, one layout copy, mixed image_seq, ...). Rebuild the
+         * whole device instead of leaving a UBI image the kernel cannot
+         * attach: this is the "勾选强制擦除重建" result, reached automatically. */
         if(rc>0&&sg_build(root,(size_t)r->root_source_length,p,buf,bad,good,error))
             return -1;
     }
-    /* Readback: the layout volume must parse and name both volumes. */
-    rc=sg_find_layout(p,bad,buf,&phys,&seq,0,error);
-    if(rc)return bw_fail(error,"ubi0 readback failed: layout volume missing");
-    if(sg_read_peb(p,phys,buf,error))return -1;
-    if(sg_vtbl_find(buf+UBI_DATA_OFFSET,"rootfs")!=0||
-       sg_vtbl_find(buf+UBI_DATA_OFFSET,"rootfs_data")<0)
-        return bw_fail(error,"ubi0 readback failed: volume table mismatch");
+    /* Kernel-side readback: both layout copies, consistent types and a real
+     * rootfs LEB. Without this, a 1.4 tar package (rootfs only in ubi0) would
+     * report success and then reboot-loop forever. */
+    if(sg_verify(p,bad,root,(size_t)r->root_source_length,buf,error))return -1;
     if(sg_kernel(p,kr->offset,(const uint8_t *)pkg+kr->data_offset,
                  (size_t)kr->length,buf,error))return -1;
     if(p->progress)p->progress(p->context,"complete",1,1);

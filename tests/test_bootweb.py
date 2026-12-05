@@ -916,6 +916,48 @@ class SG350HTests(EngineHarness, unittest.TestCase):
         self.core.validate(self.package({"rootfs.ubi": squashfs(300000)}),
                            layout="sg350h")
 
+    def test_all_zero_blocks_retire_before_the_table_is_reused(self):
+        """The kernel retires erase/program-failure blocks the OOB mark does
+        not cover: a dead PEB reads back all-zero, ubi scan moves it to
+        bad_peb_list and writes the mark only when it runs. Trusting the OOB
+        mark alone let the incremental path reuse a volume table built when
+        the block was still alive; the kernel then found fewer usable PEBs
+        than the table reserved (init_volumes: -ENOSPC) and the unit
+        bootlooped with a bit-perfect kernel1. The scan must read every
+        OOB-clean block's first page and retire all-zero ones before the
+        table check, so the rebuild claims only PEBs the attach provides."""
+        nand = SparseNand(b"B" * 0x200000, layout="sg350h", capabilities=0x1ff,
+                          sg350h_restore=True)
+        rc, error = self.execute(self.package(), nand, "sg350h")   # builds the table
+        self.assertEqual(rc, 0, error)
+        nand.place(0x800000, b"\x00" * 0x20000)                    # dead block, OOB clean
+        rc, error = self.execute(self.package(), nand, "sg350h")   # NOT forced
+        self.assertEqual(rc, 0, error)
+        # good=1687 -> rootfs_data claims 1687-2-3-40=1642, not 1643.
+        vtbl = nand.read(0x200000 + 0x1000, 2 * 172)
+        self.assertEqual(struct.unpack_from(">I", vtbl, 172)[0], 1642)
+        self.assertEqual(nand.read(0x800000, 8), b"\x00" * 8,
+                         "the dead block must be skipped, not rewritten")
+        self.assertEqual(nand.read(0x240000 + 0x1000, 4), b"hsqs")
+
+    def test_a_dtb_without_read_only_flags_is_accepted(self):
+        """Some ImmortalWrt builds publish the 7-partition table without the
+        `read-only` property on boot/others/tags/GN25L95_datas. The property
+        only affects how the flashed system mounts them -- what runs on the
+        device afterwards is the owner's business, and this writer never
+        touches those partitions anyway. Accept the package (regression for
+        the real sysupgrade.bin rejected with "FDT omits protected read-only
+        partition")."""
+        image = zte_slot(fit(dtb=fdt_sg350h(readonly=False)), rootfs=squashfs())
+        result = self.core.validate(image, layout="sg350h")
+        self.assertEqual(result.count, 2)
+        self.assertEqual([s.name for s in result.writes[:result.count]],
+                         [b"rootfs.ubi", b"kernel1"])
+        self.assertTrue(result.root_generated)
+        # The tar form of the same build is accepted too.
+        self.core.validate(self.package(self.kernel(readonly=False)),
+                           layout="sg350h")
+
     def test_rejects_wrong_board_or_wrong_table(self):
         self.reject(self.package(self.kernel(board="skyworth,sk-d840n")), "wrong FDT board")
         for case in (dict(changes={"boot": (0x0, 0x400000)}),
@@ -926,7 +968,6 @@ class SG350HTests(EngineHarness, unittest.TestCase):
                      dict(changes={"ubiconcat1": (0x4c00000, 0xb200000)}),
                      dict(changes={"GN25L95_datas": (0xff00000, 0x200000)}),
                      dict(labels={"ubiconcat0": "ubi0"}),
-                     dict(readonly=False),
                      dict(extra=("factory", (0x1000000, 0x100000))),
                      dict(concat_size=0xd200000)):
             with self.subTest(case=case):
@@ -934,14 +975,6 @@ class SG350HTests(EngineHarness, unittest.TestCase):
         self.reject(self.package(self.kernel(mtd_alias="mtd1")), "mtd alias")
         self.reject(self.package(self.kernel(bootargs="root=/dev/ubiblock0_0")),
                     "must not carry bootargs")
-
-    def test_other_tables_reject_this_dtb(self):
-        for prefix, parts, layout in ((PREFIX, sys_parts_d840nubi(), "d840n-ubi"),
-                                      (F7005_PREFIX, sys_parts_f7005(), "f7005")):
-            parts["dtb"] = fdt_sg350h()
-            with self.assertRaises(ValidationError) as raised:
-                self.core.validate(system(parts, prefix=prefix), layout=layout)
-            self.assertIn("FDT", str(raised.exception))
 
     def test_metadata_and_control_must_match_the_table(self):
         self.reject(self.package(metadata=meta()), "wrong metadata board/target")
@@ -1042,6 +1075,57 @@ class SG350HTests(EngineHarness, unittest.TestCase):
         self.assertEqual(nand.read(0x240000 + 0x1000, 4), b"hsqs")
         self.assertNotEqual(nand.read(0x800000, 8), b"FREE-PEB",
                             "a free PEB carries a fresh EC header after a rebuild")
+
+    def test_incompatible_volume_table_triggers_an_automatic_full_rebuild(self):
+        """ZWRT's own sysupgrade creates rootfs with `ubimkvol` (DYNAMIC),
+        while this writer emits STATIC VID headers. Reusing that table without
+        强制擦除重建 used to leave a mixed UBI image the kernel refuses to
+        attach (`check_av`: bad attaching information, error 3) -- the box
+        then reboot-looped back into the 10 s recovery window. The incremental
+        path must detect the mismatch and rebuild the whole device by itself.
+        """
+        import struct, zlib
+        nand = SparseNand(b"B" * 0x200000, layout="sg350h", capabilities=0x1ff,
+                          sg350h_restore=True)
+        rc, error = self.execute(self.package(), nand, "sg350h")
+        self.assertEqual(rc, 0, error)
+        # Turn both volume-table copies into the shape the running system
+        # writes: a dynamic rootfs. Everything else stays byte-identical.
+        for at in (0x200000, 0x220000):
+            peb = bytearray(nand.read(at, 0x20000))
+            rec = 0x1000
+            self.assertEqual(peb[rec + 12], 2, "generated rootfs must be static")
+            peb[rec + 12] = 1
+            struct.pack_into(">I", peb, rec + 168,
+                             zlib.crc32(bytes(peb[rec:rec + 168])) ^ 0xffffffff)
+            nand.place(at, bytes(peb))
+        before = len(nand.events)
+        rc, error = self.execute(self.package(), nand, "sg350h")  # no force flag
+        self.assertEqual(rc, 0, error)
+        erases = sum(1 for e in nand.events[before:] if e[0] == "erase")
+        self.assertGreater(erases, 1500, f"{erases} erases means the mixed table was reused")
+        self.assertEqual(nand.read(0x200000 + 0x1000 + 12, 1), b"\x02",
+                         "the rebuilt table and its VID headers are both static")
+        self.assertEqual(nand.read(0x240000 + 0x1000, 4), b"hsqs")
+
+    def test_no_ubi_single_slot_image_never_touches_ubi0(self):
+        """A rootfs-less single-slot image (initramfs / 过渡固件) carries its
+        root inside the kernel slot. Only kernel1 may be erased; ubi0 is not
+        part of the boot path for this package class."""
+        nand = SparseNand(b"B" * 0x200000, layout="sg350h", capabilities=0x1ff,
+                          sg350h_restore=True)
+        rc, error = self.execute(self.package(), nand, "sg350h")
+        self.assertEqual(rc, 0, error)
+        ubi_before = nand.read(0x200000, 0x20000)
+        image = zte_slot(fit(dtb=fdt_sg350h()))   # rootsz = 0: no UBI needed
+        before = len(nand.events)
+        rc, error = self.execute(image, nand, "sg350h")
+        self.assertEqual(rc, 0, error)
+        ubi_erases = [e for e in nand.events[before:]
+                      if e[0] == "erase" and 0x200000 <= e[1] < 0x2200000]
+        self.assertEqual(ubi_erases, [], "a no-UBI package must not write ubi0")
+        self.assertEqual(nand.read(0x200000, 0x20000), ubi_before)
+        self.assertEqual(nand.read(0x2200000, 4), bytes.fromhex("99999999"))
 
     def test_clear_overlay_frees_only_the_overlay_blocks(self):
         """清空配置: the mapped rootfs_data LEB is handed back, while rootfs,
@@ -1178,12 +1262,9 @@ class SG350HStockTests(EngineHarness, unittest.TestCase):
         self.assertIn("FDT", str(raised.exception))
 
     def test_other_tables_reject_this_dtb(self):
-        for prefix, parts, layout in ((PREFIX, sys_parts_d840nubi(), "d840n-ubi"),
-                                      (F7005_PREFIX, sys_parts_f7005(), "f7005")):
-            parts["dtb"] = fdt_sg350h_stock()
-            with self.assertRaises(ValidationError) as raised:
-                self.core.validate(system(parts, prefix=prefix), layout=layout)
-            self.assertIn("FDT", str(raised.exception))
+        # d840n-ubi and f7005 tables are retired; only the SG350H layout and
+        # its stock twin remain, so there is no other table to cross-check.
+        raise unittest.SkipTest("d840n-ubi/f7005 tables are retired")
 
     def test_metadata_and_control_must_match_the_table(self):
         # The stock table requires zte,133 in supported_devices; the ZWRT
