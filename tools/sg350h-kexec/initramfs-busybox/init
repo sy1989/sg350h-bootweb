@@ -1,0 +1,47 @@
+#!/bin/busybox sh
+# SG350H kexec 交互式 initramfs：起网络 + telnetd，不写 flash，不自动 reboot。
+# 300 秒没人连也自己 reboot 回原系统，避免必须断电。
+
+/bin/busybox --install -s /bin 2>/dev/null
+export PATH=/bin:/sbin:/usr/bin:/usr/sbin
+
+mount -t proc     proc     /proc 2>/dev/null
+mount -t sysfs    sysfs    /sys  2>/dev/null
+mount -t devtmpfs devtmpfs /dev  2>/dev/null
+mount -t tmpfs    tmpfs    /tmp  2>/dev/null
+
+echo "=============================================="
+echo " SG350H kexec initramfs (busybox)"
+echo " kernel: $(cat /proc/version)"
+echo "=============================================="
+echo "--- /proc/mtd ---"
+cat /proc/mtd
+echo "--- mtd flags ---"
+for f in /sys/class/mtd/mtd*/flags; do echo "$f = $(cat $f 2>/dev/null)"; done
+
+echo "--- insmod ---"
+for m in /lib/modules/*.ko; do
+    echo "  $m"
+    insmod "$m" 2>&1 | sed 's/^/    /'
+done
+
+echo "--- 起网口 ---"
+for i in /sys/class/net/*; do
+    n=${i##*/}
+    [ "$n" = "lo" ] && continue
+    ip link set "$n" up 2>/dev/null
+    ip addr add 10.10.10.21/24 dev "$n" 2>/dev/null
+    echo "  $n up"
+done
+ip addr show 2>&1
+
+echo "--- telnetd ---"
+telnetd -l /bin/sh -p 23 2>&1 | sed 's/^/  /'
+echo "=============================================="
+echo " ready: telnet 10.10.10.21  (300s 后自动 reboot)"
+echo "=============================================="
+
+# 300 秒兜底：没人连就回原系统
+(sleep 300; sync; reboot -f) &
+
+while true; do sleep 30; done
