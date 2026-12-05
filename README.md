@@ -333,12 +333,11 @@ bootweb 住在 **others 分区尾部的 4 MiB 窗口 `0x4300000..0x4700000`**（
 
 ZWRT 表 7 个 mtd：`boot`(0)、`ubiconcat0`(1)、`kernel1`(2)、`others`(3)、`parameter tags`(4)、`ubiconcat1`(5)、`GN25L95_datas`(6)。页面卡片标注的是这套 DTB 编号；写入 API 仍用内部名（`tags`/`plugin`/`vid`），两者只差显示。这 7 个只是 DTB 里的编号：ZWRT 内核把 `boot`、`others`、`parameter tags`、`GN25L95_datas` 注册成只读分区（DTS 里的 `read-only;`），`spi-nand` 节点又带 `partitions-only;` 不暴露整片 master，所以从 Linux 侧（`mtd`/`nandwrite`/`fw_setenv`）都写不进去——写这些位置只能走 U-Boot 提示符或本页（RAM 里跑，不经内核）。
 
-#### bootweb 自身的两个槽
+#### bootweb 的运行槽
 
 | 地址 | 用途 | 说明 |
 |---|---|---|
 | `0x04300000` | 运行槽 | `bootcmd` 里 `nand read 0x93000000 0x4300000 0x80000; bootm 0x93000000` 读的就是这里；默认读 512 KiB，镜像更大时读长度随镜像按 128 KiB 上取整 |
-| `0x04500000` | 第二副本（高级模式可选） | 高级模式可把镜像写到窗口内任意地址（未对齐自动上取整到下一个 128 KiB 块首）；bootcmd 默认仍指 `0x4300000`，写到别处本身不改启动项，但勾选「升级后自动补命令」时会按目标地址改写链 |
 
 镜像最小填充到 `0x80000`（512 KiB，4 个 128 KiB 整块；代码+页面约 294 KiB，其余是 `0xFF` 填充），超出时按 128 KiB 向上增长，`bootcmd` 的读长度跟着镜像实际大小走；写入是**紧凑**的：镜像第 k 块落到从目标地址起的第 k 个好块，坏块跳过而不是拒写，与 `bootcmd` 的 `nand read`（`nand_read_skip_bad`）同一顺序；窗口内好块不够放下镜像时 fail-closed 拒写，并提示换一个更靠前的地址。
 
