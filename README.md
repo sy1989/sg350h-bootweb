@@ -183,7 +183,7 @@ python tools/mk_sg350h_img.py                 # -> out/bootweb-sg350h.img
 
 镜像是 legacy uImage，load/entry `0x93000000`，最小填充到 `0x80000`（512 KiB，4 个擦除块），代码+页面超出时按 128 KiB 向上增长，bootcmd 的读长度按镜像实际大小自动写；`--sg350h-base <SHA256>` 可覆盖 `0x0..0x20000` BTL 指纹（默认取本机实测值，不匹配则拒绝启动）。页面「设备信息」的版本来自 `BW_VERSION`（当前 `2026.12.03`）。安装命令见上方「安装指南」，回退与自检清单见 `docs/INSTALL-SG350H.md`。
 
-不想接 TTL 的话，`tools/sg350h-kexec/` 是第二条安装路径：用 kexec 把**当前内核 + 改过 `read-only` 属性名的 live FDT** 跳起来，initramfs 里写 bootweb 和 env，写完自动重启回原系统——kexec 本身不写 flash，写坏了断电即可回来。见该目录的 `README.md`。
+**没有第二条安装路径**：kexec 在这台机器上实测不通（`kexec_load` 是 `ENOSYS` 空桩；`kexec_file_load` 加载得进去，但 `-e` 卡在 BL31 的 PSCI `CPU_OFF`，新内核起不来），原先的 kexec 安装工具已删除。`tools/sg350h-kexec/` 现在只剩一个无副作用的 syscall 探针 `kprobe.c` 和结论说明，供换固件后复核。
 
 ## 本机页面预览
 

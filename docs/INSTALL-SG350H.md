@@ -268,6 +268,11 @@ bootm 0x93000000; <原命令>`，确认后写入（读长度是旧的 0x40000 �
 > 挡住（`pwrite: Operation not permitted`），Linux 侧三条路全断。
 > **可写分区只能靠重刷带 DTB 补丁的固件**（`sy1989/ZWRT` 的 `feat/sg350h-unlocked-build`，
 > DTS 里 `read-only` 8→4，`sysupgrade -n` 即可）。下面的只读分析和 U-Boot 路线仍然成立，留作兜底。
+>
+> 2026-12-05 又补了一轮：`kexec_file_load` 加载能成功，`-e` 却一定卡住 ——
+> `machine_shutdown()` 里的 PSCI `CPU_OFF` 在这块板的 BL31 上不返回（CPU 热插拔同样死机），
+> 与内核配置无关。原先那套 kexec 安装工具已删除，只留无副作用的 syscall 探针 `kprobe.c`；
+> 结论与复核方法见 `tools/sg350h-kexec/README.md`。
 
 `zx279133-star-sg350h.dts` 的分区表里，`boot`、`others`、`parameter tags`、`GN25L95_datas` 四个节点都带
 `read-only;`（并行 NAND 与 SPI-NAND 两份表各写了一遍）。`ofpart` 解析器把它翻成 `mask_flags = MTD_WRITEABLE`，
