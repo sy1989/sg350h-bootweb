@@ -379,8 +379,9 @@ cb 32 12 8f 62 61 75 64 72 61 74 65 3d 31 31 35     .2..baudrate=115
 `mtd -p` 的坏块检查有缺陷（`package/system/mtd/src/mtd.c`）：擦除用 `e + part_offset`（对），但
 `mtd_block_is_bad(fd, e)` 用的是**分区内相对偏移**、从 0 开始，`-p 0x100000` 时查的是分区头部几块而不是目标区。
 要跳坏块得用 `nand-utils`（包名不是 `mtd-utils`，2.3.0 只导出 `nand-utils` 与 `ubi-utils`）：
-`flash_erase /dev/mtdN 8 4` + `nandwrite -p -s 0x100000`，它的坏块判断用 `-s` 起点，是对的；校验用
-`nanddump -o`（`-o` 丢掉 OOB，输出才能和文件逐字节比 sha256）。
+`flash_erase /dev/mtdN 0x100000 4`（第三个参数是字节偏移，不是块号）+ `nandwrite -p -N -s 0x100000`，
+它的坏块判断用 `-s` 起点，是对的；校验用 `nanddump`，**不要加 `-o`**——`-o` 会把 64 B OOB 一起输出，
+和文件比 sha256 永远不相等。
 
 ## parameter tags（mtd4）里是什么——实测 4 MiB dump
 

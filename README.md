@@ -74,17 +74,20 @@
 # 1. 传到 /tmp 并核对大小
 ls -l /tmp/bootweb-sg350h.img
 
-# 2. 备份 others（6 MiB）留底
+# 2. 备份 others（6 MiB）留底；-o 连 64 B OOB 一起备份，文件是每页 2112 B
+#    （不带 -o 只有主区，6291456 B；带 -o 是 6488064 B，回写前要先剥掉 OOB）
 nanddump -o -f /tmp/mtd3_others.bin /dev/mtd3
 
 # 3. 擦除窗口起点（分区内偏移 0x100000）起 4 个 128 KiB 块
-flash_erase /dev/mtd3 8 4
+#    参数是「字节偏移 块数」，不是「块号 块数」
+#    最后一行应打印 @ 160000；打印 @ 60000 就是偏移被对齐到 0 了，立刻停下重来
+flash_erase /dev/mtd3 0x100000 4
 
-# 4. 写入；-s 是分区内偏移，遇到坏块会跳过
-nandwrite -p -s 0x100000 /dev/mtd3 /tmp/bootweb-sg350h.img
+# 4. 写入；-s 是分区内偏移；-N 遇坏块直接失败，而不是跳过让数据整体后移
+nandwrite -p -N -s 0x100000 /dev/mtd3 /tmp/bootweb-sg350h.img
 
-# 5. 回读校验，两个 sha256 必须一致
-nanddump -o -s 0x100000 -l 0x80000 /dev/mtd3 | sha256sum
+# 5. 回读校验，两个 sha256 必须一致；不要加 -o，否则 OOB 也进哈希，永远对不上
+nanddump -s 0x100000 -l 0x80000 /dev/mtd3 | sha256sum
 sha256sum /tmp/bootweb-sg350h.img
 
 # 6. 写 env：设备名换成你的 boot 分区（ZWRT mtd0 / 原厂 mtd1）
@@ -100,9 +103,9 @@ sync; reboot
 
 注意：
 
-- `flash_erase` 的 `8` 是块号（`0x100000 / 0x20000`），`4` 是块数；镜像变大时块数跟着加，别只擦 512 KiB 就写更大的镜像。`0x100000` 是 `others` 内部偏移，对应物理 `0x4300000`。
+- `flash_erase` 的第三个参数是**字节偏移**，不是块号，第四个才是块数：`flash_erase /dev/mtd3 0x100000 4` 擦的才是 `others` 内偏移 `0x100000`（物理 `0x4300000`）。写成 `8 4` 会被当成 8 字节、向块边界取整到 0，实际擦掉的是分区开头 4 块，槽位一个字节都没动（2026-12-05 实机踩过）。镜像变大时块数跟着加，别只擦 512 KiB 就写更大的镜像；擦完核对打印，最后一行应是 `@ 160000`。
 - 别用 `mtd -p 0x100000 write`：它的坏块检查按分区内相对偏移算，`-p` 时会查错块。用 `nand-utils` 的 `flash_erase` + `nandwrite -s`。
-- 回读 sha256 对不上先别重启：看第 4 步有没有打印 `Skipping bad block`——有就说明窗口里有坏块、数据被前移了，换一块干净窗口重来；别去擦坏块标记。
+- 回读 sha256 对不上先别重启：带 `-N` 时坏块会让第 4 步直接报错；不带 `-N` 时看有没有打印 `Skipping bad block`，有就说明窗口里有坏块、数据被前移了。两种都要换一块干净窗口重来，别去擦坏块标记。
 - `fw_env.config` 的设备/offset 写错会毁 env；写坏也不会变砖，U-Boot 会退回内置默认 env（`bootcmd=zxboot`）继续启动原厂系统，只是 `ethaddr` 丢了、MAC 变随机。`fw_setenv` 若因现有 env CRC 不对而拒绝写，别强行绕，回方式一让 bootweb 页面去写（它只改 bootcmd、按实际字节重算 CRC）。
 - 缺工具：`opkg install uboot-envtools nand-utils`（nandwrite/nanddump/flash_erase 在 `nand-utils` 里，不叫 `mtd-utils`）。
 - telnet 会话会超时：把第 3~7 步写进 `/tmp/install.sh` 再 `sh /tmp/install.sh` 跑，或另开一个窗口 `while :; do echo .; sleep 10; done` 保活，别在擦除/写入中途掉线。
