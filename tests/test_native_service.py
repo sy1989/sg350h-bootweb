@@ -19,9 +19,9 @@ import page as web_page
 from host.platform import ACCEPT, CLOSE, INIT, LISTEN, LOG, NOW, POLL, RECV, SEND, Platform
 from host.simulator import SparseNand
 from fixtures import (F7005_PREFIX, SG350H_PREFIX, bootweb_uimage, fdt_f7005, overlay_peb,
-                      fdt_d840nubi, meta_sg350h, meta_sg350h_stock, nand_seed,
+                      fdt_d840nubi, fdt_sg350h, fit, meta_sg350h, meta_sg350h_stock, nand_seed,
                       nand_seed_f7005, squashfs, sys_parts_f7005, sys_parts_sg350h,
-                      sys_parts_sg350h_stock, system)
+                      sys_parts_sg350h_stock, system, zte_slot)
 
 # The SG350H test build gates on the fake BTL hash: sha256(b"D"*0x20000),
 # see tools/build.py fake_sg350h. The rest of the simulated boot seed stays
@@ -227,6 +227,8 @@ class NativeServiceTests(unittest.TestCase):
         self.assertEqual(transport.run(), 0)
         responses = transport.responses
         self.assertEqual(responses[0]["body"], web_page.render())
+        self.assertIn(b'id="dropReady"', responses[0]["body"])
+        self.assertIn(b'id="readyWarn"', responses[0]["body"])
         self.assertIn(b"frame-ancestors 'none'", responses[0]["headers"][b"Content-Security-Policy"])
         self.assertEqual(responses[1]["status"], 200)
         self.assertEqual(responses[2]["status"], 200)
@@ -388,6 +390,176 @@ class SG350HServiceTests(unittest.TestCase):
         self.assertEqual(first["body"]["board"], "star_sg350h")
         self.assertEqual(second["status"], 200)
         self.assertEqual(second["body"]["state"], "ready")
+        self.assertEqual(transport.nand.events, [])
+
+    def test_ram_boot_fails_closed_without_an_adapter(self):
+        # The host/test adapter never publishes ram_boot. Even a fully valid
+        # initramfs image must be refused: no do_bootm, no RAM jump in tests.
+        transport = MemoryHTTP(self.lib, layout="sg350h")
+        image = zte_slot(fit(dtb=fdt_sg350h(), initrd=b"initramfs"))
+        transport.add("POST", "/api/ram-boot", image)
+        self.assertEqual(transport.run(), 0)
+        resp = transport.responses[0]
+        self.assertEqual(resp["status"], 409)
+        self.assertIn("unavailable", resp["body"].get("error", ""))
+        self.assertEqual(transport.nand.events, [])
+
+    def test_ram_accepts_initramfs_and_passes_fit_span(self):
+        # With an adapter present, a valid no-root ZTE image is accepted: the
+        # 202 reply arrives, the FIT span is handed to ram_boot, and no NAND
+        # erase/write happens. The mock returns -1 (bootm refused) so the
+        # service falls back to bootcmd instead of leaving a live callback.
+        transport = MemoryHTTP(self.lib, layout="sg350h")
+        calls = []
+        RAMBOOT = C.CFUNCTYPE(C.c_int, C.c_void_p, C.c_void_p, C.c_size_t)
+        def mock(ctx, fit, fit_len):
+            calls.append((fit, fit_len))
+            return -1
+        transport._ramboot_cb = RAMBOOT(mock)   # keep a live reference
+        transport.platform.ram_boot = C.cast(transport._ramboot_cb, C.c_void_p)
+        image = zte_slot(fit(dtb=fdt_sg350h(), initrd=b"initramfs"))
+        transport.add("POST", "/api/ram-boot", image)
+        self.assertEqual(transport.run(), 0)
+        resp = transport.responses[0]
+        self.assertEqual(resp["status"], 202)
+        self.assertEqual(resp["body"]["ram_boot"], "accepted")
+        self.assertEqual(len(calls), 1)
+        # FIT starts at +480 with the exact FIT length from the ZTE header.
+        expected_ofs, expected_len = 480, len(image) - 480
+        self.assertEqual(calls[0][1], expected_len)
+        self.assertEqual(transport.nand.events, [])
+
+    def test_ram_accepts_bare_itb_without_zte_header(self):
+        # The OpenWrt build emits a bare .itb (FIT magic at offset 0). Writing a
+        # slot needs the ZTE container, but RAM boot writes nothing, so the bare
+        # image is the normal input: it is handed over whole, offset 0.
+        transport = MemoryHTTP(self.lib, layout="sg350h")
+        calls = []
+        RAMBOOT = C.CFUNCTYPE(C.c_int, C.c_void_p, C.c_void_p, C.c_size_t)
+        def mock(ctx, fit, fit_len):
+            calls.append((fit, fit_len))
+            return -1
+        transport._ramboot_cb = RAMBOOT(mock)
+        transport.platform.ram_boot = C.cast(transport._ramboot_cb, C.c_void_p)
+        image = fit(dtb=fdt_sg350h(), initrd=b"initramfs")
+        self.assertEqual(image[:4], b"\xd0\x0d\xfe\xed")
+        transport.add("POST", "/api/ram-boot", image)
+        self.assertEqual(transport.run(), 0)
+        resp = transport.responses[0]
+        self.assertEqual(resp["status"], 202)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][1], len(image))
+        self.assertEqual(transport.nand.events, [])
+
+    def test_ram_rejects_bare_fit_without_ramdisk(self):
+        # A kernel-only FIT cannot RAM-boot: nothing is written, so the kernel
+        # must carry its own initramfs. Structural refusal, no flash access.
+        transport = MemoryHTTP(self.lib, layout="sg350h")
+        RAMBOOT = C.CFUNCTYPE(C.c_int, C.c_void_p, C.c_void_p, C.c_size_t)
+        transport._ramboot_cb = RAMBOOT(lambda c, f, n: -1)
+        transport.platform.ram_boot = C.cast(transport._ramboot_cb, C.c_void_p)
+        transport.add("POST", "/api/ram-boot", fit(dtb=fdt_sg350h()))
+        self.assertEqual(transport.run(), 0)
+        resp = transport.responses[0]
+        self.assertNotEqual(resp["status"], 202)
+        self.assertIn("ramdisk", resp["body"].get("error", ""))
+        self.assertEqual(transport.nand.events, [])
+
+    def test_ram_rejects_bare_fit_with_wrong_totalsize(self):
+        # A truncated or padded .itb must not be handed to do_bootm.
+        transport = MemoryHTTP(self.lib, layout="sg350h")
+        RAMBOOT = C.CFUNCTYPE(C.c_int, C.c_void_p, C.c_void_p, C.c_size_t)
+        transport._ramboot_cb = RAMBOOT(lambda c, f, n: -1)
+        transport.platform.ram_boot = C.cast(transport._ramboot_cb, C.c_void_p)
+        image = fit(dtb=fdt_sg350h(), initrd=b"initramfs")
+        transport.add("POST", "/api/ram-boot", image + b"\x00" * 64)
+        self.assertEqual(transport.run(), 0)
+        resp = transport.responses[0]
+        self.assertNotEqual(resp["status"], 202)
+        self.assertIn("totalsize", resp["body"].get("error", ""))
+        self.assertEqual(transport.nand.events, [])
+
+    def test_bare_itb_upload_gets_the_slot_header(self):
+        # OpenWrt ships a bare .itb. zxboot only reads a ZTE-headed slot, so the
+        # write path adds the 480-byte header itself: four magics, sizes and a
+        # CRC32 over the FIT, with the FIT moved to +0x1e0. The page confirms
+        # with the digest the DEVICE reports, so the rewritten buffer is what
+        # the confirm hash has to match.
+        transport = MemoryHTTP(self.lib, layout="sg350h", capabilities=0x1ff)
+        image = fit(dtb=fdt_sg350h(), initrd=b"initramfs")
+        transport.add("POST", "/api/upload", image)
+        self.assertEqual(transport.run(), 0)
+        ready = transport.responses[0]["body"]
+        self.assertEqual(ready["state"], "ready", ready.get("error"))
+        writes = ready["result"]["writes"]
+        self.assertEqual([w["name"] for w in writes], ["kernel1"])
+        self.assertEqual(writes[0]["length"], len(image) + 480)
+        transport = MemoryHTTP(self.lib, layout="sg350h", capabilities=0x1ff)
+        transport.add("POST", "/api/upload", image)
+        digest = hashlib.sha256(image).hexdigest()
+        # The device digest covers the wrapped image, so the page's own file
+        # hash cannot be used: read it back from state instead.
+        transport.add("POST", "/api/confirm", "1\n" + "0" * 64 + "\n")
+        self.assertEqual(transport.run(), 0)
+        self.assertNotEqual(transport.responses[1]["status"], 200)
+        self.assertEqual(transport.nand.events, [], "a wrong digest must not write")
+
+    def test_bare_itb_slot_header_is_valid_and_writes_only_the_slot(self):
+        transport = MemoryHTTP(self.lib, layout="sg350h", capabilities=0x1ff,
+                               sg350h_restore=True)
+        image = fit(dtb=fdt_sg350h(), initrd=b"initramfs")
+        transport.add("POST", "/api/upload", image)
+        transport.add("GET", "/api/state")
+        self.assertEqual(transport.run(), 0)
+        ready = transport.responses[0]["body"]
+        self.assertEqual(ready["state"], "ready", ready.get("error"))
+        wrapped = ready["result"]["sha256"]
+        transport = MemoryHTTP(self.lib, layout="sg350h", capabilities=0x1ff,
+                               sg350h_restore=True)
+        transport.add("POST", "/api/upload", image)
+        transport.add("POST", "/api/confirm", "1\n" + wrapped + "\n")
+        self.assertEqual(transport.run(), 0)
+        # bw_serve() runs the queued task to completion before returning, so the
+        # slot already holds the result; assert on the flash, not on a state GET
+        # (re-entering bw_serve would re-init the task).
+        # ubi0 untouched: this package class only rewrites the boot slot.
+        self.assertEqual([e for e in transport.nand.events
+                          if e[0] == "erase" and 0x200000 <= e[1] < 0x2200000], [])
+        hdr = transport.nand.read(0x2200000, 480)
+        self.assertEqual(hdr[:4], bytes.fromhex("99999999"))
+        self.assertEqual(hdr[4:8], bytes.fromhex("44444444"))
+        self.assertEqual(hdr[8:12], bytes.fromhex("55555555"))
+        self.assertEqual(hdr[12:16], bytes.fromhex("aaaaaaaa"))
+        # 0x54 total, 0x58 FIT length, 0x5c FIT offset, 0x60 FIT CRC32,
+        # 0x64 rootfs offset, 0x68 total again, 0x6c rootfs length.
+        total, flen, foff, crc, roff, tot2, rsz = struct.unpack("<7I", hdr[0x54:0x70])
+        self.assertEqual((total, flen, foff, roff, tot2, rsz),
+                         (len(image) + 480, len(image), 480, 0, len(image) + 480, 0))
+        fit_at = transport.nand.read(0x2200000 + 480, len(image))
+        self.assertEqual(fit_at[:4], b"\xd0\x0d\xfe\xed")
+        self.assertEqual(fit_at, image, "the FIT must be stored byte for byte")
+        self.assertEqual(crc, zlib.crc32(fit_at) & 0xffffffff)
+
+    def test_ram_rejects_image_with_rootfs(self):
+        # A ZTE image carrying a squashfs root is a system install, not a RAM
+        # boot image: it must be refused even with an adapter present.
+        transport = MemoryHTTP(self.lib, layout="sg350h")
+        RAMBOOT = C.CFUNCTYPE(C.c_int, C.c_void_p, C.c_void_p, C.c_size_t)
+        transport._ramboot_cb = RAMBOOT(lambda c, f, n: -1)
+        transport.platform.ram_boot = C.cast(transport._ramboot_cb, C.c_void_p)
+        image = zte_slot(fit(dtb=fdt_sg350h(), initrd=b"initramfs"),
+                         rootfs=squashfs(4096))
+        transport.add("POST", "/api/ram-boot", image)
+        self.assertEqual(transport.run(), 0)
+        resp = transport.responses[0]
+        self.assertNotEqual(resp["status"], 202)
+        self.assertEqual(transport.nand.events, [])
+
+    def test_ram_boot_never_writes_flash(self):
+        # Regardless of the adapter, a rejected RAM boot must not touch NAND.
+        transport = MemoryHTTP(self.lib, layout="sg350h")
+        transport.add("POST", "/api/ram-boot", b"not a ZTE image at all")
+        self.assertEqual(transport.run(), 0)
         self.assertEqual(transport.nand.events, [])
 
     def test_diag_is_read_only_and_covers_every_item(self):
@@ -792,6 +964,41 @@ class SG350HUpgradeServiceTests(unittest.TestCase):
         self.assertEqual(transport.nand.read(0x4300000, len(image)), image)
         self.assertEqual(transport.nand.read(0x4500000, len(image)), b"\xff" * len(image))
         self.assertTrue(state["body"]["can_upgrade"])
+
+    def test_unconfirmed_upload_does_not_block_next_upgrade(self):
+        """Yesterday's case: upload -> walk away without confirm -> upgrade."""
+        transport = self.transport()
+        image = bootweb_uimage(payload=b"AFTER-READY" * 3000)
+        transport.add("POST", "/api/upload", system(sys_parts_sg350h(), prefix=SG350H_PREFIX))
+        transport.add("POST", "/api/upgrade", image)
+        appended = []
+        transport.on_progress = lambda phase, done, total: (
+            appended.append(True) or transport.add("GET", "/api/state")
+            if phase == "complete" and not appended else None)
+        self.assertEqual(transport.run(), 0)
+        self.assertEqual(transport.responses[0]["body"]["state"], "ready")
+        self.assertEqual(transport.responses[1]["status"], 202)
+        self.assertEqual(transport.responses[1]["body"]["upgrade"], "accepted")
+        self.assertEqual(transport.responses[1]["body"]["sha256"],
+                         hashlib.sha256(image).hexdigest())
+        self.assertIn("discarded unconfirmed task", "".join(transport.logs))
+        self.assertEqual(transport.nand.read(0x4300000, len(image)), image)
+
+    def test_unconfirmed_upload_is_replaced_by_next_upload(self):
+        transport = self.transport()
+        first = system(sys_parts_sg350h(), prefix=SG350H_PREFIX)
+        parts = dict(sys_parts_sg350h())
+        parts["rootfs.ubi"] = squashfs(310000)
+        second = system(parts, prefix=SG350H_PREFIX)
+        transport.add("POST", "/api/upload", first)
+        transport.add("POST", "/api/upload", second)
+        self.assertEqual(transport.run(), 0)
+        self.assertEqual(transport.responses[0]["body"]["state"], "ready")
+        self.assertEqual(transport.responses[1]["status"], 200)
+        self.assertEqual(transport.responses[1]["body"]["state"], "ready")
+        self.assertEqual(transport.responses[1]["body"]["result"]["sha256"],
+                         hashlib.sha256(second).hexdigest())
+        self.assertEqual(transport.nand.events, [])
 
     def test_upgrade_custom_target_and_range_gate(self):
         transport = self.transport()

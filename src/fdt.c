@@ -271,8 +271,10 @@ struct fit {
     const uint8_t *raw[FIT_MAX];
     size_t raw_len[FIT_MAX];
     unsigned char flat_dt[FIT_MAX];
-    unsigned images,configs,refs,seen_images,seen_configs;
+    unsigned char ramdisk[FIT_MAX];
+    unsigned images,configs,refs,seen_images,seen_configs,rdrefs;
     char ref[FIT_MAX][FIT_NAME+1];
+    char rdref[FIT_MAX][FIT_NAME+1];
 };
 /* 1 = direct child, 0 = other path, -1 = name too long/embedded slash. */
 static int direct_child(const char *path,const char *prefix,char *leaf,size_t cap) {
@@ -315,11 +317,20 @@ static int fit_visit(void *v,const char *path,const char *name,const uint8_t *p,
         if(i<0)return -1;
         f->flat_dt[i]=1;
     }
+    if(k&&bw_string(name,"type")&&n>=8&&bw_equal(p,"ramdisk",8)) {
+        int i=image_slot(f,leaf);
+        if(i<0)return -1;
+        f->ramdisk[i]=1;
+    }
     k=direct_child(path,"/configurations/",leaf,sizeof(leaf));
     if(k<0)return -1;
     if(k&&bw_string(name,"kernel")) {
         if(f->refs==FIT_MAX||!n||n>FIT_NAME||p[n-1]||slen((const char *)p)!=n-1)return -1;
         bw_copy(f->ref[f->refs++],p,n);
+    }
+    if(k&&bw_string(name,"ramdisk")) {
+        if(f->rdrefs==FIT_MAX||!n||n>FIT_NAME||p[n-1]||slen((const char *)p)!=n-1)return -1;
+        bw_copy(f->rdref[f->rdrefs++],p,n);
     }
     return 0;
 }
@@ -353,6 +364,27 @@ int bw_fit_dtb(const uint8_t *data,size_t length,const uint8_t **out,size_t *out
         }
     }
     if(!hit)return bw_fail(error,"FIT carries no flat_dt image");
+    return 0;
+}
+/* A RAM boot needs a FIT that can be handed straight to do_bootm: kernel +
+ * device tree + an inline ramdisk. The kernel has to carry its own initramfs
+ * because nothing is written to flash, so there is no rootfs volume to mount.
+ * Structure only -- hashes/signatures are not checked, exactly like bw_fit_check. */
+int bw_fit_initramfs(const uint8_t *data,size_t length,char *error) {
+    struct tree t;struct fit f;unsigned i,j,found,dt=0;
+    if(bw_fit_check(data,length,error))return -1;
+    if(open_tree(&t,data,length))return bw_fail(error,"invalid FIT header");
+    bw_zero(&f,sizeof(f));
+    if(walk(&t,fit_visit,&f))return bw_fail(error,"invalid FIT structure");
+    if(!f.rdrefs)return bw_fail(error,"FIT selects no ramdisk (not an initramfs)");
+    for(i=0;i<f.rdrefs;i++) {
+        found=0;
+        for(j=0;j<f.images;j++)
+            if(bw_string(f.image[j],f.rdref[i])&&f.data[j]) {found=1;break;}
+        if(!found)return bw_fail(error,"FIT ramdisk image is missing/empty");
+    }
+    for(i=0;i<f.images;i++)if(f.flat_dt[i]&&f.raw_len[i])dt++;
+    if(!dt)return bw_fail(error,"FIT carries no device tree (bootm needs one)");
     return 0;
 }
 int bw_fdt_layout(const uint8_t *data,size_t length,uint32_t layout,char *error) {

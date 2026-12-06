@@ -1091,6 +1091,63 @@ static int bw_ub_reboot(void *context) {
 #endif /* !BW_USE_DISCOVERY */
 #endif
 
+/* ---- one-shot RAM boot (SG350H vendor U-Boot) ----
+ * Locate do_bootm at RUNTIME from the cmd_rep table, never from a bare guessed
+ * address: the bootm record's `name` field must point at the literal "bootm"
+ * and its `usage` at the known help string, and `handler` must land inside the
+ * relocated U-Boot code window. Any mismatch refuses the boot (fail closed).
+ * The record link address comes from static analysis of the exact boot.bin
+ * this adapter already gate-checks; relocation turns it into the live address. */
+#if BW_PLATFORM_SG350H && BW_VENDOR_RAM_ENABLE
+#define BW_BOOTM_REC_LINK 0x88093a50ull
+static int bw_same_at(uintptr_t p,const char *text) {
+    unsigned i;
+    if(!p)return 0;
+    for(i=0;text[i];i++)
+        if((unsigned char)*(volatile unsigned char *)(p+i)!=(unsigned char)text[i])return 0;
+    return *(volatile unsigned char *)(p+i)==0;
+}
+static void bw_hex_addr(char *out,uintptr_t v) {
+    static const char hx[]="0123456789abcdef";
+    char tmp[16];unsigned n=0,i;
+    out[0]='0';out[1]='x';
+    if(!v) {out[2]='0';out[3]=0;return;}
+    while(v) {tmp[n++]=hx[v&15u];v>>=4;}
+    for(i=0;i<n;i++)out[2+i]=tmp[n-1-i];
+    out[2+n]=0;
+}
+static int bw_ram_boot(void *context,void *fit,size_t fit_len) {
+    uintptr_t rec,name,usage,handler;
+    char addr[24];char *argv[3];
+    const volatile unsigned char *f=(const volatile unsigned char *)fit;
+    (void)context;
+    if(!bw_ub_delta||!fit||fit_len<8u)return -1;
+    /* FIT magic is big-endian d0 0d fe ed, whatever the host byte order. */
+    if(f[0]!=0xd0u||f[1]!=0x0du||f[2]!=0xfeu||f[3]!=0xedu) {
+        bw_log_text("[bootweb] ram-boot: not a FIT image\r\n");return -1;
+    }
+    rec=(uintptr_t)BW_BOOTM_REC_LINK+bw_ub_delta;
+    name=*(volatile uint64_t *)(rec+0x00u);
+    usage=*(volatile uint64_t *)(rec+0x20u);
+    handler=*(volatile uint64_t *)(rec+0x18u);
+    if(!bw_ptr_in_uboot(name)||!bw_ptr_in_uboot(usage)||!bw_ptr_in_uboot(handler)||
+       !bw_same_at(name,"bootm")||
+       !bw_same_at(usage,"boot application image from memory")) {
+        bw_log_text("[bootweb] ram-boot: bootm cmd_tbl verification failed\r\n");
+        return -1;
+    }
+    bw_hex_addr(addr,(uintptr_t)fit);
+    argv[0]="bootm";argv[1]=addr;argv[2]=0;
+    bw_log_text("[bootweb] ram-boot: bootm ");bw_log_text(addr);bw_log_text("\r\n");
+    __asm__ volatile("dsb sy; isb" ::: "memory");
+    /* int do_bootm(cmd_tbl *cmdtp,int flag,int argc,char *const argv[]).
+     * bw_ub_call restores x18=gd and maps a0..a5 to x0..x5. Does not return
+     * once the kernel is entered. */
+    bw_ub_call(handler,(uintptr_t)rec,0,2,(uintptr_t)argv,0,0,&bw_gd_ptr);
+    return -1; /* reachable only if bootm rejected the image */
+}
+#endif /* BW_PLATFORM_SG350H && BW_VENDOR_RAM_ENABLE */
+
 /* ---- Ethernet: measured driver callbacks, RAM-only RX hook for one recv ---- */
 /* Entered only through bw_rx_hook_entry, which preserves U-Boot's x18. */
 void bw_rx_hook_c(void *address, int length) {
@@ -1505,6 +1562,11 @@ int bw_vendor_probe(struct bw_platform *p) {
     p->milliseconds = bw_milliseconds;
     p->reboot = bw_no_reboot;
     p->stop_requested = bw_no_stop;
+#if BW_PLATFORM_SG350H && BW_VENDOR_RAM_ENABLE
+    p->ram_boot = bw_ram_boot; /* fail-closed until /api/ram-boot validates a FIT */
+#else
+    p->ram_boot = 0;
+#endif
     /* First line on the wire: which build this is. /api/state reports the same
      * string, so a serial log and the page can be matched without guessing. */
     bw_log_text("[bootweb] version " BW_VERSION "\r\n");

@@ -1632,8 +1632,14 @@ class SourceTests(unittest.TestCase):
         self.assertLess(sys_at, whole_at)
         script = (ROOT / "web/app.js").read_text(encoding="utf-8")
         self.assertIn("$('vSys').style.order", script)
-        self.assertIn("if(isSG()&&sysFirst())showView('sys')", script)
+        self.assertIn("showView(sysFirst()?'sys':'parts')", script)
         self.assertIn("const sysFirst=()=>tableNow()==='zwrt'", script)
+        # "跟随设备当前布局" names the resolved table instead of being a fixed
+        # label, and refreshes on each state push (restore can reboot to the
+        # other table); switching back to it re-lands on that table's page.
+        self.assertIn("o.textContent=followLabel()", script)
+        self.assertIn("refreshFollowLabel();drawParts()", script)
+        self.assertIn("if(!tableId)viewPicked=false", script)
 
     def test_vendor_ram_attach_stays_write_locked(self):
         source = (ROOT / "adapter/vendor_ram.c").read_text()

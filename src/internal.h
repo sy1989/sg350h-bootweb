@@ -98,6 +98,9 @@ int bw_base_known(uint32_t layout, const char *base);
  * after the entry gate has already classified the installed base. */
 int bw_validate_runtime(const void *, size_t, uint32_t, struct bw_result *,
                         char error[BW_ERROR_SIZE]);
+/* Locate the FIT inside a validated ZTE single-slot image, for one-shot RAM
+ * boot. Refuses every other container shape. */
+int bw_ram_fit_span(const void *, size_t, size_t *, size_t *, char error[BW_ERROR_SIZE]);
 int bw_decimal(const uint8_t *, size_t, uint64_t *);
 /* Single native instance only. Keeps Ethernet/watchdog serviced during large
  * CRC/hash operations; callback MUST NOT reenter the validator/writer. */
@@ -108,6 +111,7 @@ int bw_fdt_layout(const uint8_t *, size_t, uint32_t, char *);
 /* Container gate for a FIT (.itb) kernel member; verifies structure only. */
 int bw_fit_check(const uint8_t *, size_t, char *);
 int bw_fit_dtb(const uint8_t *, size_t, const uint8_t **, size_t *, char *);
+int bw_fit_initramfs(const uint8_t *, size_t, char *);
 /* Maps an installed partition DTB to its layout id; fails closed when the
  * table matches none of the supported layouts (D840N V13 / F7005MV3 / SG350H). */
 int bw_fdt_detect(const uint8_t *, size_t, uint32_t *);

@@ -24,4 +24,4 @@ class Platform(C.Structure):
                 ("accept", ACCEPT), ("recv", RECV), ("send", SEND), ("close", CLOSE),
                 ("poll", POLL), ("milliseconds", NOW), ("reboot", INIT), ("stop_requested", INIT),
                 ("window_ms", C.c_uint32), ("key_entry", C.c_uint32),
-                ("serial_log", SERIAL_LOG), ("log", LOG)]
+                ("serial_log", SERIAL_LOG), ("log", LOG), ("ram_boot", C.c_void_p)]

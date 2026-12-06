@@ -119,7 +119,7 @@ U-Boot 主体与 env 取镜像里的。设备端对任何包含保护块的请�
 名称后标 mtd 编号（`whole（mtd0）` 整片视图 … `GN25L95_datas（mtd14）`），编号取自
 `src/fdt.c:366` 的校验表；卡片进度条显示当前写入的绝对地址落在哪张卡，顶部进度条是整片总量。
 env 是 boot 尾部子区、不单独占 mtd，也不随整片写：整块读写在「bootweb 与 env」页的「高级模式」里。
-选中 ZWRT 表时这一页不出现（它固定按原厂表切片），左栏剩「分区刷写」「系统刷写」「bootweb 与 env」与「自检」。默认跳过整个 boot 分区（0x0..0x200000，含 BTL、U-Boot 代码与 env）；
+选中 ZWRT 表时这一页不出现（它固定按原厂表切片），左栏剩「分区刷写」「内存引导」「系统刷写」「bootweb 与 env」与「自检」。默认跳过整个 boot 分区（0x0..0x200000，含 BTL、U-Boot 代码与 env）；
 「同时写入 boot 分区」勾选框仅在固件报 `can_uboot_write=true` 时可用，否则灰色禁用。勾选后的起点按档位取：
 `code` 档从 0x20000 开始（BTL 那 128 KiB 不写），`all` 档从 0x0 开始。
 
@@ -450,17 +450,60 @@ bootweb 与固件包都不写它。
 
 ## 装系统：`系统刷写` 页的三张卡
 
-左栏「系统刷写」先给两张装系统的卡（区别是擦不擦 UBI），再给一个不换固件的操作：「清空配置」只清 overlay，保留卷表与 rootfs。
+左栏「系统刷写」给两张装系统的卡（区别是擦不擦 UBI），
+再给一个不换固件的操作：「清空配置」只清 overlay，保留卷表与 rootfs。
 
 | 卡 | 收什么包 | 写什么 | UBI |
 |---|---|---|---|
-| 刷临时内存系统 | 带 480 B ZTE 头的 FIT，**没有** squashfs 根（`sg350h-initramfs-zteheader.bin`，约 19.7 MiB） | 只写启动槽：原厂表 `kernel0`、ZWRT 表 `kernel1` | 一个字节都不动 |
+| 刷临时内存系统 | 带 480 B ZTE 头的 FIT，**没有** squashfs 根（`sg350h-initramfs-zteheader.bin`，约 19.7 MiB）；也收裸 `.itb`（写入前自动补 480 B 槽头） | 只写启动槽：原厂表 `kernel0`、ZWRT 表 `kernel1` | 一个字节都不动 |
 | 刷正式系统 | 有 UBI：`immortalwrt-…-squashfs-sysupgrade.bin`（tar：kernel + root）或带根单槽包；无 UBI：`rootsz=0` 的单槽 initramfs/过渡固件 | 有 UBI：`ubi0` + 最后写 `kernel1`；无 UBI：**只写 `kernel1`，ubi0 不动** | 有 UBI 时「强制擦除重建」默认勾选 → 整片重建（`ubi-rebuild`，211 MiB）；未勾选则先校验卷表/VID 类型兼容，兼容才就地重写 `rootfs`（`ubi-wipe`），不兼容自动整片重建。写完按内核视角回读自检。旧 overlay 一律不保留 |
 | 清空配置 | 不收包 | 只释放 `rootfs_data` 已映射的 PEB（`ubi-clear`） | 卷表、`rootfs`、`kernel1` 都不动，等价 `factoryreset` |
 
-四张卡里要传包的两张都先完整上传、逐项校验（CONTROL/BOARD、FIT、
+两张传包的卡都先完整上传、逐项校验（CONTROL/BOARD、FIT、
 内嵌 DTB 对表、容量、ZTE 头），再单独确认（`/api/confirm` 带 token + 包 SHA256），
 **确认前不擦除任何一块**。
+
+裸 `.itb` 直接刷槽时，服务端会先补 480 B ZTE 头再校验：头模板取自真机镜像
+（`tools/mk_sg350h_kernel0_img.py` 里那份，magic/CRC/槽表已对真 zxboot 验证过），
+只改 6 个字段——`0x54` 整槽长度、`0x58` FIT 长度、`0x60` FIT 的 CRC32、`0x64`/`0x6c`
+rootfs 偏移与长度置 0、`0x68` 总长度——其余逐字节照抄，FIT 整体后移到 `+0x1e0`。
+所以页面确认时看到的是**补头之后**的 SHA256，与本地文件哈希不同，这是预期的。
+只对启动槽（`kernel0`/`kernel1`）和包上传生效；整片写、数据分区不会补头。
+
+### 内存引导：RAM 启动（诊断用，在「高级功能 → 内存引导」页）
+
+> **状态：暂不可用。** 页面、校验与 `bootm` 定位都已实现并通过离线测试，但 2026-12-06
+> 的首次真机测试没有通过，尚未定位是地址、`bootargs` 还是 `do_bootm` 调用约定问题——
+> 等 TTL 与排针回来接串口看内核日志后再验。这一条路径不写 Flash，试错最坏结果是停在
+> U-Boot，断电重启就回到已安装系统，不会变砖。
+
+「刷临时内存系统」把 initramfs 写进启动槽、掉电后还在；「引导内存系统」改用另一条
+路径：把同一个 FIT 留在 RAM 里，直接调用驻留 U-Boot 的 `bootm` 跳进去，**不碰 Flash、
+不改 bootcmd/env**。进去做什么都行，断电或重启自动回到已安装系统——适合只想在内存
+系统里看一眼、不想覆盖启动槽的场景。它一个字节都不写，所以校验通过即刻引导，
+不要第二次确认。
+
+- 入口：`POST /api/ram-boot`，一次上传整个 FIT。**直接收裸 `.itb`**（OpenWrt 产出的
+  `immortalwrt-…-initramfs.itb`，FIT 魔数在文件开头）——这条路径不经过 zxboot，不需要
+  480 B 槽头；带槽头的同款也认，会自动剥到 FIT。理由在 zxboot 自己身上：它也是把 FIT
+  从 `+0x1e0` memmove 到 `0x88000000` 之后才 `bootm`，即 `bootm` 从来不读那个头，
+  头只是 zxboot「读槽」这一步的容器格式。RAM 引导直接给 `bootm` 一个 FIT 指针，
+  情形与 zxboot 的第 5 步完全相同。结构校验用 `bw_fit_initramfs()`：必须
+  是带 kernel + device tree + **内嵌 ramdisk** 的 FIT（什么都不写 Flash，内核得自带根），
+  且 `totalsize` 与上传长度一致；带 squashfs 根、tar 包、U-Boot 包一律拒绝。校验不过
+  不引导，也不碰 Flash。
+- 定位 `bootm`：不硬编码函数地址。适配器在运行时从 U-Boot 的 cmd_rep 表里按记录
+  校验 `name=="bootm"` 与 usage 字符串、并确认 `handler` 落在重定位后的代码窗口内，
+  才通过 `bw_ub_call`（恢复 x18=gd）调用 `do_bootm`。任一项不符即拒绝引导。
+- 地址：`bootm` 的目标是 RAM 里的 FIT（上传缓冲 `0x93000000` 起），内核由 FIT 自己的
+  `load` 地址搬到 `0x88000000` 一带——与 bootweb 自身所在的 `0x93000000` 不重叠。
+- 时序：设备先回 202，再在 HTTP 循环外跳转；跳转前摘掉 poll 回调，不给跳转后的
+  U-Boot 留下指向已死栈的钩子。`do_bootm` 一旦跳进内核就不再返回，本页随之断连，
+  这是**预期现象**，不是失败。若适配器拒绝或 `bootm` 退回，服务回落到 bootcmd，
+  `/api/state` 的 `phase` 为 `ram-boot-failed`。
+- 限制：这条路径在本机没有接串口的条件下无法验证「是否真的进了 Linux」，只验证了
+  路由门禁、镜像定位、cmd_tbl 校验与不写 Flash。第一次用请接串口，看到内核启动日志
+  才算通过；万一停住，断电重启即可回到原系统，不需要 TTL 救砖（全程没写 Flash）。
 
 ### 为什么首次装 ZWRT 建议先走左边
 

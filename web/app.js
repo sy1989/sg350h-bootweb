@@ -3,9 +3,9 @@ const $=id=>document.getElementById(id);let state=null,token='',sending=false,po
 const models={'star_sg350h':'SG350H'};
 const model=()=>state&&(state.model||models[state.board]||state.board)||'设备';
 const themeKey='bootweb-theme';
-function applyTheme(mode){const dark=mode==='dark'||(mode!=='light'&&!matchMedia('(prefers-color-scheme: light)').matches);document.documentElement.dataset.theme=dark?'dark':'light';$('theme').textContent=dark?'亮色':'暗色';}
+function applyTheme(mode){const dark=mode==='dark';document.documentElement.dataset.theme=dark?'dark':'light';$('theme').textContent=dark?'亮色':'暗色';}
 let savedTheme=null;try{savedTheme=localStorage.getItem(themeKey);}catch(e){}
-applyTheme(savedTheme);
+applyTheme(savedTheme||'light');
 $('theme').onclick=()=>{const next=document.documentElement.dataset.theme==='light'?'dark':'light';try{localStorage.setItem(themeKey,next);}catch(e){}applyTheme(next);};
 /* Basic view hides the partition cards. On the vendor table the whole-dump
  * restore already covers every partition (U-Boot code excluded), and on ZWRT
@@ -38,8 +38,8 @@ let view='parts';
 let viewPicked=false;
 const sysFirst=()=>tableNow()==='zwrt';
 function navOrder(){$('vSys').style.order=sysFirst()?'-1':'';}
-function pickDefaultView(){if(viewPicked||!state)return;viewPicked=true;
-if(isSG()&&sysFirst())showView('sys');}
+function pickDefaultView(){if(viewPicked||!state||!isSG())return;viewPicked=true;
+showView(sysFirst()?'sys':'parts');}
 /* The table dropdown is the one control every page needs -- it decides what a
  * write is checked against -- so it stays at the top of the column; only the
  * jump list under it belongs to the partition page. The whole-flash page
@@ -52,16 +52,17 @@ navOrder();
 $('restoreSel').classList.toggle('hidden',!isSG()||v!=='parts');
 $('viewWhole').classList.toggle('hidden',!isSG()||v!=='whole');
 $('viewSys').classList.toggle('hidden',!isSG()||v!=='sys');
+$('viewRam').classList.toggle('hidden',!isSG()||v!=='ramboot');
 $('viewTools').classList.toggle('hidden',!isSG()||v!=='tools');
 $('viewDiag').classList.toggle('hidden',!isSG()||v!=='diag');
 $('pnav').hidden=v!=='parts';
 $('vWhole').classList.toggle('hidden',!wholeAvail());
-$('vParts').classList.toggle('on',v==='parts');$('vWhole').classList.toggle('on',v==='whole');$('vSys').classList.toggle('on',v==='sys');$('vTools').classList.toggle('on',v==='tools');$('vDiag').classList.toggle('on',v==='diag');
+$('vParts').classList.toggle('on',v==='parts');$('vWhole').classList.toggle('on',v==='whole');$('vSys').classList.toggle('on',v==='sys');$('vRam').classList.toggle('on',v==='ramboot');$('vTools').classList.toggle('on',v==='tools');$('vDiag').classList.toggle('on',v==='diag');
 if(v==='tools')loadBootcmd();}
 /* The self test never runs by itself. It reads the NAND twice and it is the
  * only page that talks to hardware without the operator having asked, so the
  * run always comes from the button. */
-$('vParts').onclick=()=>showView('parts');$('vWhole').onclick=()=>showView('whole');$('vSys').onclick=()=>showView('sys');$('vTools').onclick=()=>showView('tools');$('vDiag').onclick=()=>showView('diag');
+$('vParts').onclick=()=>showView('parts');$('vWhole').onclick=()=>showView('whole');$('vSys').onclick=()=>showView('sys');$('vRam').onclick=()=>showView('ramboot');$('vTools').onclick=()=>showView('tools');$('vDiag').onclick=()=>showView('diag');
 /* Read-only self test. The device returns level 2/1/0 per item; this function
  * only paints them, so a message change can never turn a red row green. */
 async function runDiag(){
@@ -159,7 +160,7 @@ const layoutNote=v=>v.layout==='sg350h'||v.layout==='sg350h-stock'?'（左侧可
 const mb=n=>Math.round(n/1048576);
 const isSG=()=>state&&(state.layout==='sg350h'||state.layout==='sg350h-stock');
 const runningTable=()=>state&&state.layout==='sg350h-stock'?'stock':state&&state.layout==='sg350h'?'zwrt':'';
-const states={idle:'等待上传',receiving:'接收中',validating:'校验中',ready:'校验通过，等待明确确认',queued:'已确认，等待执行',writing:'正在擦写及读回校验',success:'写入及读回完成；尚待重启验证',failed:'任务失败，未报告成功',cancelled:'任务已取消'};
+const states={idle:'等待上传',receiving:'接收中',validating:'校验中',ready:'校验通过，等待明确确认（可直接做别的操作，会自动放弃本任务）',queued:'已确认，等待执行',writing:'正在擦写及读回校验',success:'写入及读回完成；尚待重启验证',failed:'任务失败，未报告成功',cancelled:'任务已取消'};
 const pctOf=v=>v.total?Math.round(100*v.done/v.total):0;
 function log(s){const b=$('logs');b.hidden=false;b.textContent+=(new Date().toLocaleTimeString()+' '+s+'\n');b.scrollTop=b.scrollHeight;}
 /* A page-wide green banner for the moments that matter: something was just
@@ -215,8 +216,15 @@ const showAll=()=>tableNow()==='stock'||advanced;
 /* env is not a card: it is boot's 512 KiB tail and its whole-block read/write
  * lives on the bootweb/env page. */
 const visibleParts=()=>(showAll()?tableParts():tableParts().filter(p=>p.name==='kernel1')).filter(p=>p.name!=='env');
+/* The "follow device" option used to read the same no matter what the device
+ * actually booted into, so the operator could not tell which table a write
+ * would be checked against. Name the resolved table right in the dropdown and
+ * refresh it on every state push (a restore can reboot into the other table). */
+const followLabel=()=>{const rt=runningTable();
+  return '跟随设备当前布局（'+(rt==='stock'?'原厂 14 分区表':rt==='zwrt'?'ZWRT 7 分区表':'未识别')+'）';};
+function refreshFollowLabel(){const s=$('ptable'),o=s&&s.firstChild;if(o&&o.value==='')o.textContent=followLabel();}
 function fillTableSel(){const s=$('ptable'),cur=tableId;while(s.firstChild)s.removeChild(s.firstChild);
-const o=document.createElement('option');o.value='';o.textContent='跟随设备当前布局';s.appendChild(o);
+const o=document.createElement('option');o.value='';o.textContent=followLabel();s.appendChild(o);
 for(const t of tables||[]){const x=document.createElement('option');x.value=t.id;
 x.textContent=t.id==='stock'?'原厂 14 分区表':'ZWRT 7 分区表（concat UBI）';s.appendChild(x);}
 if(cur&&[...s.options].some(o=>o.value===cur))s.value=cur;}
@@ -401,31 +409,37 @@ if(!confirm('检查：'+c.p.name+' 镜像在 bootweb 窗口（0x4300000–0x4700
  '\n\n确认写入？'))throw Error('已取消：未写入任何块');
 return true;}
 function buttons(){const ready=state&&state.state==='ready';const canUpg=state&&state.can_upgrade&&isSG();
-const rIdle=state&&['idle','success','failed'].includes(state.state);
+$('readyWarn').hidden=!ready;$('dropReady').disabled=sending;
+/* READY is validated but unwritten: it can be superseded by a new job, so
+ * treat it as startable. The device discards it when the new request lands. */
+const startable=state&&['idle','ready','success','failed'].includes(state.state);
 $('cards').classList.toggle('hidden',!cards.length);
-$('restoreWholeBtn').disabled=sending||!rIdle||!whole;
+$('restoreWholeBtn').disabled=sending||!startable||!whole;
 $('wholeNote').textContent=wholeNow||(whole?'已识别：按原厂表顺序写回（boot 分区默认跳过）':'选好文件后按钮才可用');
 /* The package writer is locked on this board (WRITE builds), and the vendor
  * table now has the whole-dump button instead -- so those two sections are
  * only shown to the other models that still use them. */
 $('pkg1').hidden=$('pkg2').hidden=!!isSG();
-$('upload').disabled=sending||!state||state.state!=='idle';$('cancel').disabled=sending||!state||!['ready','failed','receiving'].includes(state.state);$('confirmation').classList.toggle('hidden',!ready);$('confirm').disabled=!ready||!state.can_confirm||$('board').value.trim().toLowerCase()!==model().trim().toLowerCase()||!$('agree').checked;$('reboot').disabled=sending||!state||!state.can_reboot;$('boot').disabled=sending||!state||['receiving','queued','writing'].includes(state.state);
+$('upload').disabled=sending||!startable;$('cancel').disabled=sending||!state||!['ready','failed','receiving'].includes(state.state);$('confirmation').classList.toggle('hidden',!ready);$('confirm').disabled=!ready||!state.can_confirm||$('board').value.trim().toLowerCase()!==model().trim().toLowerCase()||!$('agree').checked;$('reboot').disabled=sending||!state||!state.can_reboot;$('boot').disabled=sending||!state||['receiving','queued','writing'].includes(state.state);
 $('upgrade').disabled=sending||!canUpg||!$('upgfile').files[0]||!!upgradeTarget().error;
 $('upgNote').textContent=!isSG()?'':(!state||!state.can_upgrade?NO_WRITE:'');
 $('advBox').hidden=!(isSG()&&tableNow()==='zwrt');
 /* First state that names a table decides where the page lands (ZWRT -> system
  * page); the order flips with it, and both are idempotent afterwards. */
 pickDefaultView();navOrder();
-$('restoreSel').classList.toggle('hidden',!isSG()||view!=='parts');$('viewWhole').classList.toggle('hidden',!isSG()||view!=='whole');$('viewSys').classList.toggle('hidden',!isSG()||view!=='sys');$('viewTools').classList.toggle('hidden',!isSG()||view!=='tools');$('viewDiag').classList.toggle('hidden',!isSG()||view!=='diag');
+$('restoreSel').classList.toggle('hidden',!isSG()||view!=='parts');$('viewWhole').classList.toggle('hidden',!isSG()||view!=='whole');$('viewSys').classList.toggle('hidden',!isSG()||view!=='sys');$('viewRam').classList.toggle('hidden',!isSG()||view!=='ramboot');$('viewTools').classList.toggle('hidden',!isSG()||view!=='tools');$('viewDiag').classList.toggle('hidden',!isSG()||view!=='diag');
 /* Both install cards need the real write path; on a READ-ONLY build the
  * buttons stay greyed out instead of failing after the upload. */
-{const canSys=!!(state&&state.can_whole_write)&&rIdle&&!sending;
+{const canSys=!!(state&&state.can_whole_write)&&startable&&!sending;
  $('sysRamGo').disabled=!canSys||!$('sysRamFile').files[0]||!!(sysPick.ram&&sysPick.ram.error);
+ /* RAM boot needs the device adapter (do_bootm); the read-only/demo build has
+  * none, so it is gated by the same write-capability flag. */
+ $('sysRamBootGo').disabled=!canSys||!$('sysRamBootFile').files[0]||!!(sysPick.ramboot&&sysPick.ramboot.error);
  $('sysFullGo').disabled=!canSys||!$('sysFullFile').files[0]||!!(sysPick.full&&sysPick.full.error);
  /* 清空配置 takes no file: it is available whenever the overlay can be
   * written at all, and never while another job is in flight. */
  $('sysClrGo').disabled=!canSys||!state.can_ubi;
- if(!isSG()){$('sysRamGo').disabled=$('sysFullGo').disabled=$('sysClrGo').disabled=true;}
+ if(!isSG()){$('sysRamGo').disabled=$('sysRamBootGo').disabled=$('sysFullGo').disabled=$('sysClrGo').disabled=true;}
  /* A build without write callbacks must say why the buttons are grey. */
  if(isSG()&&state&&!state.can_whole_write){
   if(!sysPick.ram)$('sysRamNote').textContent=NO_WRITE;
@@ -451,7 +465,7 @@ $('bootcmdWrite').disabled=sending||!state||!state.can_env;
 $('envTextWrite').disabled=sending||!state||!state.can_env;
 const ef=$('envfile').files[0];$('envWrite').disabled=sending||!state||!state.can_env||!ef||ef.size!==ENV_SIZE;
 for(const c of cards){const lock=c.el.classList.contains('locked');
- c.btn.disabled=sending||!rIdle||(!lock&&!c.file.files[0]);}}
+ c.btn.disabled=sending||!startable||(!lock&&!c.file.files[0]);}}
 function render(v){const changed=!state||state.state!==v.state;state=v;token=v.token;if(v.upload_capacity)maxUpload=v.upload_capacity;document.title=model()+' 恢复';$('title').textContent=model()+' 轻量恢复';$('boardName').textContent=model();$('notice').textContent=v.notice;$('notice').hidden=!v.notice;
 if(isSG()&&!tables&&!tableTried)loadTables().then(()=>{drawParts(true);detectWhole();});
 if(isSG()&&!envTried){envTried=true;loadBootcmd();}
@@ -466,7 +480,10 @@ $('addr').textContent=ip?ip+(v.device_port&&v.device_port!==80?':'+v.device_port
 $('here').textContent=location.host;$('pcip').textContent=pc;
 $('limit').textContent=(v.max_squashfs_package?mb(v.max_squashfs_package)+' MiB（squashfs / 预构建 UBI）':'120 MiB');
 $('device').textContent='型号：'+model()+'\n版本：'+(v.version||'未知')+'\n板型标识：'+v.board+'\n基底：'+v.base+'\n分区布局：'+v.layout+layoutNote(v)+'\n运行方式：'+v.mode+'\n进入方式：'+(v.entry==='reset-key'?'Reset 按键（按住 3 秒）':v.entry==='recover'?'HTTP /recover':v.entry==='serve'?'serve 参数':'未知')+'\n环境变量：'+(!v.env||!v.env.known?'不可用':(v.env.needs_repair?'CRC 异常（不会自动修复）':'CRC 正常')+(v.env.ethaddr?' · MAC '+v.env.ethaddr:''));
-drawParts();autoCheck();
+/* One-line summary in the heading keeps the device card short; the full dump
+ * is one click away. The two action buttons now live in the sidebar. */
+$('devBrief').textContent=model()+' · '+(v.version||'未知')+' · '+v.layout+layoutNote(v);
+refreshFollowLabel();drawParts();autoCheck();
 /* No global status pill: every operation reports on its own line -- the
  * partition cards on the progress line under their button, bootweb and UBI on
  * the note next to theirs. Only failures still go to the log. */
@@ -555,7 +572,11 @@ $('upgAdv').onchange=()=>{const on=$('upgAdv').checked;
  addrWhy='';if(!on)$('upgAddr').value='4300000';   /* the non-advanced target is always 0x4300000 */
  $('upgAddrLbl').hidden=!on;$('upgAddr').disabled=!on;$('envBox').hidden=!on;upgAddrRefresh();buttons();};
 $('upgAddr').oninput=()=>{addrWhy='';upgAddrRefresh();buttons();};$('upgAddr').onchange=upgAddrFix;
-$('ptable').onchange=()=>{tableId=$('ptable').value;showView(view);drawParts(true);detectWhole();
+$('ptable').onchange=()=>{tableId=$('ptable').value;
+/* Switching back to "follow device" lands on that table's default page again
+ * (ZWRT -> system, vendor -> partitions), the same rule as the first load. */
+if(!tableId)viewPicked=false;
+showView(view);drawParts(true);detectWhole();
 /* The slot a RAM image lands in follows the table (kernel0 vs kernel1), so a
  * picked file has to be re-described instead of keeping stale text. */
 if($('sysRamFile').files[0])sysCheck('ram');if($('sysFullFile').files[0])sysCheck('full');buttons();};
@@ -571,8 +592,9 @@ if($('sysRamFile').files[0])sysCheck('ram');if($('sysFullFile').files[0])sysChec
  *   清空配置 = 不换固件，只丢掉 overlay 卷里映射过的块（factoryreset 等价）。 */
 const SYS_CARDS={ram:{file:'sysRamFile',go:'sysRamGo',note:'sysRamNote',row:'sysRamRow',bar:'sysRamBar',st:'sysRamSt'},
                  full:{file:'sysFullFile',go:'sysFullGo',note:'sysFullNote',row:'sysFullRow',bar:'sysFullBar',st:'sysFullSt'},
-                 clear:{row:'sysClrRow',bar:'sysClrBar',st:'sysClrSt'}};
-const sysPick={ram:null,full:null};
+                 clear:{row:'sysClrRow',bar:'sysClrBar',st:'sysClrSt'},
+                 ramboot:{file:'sysRamBootFile',go:'sysRamBootGo',note:'sysRamBootNote',row:'sysRamBootRow',bar:'sysRamBootBar',st:'sysRamBootSt'}};
+const sysPick={ram:null,full:null,ramboot:null};
 const SYS_PHASE={'ubi-scan':'扫描坏块','ubi-rebuild':'重建 UBI（整片擦写）',
                  'ubi-wipe':'清空 overlay（只擦用过的块）',
                  'ubi-clear':'清空 overlay（只擦用过的块）',
@@ -589,6 +611,16 @@ async function slotInfo(file){
  if(be(0)!==0x99999999)return null;
  return {foff:le(92),fsz:le(88),slot:le(84),roff:le(100),rsz:le(108),tot:le(104)};
 }
+/* RAM boot takes the raw .itb (FIT magic at offset 0, no ZTE container) because
+ * nothing is written to flash. Only the totalsize is read here; the device
+ * re-checks the whole FIT before it jumps. */
+async function fitInfo(file){
+ if(file.size<8)return null;
+ const b=new Uint8Array(await file.slice(0,8).arrayBuffer());
+ const be=o=>((b[o]<<24)|(b[o+1]<<16)|(b[o+2]<<8)|b[o+3])>>>0;
+ if(be(0)!==0xd00dfeed)return null;
+ return {tot:be(4)};
+}
 function sysProg(kind,pct,txt){
  const ids=SYS_CARDS[kind],row=$(ids.row),bar=$(ids.bar),st=$(ids.st);
  if(pct===0&&!/完成/.test(txt||''))$('win').hidden=true;   /* a new write replaces the old success banner */
@@ -600,10 +632,19 @@ async function sysCheck(kind){
  if(!f){sysPick[kind]=null;buttons();return;}
  const size=(f.size/1048576).toFixed(1)+' MiB';
  let info=null;try{info=await slotInfo(f);}catch(e){info=null;}
+ let fit=null;if(kind==='ram'||kind==='ramboot'){try{fit=await fitInfo(f);}catch(e){fit=null;}}
  let text='',bad=false;
  if(f.size>maxUpload){text=f.name+' · '+size+'，超过单包上限 '+mb(maxUpload)+' MiB';bad=true;}
- else if(kind==='ram'){
-  if(!info){text=f.name+' · '+size+'：不是带 480 B ZTE 头的槽镜像，这个入口只收内存系统镜像';bad=true;}
+ else if(kind==='ramboot'){
+  if(fit&&fit.tot===f.size){text=f.name+' · '+size+' → 裸 FIT（无 ZTE 头），只在内存里引导 '+mb(fit.tot)+'，不写 Flash、掉电回原系统';}
+  else if(fit){text=f.name+' · '+size+'：FIT 头写的总长是 '+mb(fit.tot)+'，与文件大小不一致（截断或尾部多了东西）';bad=true;}
+  else if(!info){text=f.name+' · '+size+'：既不是裸 FIT（.itb，FIT 魔数在开头），也不是带 480 B ZTE 头的槽镜像';bad=true;}
+  else if(info.rsz){text=f.name+' · '+size+'：这个包带 squashfs 根（'+(info.rsz/1048576).toFixed(1)+' MiB），不适合内存引导，请用「刷正式系统」';bad=true;}
+  else {text=f.name+' · '+size+' → 只在内存里引导 FIT（'+(info.fsz/1048576).toFixed(1)+' MiB），不写 Flash、掉电回原系统';}
+ }else if(kind==='ram'){
+  if(fit&&fit.tot===f.size){text=f.name+' · '+size+' → 裸 FIT，写槽时自动补 480 B ZTE 头 → 只写 '+slot+'，UBI 与 overlay 不动';}
+  else if(fit){text=f.name+' · '+size+'：FIT 头写的总长是 '+mb(fit.tot)+'，与文件大小不一致（截断或尾部多了东西）';bad=true;}
+  else if(!info){text=f.name+' · '+size+'：既不是裸 FIT（.itb，FIT 魔数在开头），也不是带 480 B ZTE 头的槽镜像';bad=true;}
   else if(info.rsz){text=f.name+' · '+size+'：这个包带 squashfs 根（'+(info.rsz/1048576).toFixed(1)+' MiB），会重写 UBI，请用下面的「刷正式系统」';bad=true;}
   else {text=f.name+' · '+size+' → 只写 '+slot+'（FIT '+(info.fsz/1048576).toFixed(1)+' MiB），UBI 与 overlay 不动';}
  }else{
@@ -677,9 +718,32 @@ async function runSys(kind){
   win('刷写成功：'+names+' 共 '+(bytes/1048576).toFixed(1)+' MiB 已写入并回读校验通过，请重启设备验证');
  }catch(e){sysProg(kind,null,e.message);log('系统刷写失败：'+e.message);}
  sending=false;buttons();refresh();}
+/* One-shot RAM boot: the device replies 202 then immediately hands control to
+ * U-Boot's do_bootm, so this connection (and the whole page) goes away. There
+ * is deliberately no completion poll -- a vanished page is the expected sign. */
+async function runRamBoot(){
+ const f=$('sysRamBootFile').files[0];
+ if(!f)return log('请先选择内存引导镜像');
+ if(sysPick.ramboot&&sysPick.ramboot.error)return log(sysPick.ramboot.error);
+ if(!isSG())return log('内存引导仅支持 SG350H');
+ if(!confirm('内存引导？\n\n'+f.name+'（'+(f.size/1048576).toFixed(1)+' MiB）\n\n'
+   +'· 不写 Flash、不改 bootcmd、不动 UBI\n'
+   +'· 校验通过后立即从内存跳进 Linux，本页将不再响应\n'
+   +'· 断电或重启自动回到已安装系统\n\n继续？'))return;
+ sending=true;buttons();sysProg('ramboot',0,'上传并校验中…');
+ try{
+  await uploadSlice('/api/ram-boot',f,loaded=>sysProg('ramboot',100*loaded/f.size,
+    '上传 '+((loaded/1048576).toFixed(1))+' / '+(f.size/1048576).toFixed(1)+' MiB'));
+  sysProg('ramboot',100,'已校验，正在从内存引导；页面即将断开');
+  log('内存引导已接受：设备正在跳进 initramfs，稍后 SSH 到 192.168.1.1 验证；掉电即回原系统');
+  win('内存引导已启动：本轮不写 Flash，重启或掉电回到原系统');
+ }catch(e){sysProg('ramboot',null,e.message);log('内存引导失败：'+e.message);}
+ sending=false;buttons();}
 $('sysRamFile').onchange=()=>sysCheck('ram');
+$('sysRamBootFile').onchange=()=>sysCheck('ramboot');
 $('sysFullFile').onchange=()=>sysCheck('full');
 $('sysRamGo').onclick=()=>runSys('ram');
+$('sysRamBootGo').onclick=runRamBoot;
 $('sysFullGo').onclick=()=>runSys('full');
 $('sysClrGo').onclick=runClear;$('rpick').onclick=()=>$('rfile').click();
 $('rfile').onchange=()=>{$('wbw').checked=false;$('wbwLine').hidden=true;detectWhole();};
@@ -1042,7 +1106,9 @@ const tgt=upgradeTarget();if(tgt.error)return log('写入地址无效：'+tgt.er
 if(tgt.addr!==UPG_START&&!confirm('高级模式：镜像将写到 '+hex(tgt.addr)+'，不是 bootcmd 当前加载的 0x4300000。\n窗口内坏块会自动跳过（紧凑写，与 nand_read_skip_bad 一致）。\n若勾选「升级后自动检查并补上」，升级完会把 bootcmd 指向 '+hex(tgt.addr)+'；不勾选则下次仍启动 0x4300000 的旧镜像。\n确认继续？'))return;
 sending=true;buttons();try{const v=await post(tgt.path,await f.arrayBuffer());log('镜像校验通过（sha256='+v.sha256+'，目标 '+(v.target||hex(tgt.addr))+'），正在写入并回读校验；写坏需 TTL + tftp 恢复，请留意 phase 进度');}catch(e){log('升级失败：'+e.message);}sending=false;buttons();refresh();};
 $('cancel').onclick=async()=>{try{$('board').value='';$('agree').checked=false;render(await post('/api/cancel'));}catch(e){log(e.message);}};
+$('dropReady').onclick=async()=>{try{render(await post('/api/cancel'));log('已放弃未确认任务，未擦写任何 Flash');}catch(e){log(e.message);}};
 $('boot').onclick=async()=>{if(!confirm('确认退出恢复模式，继续启动设备上已安装的系统？'))return;try{await post('/api/boot');log('已请求启动系统：本页将失去连接');}catch(e){log(e.message);}};
 $('reboot').onclick=async()=>{if(!confirm('确认重启？重启后须检查系统与 U-Boot，才算完成升级验证。'))return;try{await post('/api/reboot');log('已请求重启');}catch(e){log(e.message);}};
+$('devHead').onclick=()=>{const pre=$('device'),open=pre.hidden;pre.hidden=!open;$('devCaret').textContent=open?'▾':'▸';};
 let timer=null;function schedule(){clearTimeout(timer);const busy=sending||(state&&state.state==='writing');timer=setTimeout(()=>{if(!document.hidden)refresh();schedule();},busy?4000:1500);}
 showView(view);refresh();schedule();document.addEventListener('visibilitychange',()=>{if(!document.hidden)refresh();});

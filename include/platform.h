@@ -45,6 +45,12 @@ struct bw_platform {
      * so a line printed by the entry gate is visible on both the serial cable
      * and the self-test page. NULL on adapters without a log buffer. */
     void (*log)(const char *text);
+    /* One-shot RAM boot (SG350H vendor U-Boot only). Handed a validated
+     * ZTE-wrapped initramfs FIT already sitting in the upload buffer; the
+     * adapter locates do_bootm at runtime, restores the RX hook and jumps.
+     * It never returns on success. NULL on every platform/test adapter, which
+     * makes /api/ram-boot fail closed. */
+    int (*ram_boot)(void *context, void *fit, size_t fit_len);
 };
 BW_API int bw_serve(struct bw_platform *);
 int bw_vendor_attach(struct bw_platform *, int argc, char *const argv[]);

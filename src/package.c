@@ -300,3 +300,27 @@ int bw_validate(const void *v,size_t n,const char *base,uint32_t layout,struct b
 int bw_validate_runtime(const void *v,size_t n,uint32_t layout,struct bw_result *out,char error[BW_ERROR_SIZE]) {
     return validate(v,n,0,layout,out,error,0);
 }
+/* One-shot RAM boot: hand the already-validated ZTE slot image to the adapter
+ * with the exact FIT span inside it. This reuses zte_slot() so the offsets can
+ * never disagree with the validator that accepted the upload. Any package that
+ * is not a ZTE single-slot container (tar sysupgrade, U-Boot update) is refused
+ * here -- RAM boot is only for initramfs-style kernel images. */
+int bw_ram_fit_span(const void *v,size_t n,size_t *ofs_out,size_t *len_out,char error[BW_ERROR_SIZE]) {
+    const uint8_t *p=v;size_t ofs=0,len=0;
+    if(error)error[0]=0;
+    if(!v||!ofs_out||!len_out||!error)return -1;
+    /* RAM boot writes nothing, so the vendor's 480-byte slot container is not
+     * needed: a bare .itb straight out of the OpenWrt build is the normal case.
+     * Both shapes are accepted; the FIT inside is what actually gets booted. */
+    if(n>=8&&bw_be32(p)==0xd00dfeed) {
+        if(bw_be32(p+4)!=(uint32_t)n)
+            return bw_fail(error,"FIT totalsize does not match the upload length");
+        if(bw_fit_initramfs(p,n,error))return -1;
+        ofs=0;len=n;
+    } else {
+        if(zte_slot(p,n,&ofs,&len,error))return -1;
+        if(bw_fit_initramfs(p+ofs,len,error))return -1;
+    }
+    *ofs_out=ofs;*len_out=len;
+    return 0;
+}

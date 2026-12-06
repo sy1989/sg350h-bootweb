@@ -78,10 +78,12 @@ def uimage(payload=None, **overrides):
 
 
 def fit(payload=None, *, image="kernel-1", config="conf-1", kernel=None,
-        empty_data=False, drop_config=False, dtb=None):
+        empty_data=False, drop_config=False, dtb=None, initrd=None):
     """Minimal FIT (.itb): one inline kernel image plus the configuration that
     selects it, mirroring `kernel-bin | gzip | fit gzip <dtb>` for the
-    container gate (hashes/signatures intentionally absent)."""
+    container gate (hashes/signatures intentionally absent). Passing `initrd`
+    adds an inline ramdisk and selects it, which is what a RAM-boot image
+    needs: the kernel has to carry its own root."""
     data = (gzip.compress(b"synthetic arm64 kernel" * 128, mtime=0)
             if payload is None else payload)
     strings = bytearray()
@@ -106,10 +108,14 @@ def fit(payload=None, *, image="kernel-1", config="conf-1", kernel=None,
         "arch": b"arm64\0",
         "compression": b"gzip\0",
         "load": struct.pack(">I", 0x80200000),
-        "entry": struct.pack(">I", 0x80200000)})] + ([node("fdt-1", {
+        "entry": struct.pack(">I", 0x80200000)})] + ([node("initrd-1", {
+            "data": initrd, "type": b"ramdisk\0", "os": b"linux\0",
+            "arch": b"arm64\0"})] if initrd is not None else []) + ([node("fdt-1", {
             "data": dtb, "type": b"flat_dt\0", "arch": b"arm64\0",
             "compression": b"none\0"})] if dtb else []))
     selected = {"kernel": (kernel or image).encode() + b"\0"}
+    if initrd is not None:
+        selected["ramdisk"] = b"initrd-1\0"
     if dtb:
         selected["fdt"] = b"fdt-1\0"
     configs = node("configurations", {"default": (config + "\0").encode()},

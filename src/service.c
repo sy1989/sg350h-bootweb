@@ -19,6 +19,11 @@ struct server {
      * bw_self_upgrade() reports progress through serve_one(), which must not
      * recurse into an open connection. */
     uint32_t upgrade_pending, upgrade_len, upgrade_target;
+    /* One-shot RAM boot: fit = task.buffer + offset, executed after the 202
+     * reply so do_bootm (which never returns) is not inside an open socket. */
+    uint32_t ram_boot_pending;
+    void *ram_fit;
+    size_t ram_fit_len;
     /* The single boot window (`bootm 0x93000000` without `serve`): seen means
      * the service has been armed, either by GET /recover or by the Reset hold
      * the platform reports through p->key_entry. Until then only /recover is
@@ -872,6 +877,15 @@ static int receive_task(struct server *s,int fd,uint64_t length) {
 static int prefix(const char *path,const char *pre) {
     size_t i;for(i=0;pre[i];i++)if(path[i]!=pre[i])return 0;return 1;
 }
+/* READY means the upload passed validation but nothing was written. It must
+ * not hold the single upload buffer hostage when the operator walks away
+ * without pressing confirm: a later, valid write request simply discards it.
+ * Receiving/queued/writing jobs are never discarded -- those are in flight. */
+static void discard_unconfirmed(struct server *s) {
+    if(s->task.state!=BW_READY)return;
+    if(bw_task_cancel(&s->task,s->task.token))return;
+    if(s->p->log)s->p->log("[bootweb] discarded unconfirmed task\r\n");
+}
 static void serve_one(struct server *s,int fast) {
     char header[4096],error[BW_ERROR_SIZE],body[96];struct bw_request r;size_t n=0;int fd=s->p->accept(s->p->context);
     uint64_t deadline=s->p->milliseconds(s->p->context)+(fast?100u:5000u);
@@ -963,6 +977,7 @@ static void serve_one(struct server *s,int fast) {
             if(bw_string(mbuf,"padbad"))mode=BW_RESTORE_PADBAD;
             else if(bw_string(mbuf,"oob"))mode=BW_RESTORE_OOB;
             else {reject(s,fd,"whole-flash mode must be padbad or oob");goto close;}
+            discard_unconfirmed(s);
             if(s->task.state==BW_RECEIVING||s->task.state==BW_QUEUED||
                s->task.state==BW_WRITING) {
                 reject(s,fd,"another task exists; explicit cancel required");goto close;}
@@ -1031,6 +1046,7 @@ static void serve_one(struct server *s,int fast) {
             if(!parts) {reject(s,fd,"raw partition restore requires an SG350H layout");goto close;}
             for(j=0;j<count;j++)if(bw_string(pname,parts[j].name))break;
             if(j==count) {reject(s,fd,"unknown partition name");goto close;}
+            discard_unconfirmed(s);
             if(s->task.state==BW_RECEIVING||s->task.state==BW_QUEUED||
                s->task.state==BW_WRITING) {
                 reject(s,fd,"another task exists; explicit cancel required");goto close;}
@@ -1055,6 +1071,9 @@ static void serve_one(struct server *s,int fast) {
              state(s,fd,s->task.state==BW_READY?200:409);}
             goto close;
         }
+        /* Plain /api/upload has no target-override branch, so discard the
+         * stale READY task here too before arming the upload buffer. */
+        discard_unconfirmed(s);
         if(!bw_string(r.path,"/api/upload")) {
             /* Cross-target upload for the SG350H: the same image serves a unit
              * on the vendor firmware and one on ZWRT, so the page can pick
@@ -1074,6 +1093,7 @@ static void serve_one(struct server *s,int fast) {
             }
             if(s->task.layout!=BW_LAYOUT_SG350H&&s->task.layout!=BW_LAYOUT_SG350H_STOCK) {
                 reject(s,fd,"target override requires the SG350H layout");goto close;}
+            discard_unconfirmed(s);
             if(s->task.state==BW_RECEIVING||s->task.state==BW_QUEUED||
                s->task.state==BW_WRITING) {
                 reject(s,fd,"another task exists; explicit cancel required");goto close;}
@@ -1106,6 +1126,7 @@ static void serve_one(struct server *s,int fast) {
         if((s->writer.capabilities&(BW_REQUIRED|BW_CAP_ENV_REPAIR))!=
            (BW_REQUIRED|BW_CAP_ENV_REPAIR)) {
             reject(s,fd,"bootcmd editing gate is locked");goto close;}
+        discard_unconfirmed(s);
         if(s->task.state!=BW_IDLE&&s->task.state!=BW_SUCCESS&&s->task.state!=BW_FAILED) {
             reject(s,fd,"another task exists; explicit cancel required");goto close;}
         if(r.length>BW_ENV_VALUE_MAX) {reject(s,fd,"bootcmd is longer than 1024 bytes");goto close;}
@@ -1140,6 +1161,7 @@ static void serve_one(struct server *s,int fast) {
         if((s->writer.capabilities&(BW_REQUIRED|BW_CAP_ENV_REPAIR))!=
            (BW_REQUIRED|BW_CAP_ENV_REPAIR)) {
             reject(s,fd,"env editing gate is locked");goto close;}
+        discard_unconfirmed(s);
         if(s->task.state!=BW_IDLE&&s->task.state!=BW_SUCCESS&&s->task.state!=BW_FAILED) {
             reject(s,fd,"another task exists; explicit cancel required");goto close;}
         if(r.length>65536u) {reject(s,fd,"env text is longer than 64 KiB");goto close;}
@@ -1169,6 +1191,7 @@ static void serve_one(struct server *s,int fast) {
             reject(s,fd,"UBI reset targets the SG350H concat halves");goto close;}
         if((s->writer.capabilities&BW_REQUIRED)!=BW_REQUIRED) {
             reject(s,fd,"write gate is locked");goto close;}
+        discard_unconfirmed(s);
         if(s->task.state==BW_RECEIVING||s->task.state==BW_QUEUED||
            s->task.state==BW_WRITING) {
             reject(s,fd,"another task exists; explicit cancel required");goto close;}
@@ -1225,6 +1248,7 @@ static void serve_one(struct server *s,int fast) {
             {uint64_t up=((uint64_t)target+BW_ERASE_SIZE-1)/BW_ERASE_SIZE*BW_ERASE_SIZE;
              target=up>0xffffffffu?0xffffffffu:(uint32_t)up;}
         }
+        discard_unconfirmed(s);
         if(s->task.state==BW_RECEIVING||s->task.state==BW_VALIDATING||
            s->task.state==BW_READY||s->task.state==BW_QUEUED||s->task.state==BW_WRITING) {
             reject(s,fd,"another task exists; explicit cancel required");goto close;}
@@ -1254,6 +1278,50 @@ static void serve_one(struct server *s,int fast) {
           }
           hex[k]=0;append(&o,hex);}
          append(&o,"\",\"note\":\"镜像校验通过，正在写入目标地址并回读校验；失败请用 TTL + tftp 恢复。进度见 /api/state 的 phase。\"}");
+         reply(s,fd,202,"application/json; charset=utf-8",o.data,o.n);}
+    } else if(bw_string(r.path,"/api/ram-boot")) {
+        /* One-shot RAM boot: upload a ZTE-wrapped initramfs FIT, validate it
+         * with the SAME validator an upload/confirm uses, then hand the FIT
+         * span to the adapter's do_bootm after the 202 reply. No flash write,
+         * no env change; a power cycle returns to the installed system. The
+         * adapter is NULL on every test/host build, so this fails closed. */
+        size_t fit_ofs=0,fit_len=0,at=0;char sha[65];
+        struct bw_result vr;char v_err[BW_ERROR_SIZE];
+        if(!s->p->ram_boot||(s->task.layout!=BW_LAYOUT_SG350H&&
+           s->task.layout!=BW_LAYOUT_SG350H_STOCK)) {
+            reject(s,fd,"RAM boot is unavailable on this adapter/layout");goto close;}
+        discard_unconfirmed(s);
+        if(s->task.state==BW_RECEIVING||s->task.state==BW_VALIDATING||
+           s->task.state==BW_READY||s->task.state==BW_QUEUED||s->task.state==BW_WRITING) {
+            reject(s,fd,"another task exists; explicit cancel required");goto close;}
+        if(r.length<512||r.length>BW_MAX_UPLOAD) {
+            reject(s,fd,"RAM boot image length invalid");goto close;}
+        at=0;{uint64_t deadline=s->p->milliseconds(s->p->context)+300000u;
+        while(at<(size_t)r.length) {
+            size_t want=(size_t)r.length-at;int z;if(want>65536)want=65536;
+            if(s->p->milliseconds(s->p->context)>=deadline)goto close;
+            z=s->p->recv(s->p->context,fd,s->task.buffer+at,want,30000);
+            if(z<=0||(size_t)z>want)goto close;
+            at+=(size_t)z;s->p->poll(s->p->context);
+        }}
+        if(bw_validate_runtime(s->task.buffer,(size_t)r.length,s->task.layout,&vr,v_err)) {
+            /* A bare .itb straight from the build has no ZTE slot container --
+             * and RAM boot needs none, since nothing reaches flash. Only the
+             * FIT itself has to be a bootable initramfs, which bw_ram_fit_span
+             * proves below. A wrapped image still goes through the flash
+             * validator, where the single-slot/rootfs semantics matter. */
+            if(!((size_t)r.length>=8&&bw_be32(s->task.buffer)==0xd00dfeed)) {
+                reject(s,fd,v_err);goto close;}
+        } else if(vr.kind!=BW_SYSTEM||vr.root_generated||vr.count!=1) {
+            reject(s,fd,"RAM boot needs a single-slot initramfs image (no rootfs)");goto close;}
+        if(bw_ram_fit_span(s->task.buffer,(size_t)r.length,&fit_ofs,&fit_len,v_err)) {
+            reject(s,fd,v_err);goto close;}
+        bw_sha256(s->task.buffer+fit_ofs,fit_len,sha);
+        s->ram_fit=s->task.buffer+fit_ofs;s->ram_fit_len=fit_len;s->ram_boot_pending=1;
+        s->phase="ram-boot";s->done=0;s->total=(uint32_t)fit_len;
+        {struct output o;bw_zero(&o,sizeof(o));
+         append(&o,"{\"ram_boot\":\"accepted\",\"sha256\":\"");append(&o,sha);
+         append(&o,"\",\"note\":\"镜像校验通过，正在从内存引导；本轮不写 Flash，掉电或重启回到已安装系统。\"}");
          reply(s,fd,202,"application/json; charset=utf-8",o.data,o.n);}
     } else if(bw_string(r.path,"/api/cancel")&&r.length==0) {
         if(bw_task_cancel(&s->task,r.token))reject(s,fd,s->task.error);else state(s,fd,200);
@@ -1406,6 +1474,18 @@ int bw_serve(struct bw_platform *p) {
             }
         }
         if(s.task.state==BW_QUEUED)bw_task_run(&s.task,&s.writer,p->scratch,p->scratch_capacity);
+        /* One-shot RAM boot runs last: do_bootm never returns on success. Drop
+         * the poll callback while still in this frame so no U-Boot/LWIP hook
+         * is left pointing at a dead stack after the jump. */
+        if(s.ram_boot_pending) {
+            s.ram_boot_pending=0;
+            bw_set_poll(0,0);
+            /* do_bootm never returns once it has jumped. Any return means the
+             * adapter refused or the jump failed: fall back to bootcmd. */
+            s.phase="ram-boot-failed";
+            if(p->ram_boot)p->ram_boot(p->context,s.ram_fit,s.ram_fit_len);
+            break;
+        }
         /* Hand-back points, both deliberately AFTER any queued task has run:
          * never abandon an erase/write that the operator already confirmed. */
         if(s.boot_requested) {s.phase="boot";break;}

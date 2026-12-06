@@ -3,21 +3,31 @@
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>设备恢复</title>
 <link rel="stylesheet" href="app.css">
-<div class="top"><h1 id="title">设备轻量恢复</h1><button id="theme" type="button" title="切换亮色/暗色">亮色</button></div>
-<section id="notice" class="warning" role="alert" hidden></section>
-<section id="win" class="win" role="status" hidden></section>
 <div class="shell" id="shell">
 <aside id="side">
-<div id="sideTable">
+<div class="brand"><span class="brand-mark" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="7" y="7" width="10" height="10" rx="2"/><path d="M9 2v3M15 2v3M9 19v3M15 19v3M2 9h3M2 15h3M19 9h3M19 15h3"/></svg></span><div class="brand-text"><h1 id="title">设备轻量恢复</h1><small>U-Boot WebUI</small></div><button id="theme" type="button" title="切换亮色/暗色">亮色</button></div>
+<div class="side-scroll">
+<div class="nav-group"><div class="nav-label">启动布局</div><div id="sideTable">
 <label for="ptable">NAND 布局（决定下方分区与校验目标）
 <select id="ptable"><option value="">跟随设备当前布局</option></select></label>
 <p id="pnote" class="hint"></p>
+</div></div>
+<div class="nav-group"><div class="nav-label">恢复功能</div><nav class="vnav" aria-label="恢复功能"><button id="vSys" type="button">系统刷写</button><button id="vWhole" type="button">整片写</button></nav></div>
+<div class="nav-group"><div class="nav-label">高级功能</div><nav class="vnav" aria-label="高级功能"><button id="vParts" type="button" class="on">分区刷写</button><button id="vRam" type="button">内存引导</button><button id="vTools" type="button">bootweb 与 env</button></nav></div>
+<div class="nav-group"><div class="nav-label">系统</div><nav class="vnav" aria-label="系统"><button id="vDiag" type="button">自检</button></nav></div>
+<div class="nav-group"><div class="nav-label">分区列表</div><nav id="pnav" aria-label="分区列表"></nav></div>
 </div>
-<nav id="vnav" aria-label="页面切换"><button id="vWhole" type="button">整片写</button><button id="vParts" type="button" class="on">分区刷写</button><button id="vSys" type="button">系统刷写</button><button id="vTools" type="button">bootweb 与 env</button><button id="vDiag" type="button">自检</button></nav>
-<nav id="pnav" aria-label="分区列表"></nav>
+<div class="side-actions" aria-label="设备操作">
+<button id="boot" disabled>启动已安装系统</button>
+<button id="reboot" disabled>重启</button>
+</div>
 </aside>
-<main>
-<section><h2>设备信息</h2><pre id="device">正在连接…</pre>
+<main class="content">
+<section id="notice" class="warning" role="alert" hidden></section>
+<section id="win" class="win" role="status" hidden></section>
+<section id="readyWarn" class="warning" role="status" hidden>有一个已上传并通过校验、但尚未确认写入的任务。它不会擦写 Flash，也不会占住设备：直接开始其他写入会自动放弃它，或点「放弃未确认任务」立即清除。<button id="dropReady" type="button">放弃未确认任务</button></section>
+<section id="devSec"><h2 id="devHead" title="点标题展开/收起完整信息">设备信息 <small id="devBrief">正在连接…</small><span id="devCaret">▸</span></h2>
+<pre id="device" hidden>正在连接…</pre>
 <small>本页地址 <code id="here">…</code> · 设备恢复地址 <code id="addr">…</code> · 电脑请设为同网段静态地址（如 <code id="pcip">…</code>/24），链路自动协商（100M/1G/2.5G）</small></section>
 <section id="restoreSel" class="hidden"><h2>分区刷写 <label class="adv" id="advBox" title="ZWRT 表下显示全部分区卡片"><input id="advMode" type="checkbox">高级模式</label></h2>
 <p id="cardHint" class="hint">每分区一张卡片：选镜像 → 选模式 → 刷写；带锁分区先点卡片解锁。BTL（0x0–0x20000）与 U-Boot 代码（0x20000–0x180000）始终拒绝。</p>
@@ -34,12 +44,12 @@ env 不在分区刷写里：改 bootcmd、整块备份/刷写 env 在「bootweb 
 <section id="viewSys" class="hidden"><h2>系统刷写</h2>
 <p class="hint">两种包（临时内存系统 / 正式系统）加一个不换固件的操作（清空配置）；都不碰 U-Boot 区。有文件的卡片先完整上传、校验，再单独确认；确认前不擦除任何一块。</p>
 <div class="pc" id="sysRamCard"><div class="ph"><b>刷临时内存系统</b><span class="sz">不动 UBI · 只写启动槽</span></div>
-<div class="pd" id="sysRamDesc">只写启动槽：ZWRT 表写 kernel1，原厂表写 kernel0（<code>BootImageNum=0</code> 时 zxboot 先起 kernel0）。UBI、overlay、配置一个字节都不动。</div>
-<div class="row"><input id="sysRamFile" type="file" accept=".bin,.img" aria-label="临时内存系统镜像"><button id="sysRamGo" type="button" disabled>上传并刷入</button></div>
-<div class="row"><span id="sysRamNote" class="hint">镜像 = 带 480 B ZTE 头的 FIT（如 <code>sg350h-initramfs-zteheader.bin</code>，约 19.7 MiB，槽是 32 MiB）。刷完重启进内存系统，在那里用 sysupgrade 装正式系统；UBI 由那个 sysupgrade 建。</span></div>
+<div class="pd" id="sysRamDesc">只写启动槽：ZWRT 表写 kernel1，原厂表写 kernel0（<code>BootImageNum=0</code> 时 zxboot 先起 kernel0）。UBI、overlay、配置一个字节都不动。收<b>带 480 B ZTE 头的槽镜像</b>，也收 OpenWrt 直接产出的<b>裸 <code>.itb</code></b>——裸 FIT 会在写入前自动补上槽头（zxboot 读槽要先校验头的 magic 与 FIT CRC，并只从 <code>+0x1e0</code> 取 FIT）。</div>
+<div class="row"><input id="sysRamFile" type="file" accept=".itb,.bin,.img" aria-label="临时内存系统镜像"><button id="sysRamGo" type="button" disabled>上传并刷入</button></div>
+<div class="row"><span id="sysRamNote" class="hint">镜像 = 带 480 B ZTE 头的 FIT（如 <code>sg350h-initramfs-zteheader.bin</code>，约 19.7 MiB）或裸 <code>.itb</code>（如 <code>immortalwrt-…-initramfs.itb</code>），槽是 32 MiB。刷完重启进内存系统，在那里用 sysupgrade 装正式系统；UBI 由那个 sysupgrade 建。</span></div>
 <div class="prow" id="sysRamRow" hidden><progress id="sysRamBar" class="pbar" max="100" value="0"></progress><span id="sysRamSt" class="hint"></span></div></div>
 <div class="pc" id="sysFullCard"><div class="ph"><b>刷正式系统</b><span class="sz">按 UBI 状态重建或复用</span></div>
-<div class="pd" id="sysFullDesc">吃原厂 <code>immortalwrt-…-squashfs-sysupgrade.bin</code>（1.4 起 tar：kernel + 独立 root squashfs，<b>rootfs 只在 UBI 里</b>），也收带 ZTE 头的单槽包。<b>rootsz=0 的无 UBI 单槽包（initramfs / 过渡固件）只写 kernel1，UBI 一个字节不动。</b> 有 UBI 的包一律按 ZWRT 布局写（ubi0 + kernel1），旧 <code>rootfs_data</code> 一律丢弃（它属于另一个版本，留着会盖住新固件的同名文件）。<b>默认勾选「强制擦除重建」</b>：卷表、rootfs、rootfs_data 由同一套代码整片重建（211 MiB）；未勾选时只有卷表与本工具布局<b>完全一致</b>（static rootfs + dynamic rootfs_data、两份 layout、image_seq 一致）才只重写 rootfs，不一致会自动改为整片重建——避免复用 <code>ubimkvol</code> 建的 dynamic 卷表导致内核拒绝 attach。写完按内核视角回读自检，最后才写 kernel1。要保留配置请在原系统里用 <code>sysupgrade</code>。</div>
+<div class="pd" id="sysFullDesc">支持原厂 <code>immortalwrt-…-squashfs-sysupgrade.bin</code>（tar：kernel + 独立 root squashfs）和带 ZTE 头的单槽包。<b><code>rootsz=0</code> 的无 UBI 包只写启动槽，UBI 不动</b>；有 UBI 的包按 ZWRT 布局写 <code>ubi0 + kernel1</code>，丢弃旧 <code>rootfs_data</code>。默认整片重建卷表与 rootfs（211 MiB）；未勾选时仅在卷表与本工具完全一致时只换 rootfs，不一致自动整片重建。回读自检后最后写启动槽。保留配置请在原系统用 <code>sysupgrade</code>。</div>
 <div class="row"><input id="sysFullFile" type="file" accept=".bin,.tar" aria-label="正式系统更新包"><button id="sysFullGo" type="button" disabled>上传并刷入</button></div>
 <label class="chk" id="sysForceLine"><input id="sysForce" type="checkbox" checked>强制擦除重建 UBI（默认勾选：带 root 的 sysupgrade 包整片重建 ubi0；单槽 initramfs 包只写 kernel1，不会碰 UBI）</label>
 <p id="sysForceNote" class="pd hint">默认勾选：整片重建 <code>ubi0</code>（卷表 + rootfs + rootfs_data 一致生成，擦 1688 块 / 211 MiB）。未勾选时会先核对卷表类型与 VID 头是否兼容，不兼容自动改为整片重建；无 UBI 的单槽包只写 kernel1，UBI 不动。</p>
@@ -50,6 +60,14 @@ env 不在分区刷写里：改 bootcmd、整块备份/刷写 env 在「bootweb 
 <div class="row"><button id="sysClrGo" type="button" disabled>清空 overlay</button><span id="sysClrNote" class="hint"></span></div>
 <div class="prow" id="sysClrRow" hidden><progress id="sysClrBar" class="pbar" max="100" value="0"></progress><span id="sysClrSt" class="hint"></span></div></div>
 <small>页头左侧的「NAND 布局」决定用哪张表校验和写到哪个槽；两张表指同一片 Flash，选错只影响校验口径与槽位。第一次装 ZWRT 建议走左边那条：先把内存系统写进槽，重启后由它建 UBI 并写正式系统。</small></section>
+<section id="viewRam" class="hidden"><h2>内存引导</h2>
+<p class="hint">把 initramfs 放进内存直接引导：不写 Flash、不改 bootcmd、不动 UBI。断电或重启就回到已安装系统，适合临时诊断。校验通过后立即跳转，页面会断开；引导失败会退回启动命令，原因请用串口查看。</p>
+<div class="pc" id="sysRamBootCard"><div class="ph"><b>引导内存系统</b><span class="sz">只写 RAM · 掉电回原系统</span></div>
+<div class="pd" id="sysRamBootDesc">直接收 <code>immortalwrt-…-initramfs.itb</code> 这种<b>裸 FIT</b>（FIT 魔数在文件开头，不需要 480 B ZTE 头）；带 ZTE 头的同款也认。<b>不写 Flash、不改 bootcmd</b>，把镜像放进内存直接跳进 Linux。本轮进去做什么都行，<b>断电或重启自动回到已安装系统</b>。校验通过后立即引导，页面将不再响应；引导失败会退回启动命令，请用串口查看原因。</div>
+<div class="row"><input id="sysRamBootFile" type="file" accept=".itb,.bin,.img" aria-label="内存引导镜像"><button id="sysRamBootGo" type="button" disabled>上传并引导</button></div>
+<div class="row"><span id="sysRamBootNote" class="hint">给诊断用：想永久安装请到「恢复功能 → 系统刷写 → 刷临时内存系统」写进启动槽——那条路要带 ZTE 头的槽镜像，因为写 Flash 需要槽头。</span></div>
+<div class="prow" id="sysRamBootRow" hidden><progress id="sysRamBootBar" class="pbar" max="100" value="0"></progress><span id="sysRamBootSt" class="hint"></span></div></div>
+<small>引导入口靠运行时扫描 U-Boot 命令表定位（校验 <code>name=bootm</code> 与 usage 字符串，任一不符就拒绝），不硬编码函数地址。全程不写 Flash，失败断电重启即可。</small></section>
 <section id="viewWhole" class="hidden"><h2>整片写</h2>
 <p class="hint">文件偏移即 Flash 偏移，按原厂 DTB 表切片。默认跳过整个 boot 分区，放开写的构建可勾选。</p>
 <div class="row"><button id="rpick" type="button">选择整片备份文件…</button><input id="rfile" type="file" hidden aria-label="整片备份镜像"><span id="rname" class="hint">未选择文件</span></div>
@@ -109,8 +127,7 @@ env 不在分区刷写里：改 bootcmd、整块备份/刷写 env 在「bootweb 
 <label><input id="agree" type="checkbox">我已阅读校验结果，确认本次更新，并已准备串口救援。</label>
 <button id="confirm" class="danger" disabled>确认写入</button></div></section>
 <section id="logSec"><pre id="logs" aria-live="polite" hidden></pre>
-<small>浏览器断连不会自动重试刷写。重新打开本页只查询现有任务；写入后仍需重启验证。</small><br>
-<button id="boot" disabled>启动已安装系统</button><button id="reboot" disabled>重启</button></section>
+<small>浏览器断连不会自动重试刷写。重新打开本页只查询现有任务；写入后仍需重启验证。启动系统 / 重启在左侧栏底部。</small></section>
 </main>
 </div>
 <script src="core.js"></script>
