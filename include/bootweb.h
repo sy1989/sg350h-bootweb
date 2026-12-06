@@ -526,16 +526,6 @@ BW_API int bw_env_replace_block(const struct bw_port *, uint32_t offset, uint32_
                                 void *work, size_t work_bytes,
                                 char error[BW_ERROR_SIZE]);
 
-/* Rebuild the ZWRT UBI device: erase ubiconcat0 and ubiconcat1 and write a
- * fresh empty UBI (EC headers on every good PEB, one layout volume at the head
- * of the concat range). The rootfs lives in kernel1 on ZWRT, so this clears
- * the overlay/volume state without touching the bootable image -- it is the
- * "reset" the vendor performs with ubiformat + ubimkvol rootfs_data.
- * Requires a port with erase/write_page; work >= 128 KiB; skipped receives the
- * number of bad PEBs left alone. */
-BW_API int bw_ubi_reset(const struct bw_port *, uint32_t *skipped,
-                        void *work, size_t work_bytes, char error[BW_ERROR_SIZE]);
-
 /* One upload and task per bootweb instance; the caller serializes HTTP events.
  * The frozen upload buffer remains owned by the task through success/failure.
  * token is supplied by the transport (at least 128 random bits in the HTTP port).

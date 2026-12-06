@@ -319,7 +319,7 @@ typedef void (*bw_do_reset_fn)(void *cmdtp, int flag, int argc,
  * and both halves already sit inside the window above. */
 #define BW_ROOT_START  0u
 #define BW_ROOT_END    0u
-/* The env block itself, spelled out so bw_env_set() and the UBI rebuild are
+/* The env block itself, spelled out so bw_env_set() and the overlay clear are
  * bounded even if the coarse window above is ever narrowed again. */
 #define BW_ENV_START   BW_ENV_SG350H_OFFSET
 #define BW_ENV_END     (BW_ENV_SG350H_OFFSET + BW_ENV_SG350H_SIZE)

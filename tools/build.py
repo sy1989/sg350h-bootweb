@@ -224,7 +224,7 @@ def main():
             open_text = ("the U-Boot code region 0x0..0x180000 stays closed (the default "
                          "policy; use --allow-uboot-write code|all for an opt-in build)")
         print("Built C core. Device build: single-partition restore, the bootcmd editor, the "
-              "UBI rebuild and the whole-system install are live above 0x%06x; "
+              "overlay clear and the whole-system install are live above 0x%06x; "
               % (0 if uboot_mode == 2 else 0x20000 if uboot_mode == 1 else 0x180000) +
               open_text + "; the bootweb window inside others is "
               "writable now; stage2/recovery stay locked. No device was contacted.")

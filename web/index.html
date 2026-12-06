@@ -32,7 +32,7 @@ env 不在分区刷写里：改 bootcmd、整块备份/刷写 env 在「bootweb 
 写 <code>others</code> 就是写 bootweb（分区内 +1 MiB 起 4 MiB）：选文件时检查这 4 MiB，空就提示会刷掉 bootweb。</small></details>
 </section>
 <section id="viewSys" class="hidden"><h2>系统刷写</h2>
-<p class="hint">两种包（临时内存系统 / 正式系统）加两个不换固件的操作（清空配置 / 重建 UBI）；都不碰 U-Boot 区。有文件的卡片先完整上传、校验，再单独确认；确认前不擦除任何一块。</p>
+<p class="hint">两种包（临时内存系统 / 正式系统）加一个不换固件的操作（清空配置）；都不碰 U-Boot 区。有文件的卡片先完整上传、校验，再单独确认；确认前不擦除任何一块。</p>
 <div class="pc" id="sysRamCard"><div class="ph"><b>刷临时内存系统</b><span class="sz">不动 UBI · 只写启动槽</span></div>
 <div class="pd" id="sysRamDesc">只写启动槽：ZWRT 表写 kernel1，原厂表写 kernel0（<code>BootImageNum=0</code> 时 zxboot 先起 kernel0）。UBI、overlay、配置一个字节都不动。</div>
 <div class="row"><input id="sysRamFile" type="file" accept=".bin,.img" aria-label="临时内存系统镜像"><button id="sysRamGo" type="button" disabled>上传并刷入</button></div>
@@ -49,7 +49,6 @@ env 不在分区刷写里：改 bootcmd、整块备份/刷写 env 在「bootweb 
 <div class="pd" id="sysClrDesc">丢掉 <code>rootfs_data</code> 卷里映射过的块：只擦这些 PEB，<b>rootfs、卷表、启动槽都不动</b>，等价原系统里的 <code>factoryreset</code>。配置、装过的软件包、<code>/etc</code> 改动全部回到默认，重启后由内核重建空 overlay。overlay 越大擦得越久，通常几十块、几秒。要换固件请用上面两张卡。</div>
 <div class="row"><button id="sysClrGo" type="button" disabled>清空 overlay</button><span id="sysClrNote" class="hint"></span></div>
 <div class="prow" id="sysClrRow" hidden><progress id="sysClrBar" class="pbar" max="100" value="0"></progress><span id="sysClrSt" class="hint"></span></div></div>
-<div id="ubiCard" class="pc hidden"><div class="ph"><b>重建 UBI（ubiconcat0 + ubiconcat1）</b><span id="ubiSz" class="sz"></span></div><div class="pd" id="ubiDesc">擦除后写入空 UBI（等价 ubiformat + 首启重建 rootfs_data）：overlay、配置、插件全部清空且不可恢复；kernel1 的系统不受影响。</div><div class="row"><button id="ubiReset" type="button">重建 UBI</button><span id="ubiNote" class="hint"></span></div></div>
 <small>页头左侧的「NAND 布局」决定用哪张表校验和写到哪个槽；两张表指同一片 Flash，选错只影响校验口径与槽位。第一次装 ZWRT 建议走左边那条：先把内存系统写进槽，重启后由它建 UBI 并写正式系统。</small></section>
 <section id="viewWhole" class="hidden"><h2>整片写</h2>
 <p class="hint">文件偏移即 Flash 偏移，按原厂 DTB 表切片。默认跳过整个 boot 分区，放开写的构建可勾选。</p>

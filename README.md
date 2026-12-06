@@ -146,8 +146,9 @@ Reset 键：gpio0 line0 = pinctrl pin14，mux 在 `0x10e20000[30:29]`（GPIO = 0
 
 1. **刷临时内存系统**——无 UBI 单槽包（`rootsz=0`，如 initramfs/过渡固件）：只写启动槽，ZWRT 写 `kernel1`，原厂写 `kernel0`，**UBI 一个字节不动**。适合保留现场做诊断。
 2. **刷正式系统**——有 UBI 的 squashfs-sysupgrade tar 或带根的单槽包：只有卷表与本工具布局一致才只重写 `rootfs` 并释放旧 overlay，否则自动整片重建 `ubi0`；「强制擦除重建」默认勾选；写完按内核视角回读自检，最后写启动槽。增量收缩（新 rootfs 比旧卷表小）时复用卷表，并把最后一块真数据 LEB 填充成整块——内核 `validate_vid_hdr` 要求 static 卷 `used_ebs-1` 之前的每个 LEB 都满块，否则报 `bad data_size` 拒 attach（2026-12-05 真机坐实的变砖根因，见「技术细节」）；卷表由 `ubimkvol` 建的 dynamic 卷或形状不兼容时自动降级为整片重建。
-3. **清空配置**——只释放映射过的 overlay 块，等价 factoryreset，不重建 UBI，不换固件。
-4. **重建 UBI**——把两个拼接半区格式化成空 UBI，连 `rootfs` 卷都没有，等价 `ubiformat`；重建后必须重启，首启的 `ubimkvol` 会新建 `rootfs_data`，此时系统是空的。
+3. **清空配置**——只释放映射过的 overlay 块，等价 factoryreset，不动 `rootfs` 卷，不换固件。
+
+> 没有「重建 UBI」功能：ZWRT sysupgrade 的 rootfs 就在 UBI 的 `rootfs` 卷里（`kernel1` 的 FIT 只有内核与 DTB，没有 ramdisk），把 ubi0 格式化成空 UBI 会连根文件系统一起擦掉，内核起来后无处挂载 `/`，只能回 bootweb 窗口重刷。要恢复出厂请用「清空配置」。
 
 诊断专用路由：`GET /api/audit` 按**真内核 attach 规则**审计当前 UBI（layout/卷表/image_seq/静态卷 data_size 形状），给出 `attach: ok` 或失败原因；`GET /api/dump/<偏移>/<长度>` 原始读 flash（≤0x8000，页对齐）。两者都只读，失败现场取证用。
 
@@ -183,7 +184,7 @@ Reset 键：gpio0 line0 = pinctrl pin14，mux 在 `0x10e20000[30:29]`（GPIO = 0
 - 只有 `boot` 默认灰显，点击卡片并确认危险提示后才在本页会话内解锁；解锁只放行这段里的非保护块（即 env），`0x0..0x180000` 仍由设备端拒绝；
 - 批量恢复只有「整片写」页一种（按原厂表升序、失败即停）；分区页按卡片逐张写，设备端没有批量事务。
 
-原厂表十五张卡片常显（原厂机就是靠逐个分区救回来的），没有高级模式；ZWRT 表默认只给 `kernel1` 一张卡，其余收在「分区刷写」标题右侧的「高级模式」里（`localStorage` 记住）。不带文件选择器的「重建 UBI」卡不在这一页——它写的是设备自己生成的空 UBI，属于整片系统操作，放在「系统刷写」页最后一张。
+原厂表十五张卡片常显（原厂机就是靠逐个分区救回来的），没有高级模式；ZWRT 表默认只给 `kernel1` 一张卡，其余收在「分区刷写」标题右侧的「高级模式」里（`localStorage` 记住）。
 
 ### 整片写（独立页）
 
@@ -395,7 +396,7 @@ python3 tools/patch_sg350h_dtb_reserve.py --reserve 4m
 # 4m: ubiconcat0 = 0x600000/0x1a00000, ubi size = 0xcf00000
 ```
 
-刷入 DTB 后必须重建 UBI（分区几何变了），再把镜像写到 kernel0 头部：
+刷入 DTB 后，`ubiconcat0` 的几何变了，需要按新分区表重新制作 UBI（这一步在 U-Boot / sysupgrade 侧完成，不是本页的功能），再把镜像写到 kernel0 头部：
 
 ```text
 nand erase 0x200000 <0x200000 或 0x400000>

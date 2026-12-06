@@ -305,11 +305,6 @@ const a=document.createElement('a');a.href='#pc-'+p.name;
 const [mi,mn]=mtdOf(id,p.name),k=document.createElement('b'),sn=document.createElement('span');
 k.textContent=mi<0?'':'mtd'+mi;sn.textContent=mi<0?mn:'（'+mn+'）';a.append(k,sn);
 if(lock)a.className='off';const t=document.createElement('i');t.textContent=(lock?'锁 · ':'')+(p.size/1048576)+' MiB';a.appendChild(t);nav.appendChild(a);}
-if(ubiAvail()){$('ubiCard').classList.remove('hidden');$('ubiSz').textContent=tableParts().filter(p=>p.name.startsWith('ubiconcat')).map(p=>(p.size/1048576).toFixed(1)+' MiB @ '+hex(p.offset)).join(' + ');
- $('ubiReset').textContent=ubiConvert()?'转为 ZWRT（重建 UBI）':'重建 UBI';
- $('ubiDesc').textContent=ubiConvert()?'把两个拼接半区格式化成空 UBI，等于转成 ZWRT 布局：原厂 kernel0（0x200000）与 usercfg/middleware/wlan/osgi0/osgi1/plugin_data 全部丢弃。kernel1 需事先刷成 ZWRT；bootcmd 保持 zxboot 也能进系统（kernel0 校验失败会自动切 kernel1），改成链式命令则保留本页入口。':'擦除后写入空 UBI（等价 ubiformat + 首启重建 rootfs_data）：overlay、配置、插件全部清空且不可恢复；kernel1 的系统不受影响。';
- $('ubiNote').textContent=ubiConvert()?'原厂表下这是不可逆的转布局操作（原厂数据需另行整片恢复）':'';
-}else $('ubiCard').classList.add('hidden');
 buttons();}
 /* Whole-flash restore now lives on its own page and is fixed to the VENDOR
  * table; it no longer ticks the per-partition cards. Those cards take their
@@ -329,24 +324,7 @@ if(r==='blank'){$('wsum').textContent=head+'bootweb 窗口（0x4300000–0x47000
  log('检查整片备份：bootweb 窗口无内容，写完会清掉 bootweb');}
 else $('wsum').textContent=head+'点「一键刷写整片」按原厂表顺序写回。';
 buttons();}
-/* The UBI rebuild is a card on the ZWRT page, not a separate block: ubi0 is
- * concat(ubiconcat0,ubiconcat1) and holds only the overlay, so it is one more
- * target next to kernel1 -- except it takes no image, it lays down a fresh
- * empty UBI. It stays on screen even when the device cannot run it, so the
- * reason (wrong layout / RAM build) is visible instead of the card vanishing. */
 const NO_WRITE='当前固件没有擦写回调（验证/未适配构建）';
-/* The card exists on BOTH SG350H tables. On ZWRT it rebuilds the overlay; on
- * the vendor table the same two halves are kernel0 + usercfg..plugin_data, so
- * the same erase is the one-step conversion to ZWRT. The server enforces the
- * split: /api/ubi-reset (ZWRT only) vs /api/ubi-reset/convert (vendor only),
- * and the convert route flips the live table on success -- the boot-time probe
- * reads 0x200000 for a UBI# header, which this very write creates, so waiting
- * for a reboot could never make the plain route legal. */
-/* Both SG350H tables describe the same flash and the concat halves sit at the
- * same offsets, so this card is always offered: the operator picks the table
- * on the left and owns the outcome. "stock" only changes the wording. */
-const ubiAvail=()=>isSG();
-const ubiConvert=()=>tableNow()==='stock';
 
 /* A whole-flash dump is a picture of the VENDOR 14-partition table (that is
  * what the factory tool dumps, and what the offsets in the file mean). On the
@@ -472,8 +450,6 @@ $('side').classList.toggle('hidden',!isSG());$('shell').classList.toggle('single
 $('bootcmdWrite').disabled=sending||!state||!state.can_env;
 $('envTextWrite').disabled=sending||!state||!state.can_env;
 const ef=$('envfile').files[0];$('envWrite').disabled=sending||!state||!state.can_env||!ef||ef.size!==ENV_SIZE;
-$('ubiReset').disabled=sending||!state||!state.can_ubi||!rIdle;
- $('ubiNote').textContent=!state?'':state.can_ubi?(state.ubi_skipped?'上次跳过 '+state.ubi_skipped+' 个坏块':''):NO_WRITE;
 for(const c of cards){const lock=c.el.classList.contains('locked');
  c.btn.disabled=sending||!rIdle||(!lock&&!c.file.files[0]);}}
 function render(v){const changed=!state||state.state!==v.state;state=v;token=v.token;if(v.upload_capacity)maxUpload=v.upload_capacity;document.title=model()+' 恢复';$('title').textContent=model()+' 轻量恢复';$('boardName').textContent=model();$('notice').textContent=v.notice;$('notice').hidden=!v.notice;
@@ -498,15 +474,7 @@ const line=(states[v.state]||v.state)+(v.error?'：'+v.error:'');
 if(v.result){$('summary').textContent='类型：'+v.result.kind+'\n包 SHA256：'+v.result.sha256+'\n'+v.result.writes.map(s=>s.name+'：'+s.length+' 字节 / 容量 '+s.capacity+' 字节\nSHA256 '+s.sha256).join('\n');}else $('summary').textContent='尚未取得通过校验的包';
 if(changed&&(v.state==='failed'||v.state==='cancelled'))log(line);
 if(v.phase&&v.phase!==lastPhase){lastPhase=v.phase;
- if(v.phase==='ubi-done'){log('UBI 重建完成'+(v.ubi_skipped?'，跳过 '+v.ubi_skipped+' 个坏块':'')+'：重启后 overlay 会重新创建');
-  win('UBI 重建成功'+(v.ubi_skipped?'：跳过 '+v.ubi_skipped+' 个坏块':'')+'，重启后 overlay 会重新创建');
-  if(ubiConverted){ubiConverted=false;
-   log('设备已切到 ZWRT 表（无需重启）。kernel0 已被擦除，bootcmd 保持 zxboot 不改也能进系统：');
-   log('zxboot 校验 kernel0 失败会打 "kernel0 is not valid, switch to kernel1" 并直接起 kernel1，不写 BootImageNum、不重启。');
-   log('代价只是下次开机不再自动进本页（zxboot 不会去 boot others 里的 bootweb）。想保留本页入口，再改成链式：');
-   log('nand read 0x93000000 0x4300000 0x80000; bootm 0x93000000; zxboot');}}
- else if(v.phase==='ubi-failed')log('UBI 重建失败：'+(v.error||'见状态'));
- else if(v.phase==='ubi-clear-done')log('overlay 已清空：释放 '+(v.ubi_cleared||0)+' 个块；重启后配置恢复默认');
+ if(v.phase==='ubi-clear-done')log('overlay 已清空：释放 '+(v.ubi_cleared||0)+' 个块；重启后配置恢复默认');
  else if(v.phase==='ubi-clear-failed')log('清空 overlay 失败：'+(v.error||'见状态'));
  else if(v.phase==='upgrade-done'){log('bootweb 已写入 0x4300000 并回读校验');
   if(autoFix&&bootcmdMissing())autoFixBootcmd();
@@ -528,7 +496,7 @@ if(/^upgrade/.test(v.phase)){
   const e=v.error||'未记录原因';
   $('upgNote').textContent=/good blocks/.test(e)?'好块不够：换一个更靠前的地址，或换更小的镜像（'+e+'）':'写入失败：'+e;}
  else $('upgNote').textContent='写入中 '+pctOf(v)+'%（请勿断电）';}
-if(/^ubi(-done|-failed)?$/.test(v.phase))$('ubiNote').textContent=v.phase==='ubi'?'重建中 '+pctOf(v)+'%（请勿断电）':v.phase==='ubi-done'?'重建完成':'重建失败';}
+}
 async function refresh(){if(polling)return;polling=true;try{const r=await fetch('/api/state',{cache:'no-store'});if(!r.ok)throw Error('HTTP '+r.status);render(await r.json());}catch(e){const writing=state&&state.state==='writing';$('notice').textContent=writing?'擦写进行中，连接暂时不可用（请勿断电，页面会自动重连）':'连接中断：'+e.message+'。不会自动重试写入';$('notice').hidden=false;$('upload').disabled=$('confirm').disabled=$('reboot').disabled=true;}finally{polling=false;}}
 /* Advanced upgrade target: 128 KiB aligned, whole image must fit inside the
  * 4 MiB bootweb window. The device repeats these checks; the page checks too
@@ -1068,13 +1036,6 @@ sending=true;buttons();
 try{await post('/api/bootcmd',t);log('bootcmd 已自动写入并回读校验');await loadBootcmd();}
 catch(e){log('自动写入失败：'+e.message);}
 sending=false;buttons();refresh();}
-let ubiConverted=false;
-$('ubiReset').onclick=async()=>{const conv=ubiConvert();
-if(!confirm(conv?'转为 ZWRT：擦除 ubiconcat0 与 ubiconcat1（211 MiB）并写入空 UBI。\n\n这会丢弃原厂 kernel0（0x200000）以及 usercfg / middleware / wlan / osgi0 / osgi1 / plugin_data，不可恢复。转回原厂需要整片写回原厂备份。\n\n前提：kernel1 已经刷成 ZWRT 系统。bootcmd 保持 zxboot 也能进系统（kernel0 校验失败会自动切 kernel1）；想保留本页入口再改链式命令。\n\n确认继续？':'重建 UBI：擦除 ubiconcat0 与 ubiconcat1 并写入空 UBI。\n\nZWRT 系统在 kernel1 不受影响；overlay、配置、插件全部丢失且不可恢复。\n\n确认继续？'))return;
-sending=true;buttons();ubiConverted=conv;
-try{await post(conv?'/api/ubi-reset/convert':'/api/ubi-reset');log(conv?'已开始转 ZWRT（共 211 MiB），进度见下方；完成前请勿断电':'已开始重建 UBI（共 211 MiB），进度见下方；完成前请勿断电');}
-catch(e){ubiConverted=false;log((conv?'转换':'重建')+'失败：'+e.message);}
-sending=false;buttons();refresh();};
 $('confirm').onclick=async()=>{if(!state||state.state!=='ready')return;const id=state.id,digest=state.result.sha256;const ok=confirm('确认写入 '+state.result.kind+'？\nSHA256 '+digest+'\n请勿断电。');if(!ok)return;$('confirm').disabled=true;try{render(await post('/api/confirm',id+'\n'+digest+'\n'));}catch(e){log(e.message);refresh();}};
 $('upgrade').onclick=async()=>{const f=$('upgfile').files[0];if(!f)return log('请先选择 bootweb 镜像（.img）');if(f.size>1024*1024+64)return log('镜像超过 1 MiB 上限');
 const tgt=upgradeTarget();if(tgt.error)return log('写入地址无效：'+tgt.error);

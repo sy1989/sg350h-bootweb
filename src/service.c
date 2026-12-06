@@ -28,12 +28,10 @@ struct server {
     /* How this instance was entered, for the serial log and /api/state:
      * 0 = explicit `serve` (no window), 1 = GET /recover, 2 = Reset hold. */
     uint32_t entry_source;
-    /* ZWRT reset: set by /api/ubi-reset (1 = format both concat halves,
-     * /api/ubi-reset/overlay = 2 = drop only the overlay), executed after the
-     * reply so progress can be polled. ubi_skipped (bad blocks skipped by the
-     * format) and ubi_cleared (PEBs the overlay clear handed back) survive for
-     * the page's completion log. */
-    uint32_t ubi_pending, ubi_skipped, ubi_cleared;
+    /* 清空配置: /api/ubi-reset/overlay sets ubi_pending, executed after the
+     * reply so progress can be polled. ubi_cleared (PEBs the overlay clear
+     * handed back) survives for the page's completion log. */
+    uint32_t ubi_pending, ubi_cleared;
     /* bootcmd probe result (SG350H): checked=0 means "not read yet/read
      * failed", so the page shows nothing instead of a false warning. */
     uint32_t bootcmd_checked, bootcmd_has_bootweb;
@@ -246,14 +244,11 @@ static void state(struct server *s,int fd,int code) {
     append(&o,",\"can_whole_write\":");
     append(&o,((s->task.layout==BW_LAYOUT_SG350H||s->task.layout==BW_LAYOUT_SG350H_STOCK)&&
                (s->writer.capabilities&BW_REQUIRED)==BW_REQUIRED)?"true":"false");
-    /* Both SG350H tables describe the same flash and the concat halves sit at
-     * identical offsets, so the card is offered on either layout; which table
-     * is live only changes the wording. */
+    /* Write gate for 清空配置 (overlay clear). */
     append(&o,",\"can_ubi\":");
     append(&o,((s->task.layout==BW_LAYOUT_SG350H||
                 s->task.layout==BW_LAYOUT_SG350H_STOCK)&&
                (s->writer.capabilities&BW_REQUIRED)==BW_REQUIRED)?"true":"false");
-    append(&o,",\"ubi_skipped\":");number(&o,s->ubi_skipped);
     /* "清空配置" reports how many PEBs the overlay actually used: 0 means the
      * volume was already empty and nothing was erased. */
     append(&o,",\"ubi_cleared\":");number(&o,s->ubi_cleared);
@@ -1164,26 +1159,12 @@ static void serve_one(struct server *s,int fast) {
             reject(s,fd,error);goto close;}
         bootcmd_probe(s);
         state(s,fd,200);
-    } else if((bw_string(r.path,"/api/ubi-reset")||
-               bw_string(r.path,"/api/ubi-reset/convert")||
-               bw_string(r.path,"/api/ubi-reset/overlay"))&&r.length==0) {
-        /* Format the two ZWRT concat halves (ubiconcat0 32 MiB @0x200000 +
-         * ubiconcat1 179 MiB @0x4C00000) as an empty UBI. Runs after the reply
-         * (progress via /api/state).
-         *
-         * No layout gate: both SG350H tables describe the SAME flash, and the
-         * two halves sit at identical offsets in each (stock kernel0 is
-         * ubiconcat0, stock usercfg..plugin_data is ubiconcat1). Whether the
-         * unit is currently vendor or ZWRT is a policy question, not a
-         * safety one -- the operator picks the table and owns the outcome.
-         * This is how you go vendor -> ZWRT in one step, and how you wipe a
-         * ZWRT overlay. The plain and /convert paths are kept as aliases so
-         * an older page still works; both do exactly the same erase.
-         *
-         * /overlay is the cheap one: it keeps the volume table, rootfs and
-         * kernel1 and only drops the rootfs_data LEBs that are mapped, which
-         * is what factoryreset costs the overlay (no 211 MiB rebuild). */
-        int overlay=bw_string(r.path,"/api/ubi-reset/overlay");
+    } else if(bw_string(r.path,"/api/ubi-reset/overlay")&&r.length==0) {
+        /* 清空配置 (factoryreset): keep the volume table, rootfs and kernel1,
+         * only drop the rootfs_data LEBs that are mapped. Runs after the reply
+         * (progress via /api/state). A full "重建 UBI" is deliberately NOT
+         * offered: the ZWRT sysupgrade rootfs lives in the UBI rootfs volume,
+         * so formatting both halves would leave the kernel with no rootfs. */
         if(s->task.layout!=BW_LAYOUT_SG350H&&s->task.layout!=BW_LAYOUT_SG350H_STOCK) {
             reject(s,fd,"UBI reset targets the SG350H concat halves");goto close;}
         if((s->writer.capabilities&BW_REQUIRED)!=BW_REQUIRED) {
@@ -1191,13 +1172,12 @@ static void serve_one(struct server *s,int fast) {
         if(s->task.state==BW_RECEIVING||s->task.state==BW_QUEUED||
            s->task.state==BW_WRITING) {
             reject(s,fd,"another task exists; explicit cancel required");goto close;}
-        s->ubi_pending=overlay?2u:1u;s->ubi_skipped=0;s->ubi_cleared=0;
-        s->phase=overlay?"ubi-clear":"ubi";s->done=0;
+        s->ubi_pending=1u;s->ubi_cleared=0;
+        s->phase="ubi-clear";s->done=0;
         s->total=(BW_SG350H_UBICONCAT0_SIZE+BW_SG350H_UBICONCAT1_SIZE)/BW_ERASE_SIZE;
         {struct output o;bw_zero(&o,sizeof(o));
-         append(&o,"{\"ubi\":\"accepted\",\"mode\":\"");
-         append(&o,overlay?"overlay":"format");
-         append(&o,"\",\"blocks\":");number(&o,s->total);
+         append(&o,"{\"ubi\":\"accepted\",\"mode\":\"overlay\",\"blocks\":");
+         number(&o,s->total);
          append(&o,"}");
          reply(s,fd,202,"application/json; charset=utf-8",o.data,o.n);}
     } else if(bw_string(r.path,"/api/confirm")) {
@@ -1409,35 +1389,20 @@ int bw_serve(struct bw_platform *p) {
             if(bw_string(s.phase,"upgrade-done"))bootcmd_probe(&s);
         }
         if(s.ubi_pending) {
-            char uerr[BW_ERROR_SIZE];uint32_t skipped=0,mode=s.ubi_pending;
+            char uerr[BW_ERROR_SIZE];uint32_t skipped=0;
             s.ubi_pending=0;uerr[0]=0;
-            if(mode==2u) {
-                /* 清空配置: only the mapped overlay LEBs go away. */
-                if(bw_sg350h_clear_overlay(&s.writer,p->scratch,p->scratch_capacity,
-                                           &skipped,uerr)) {
-                    s.phase="ubi-clear-failed";s.ubi_cleared=0;
-                    {unsigned j;for(j=0;j<sizeof(s.task.error)-1&&uerr[j];j++)s.task.error[j]=uerr[j];
-                     s.task.error[j]=0;}
-                    /* Publish the failure the same way the success publishes
-                     * itself, so a page poll sees it without a full cycle. */
-                    report_progress(&s,"ubi-clear-failed",s.done,s.total);
-                } else {
-                    s.ubi_cleared=skipped;s.phase="ubi-clear-done";s.done=s.total;
-                    report_progress(&s,"ubi-clear-done",s.total,s.total);
-                }
-            } else if(bw_ubi_reset(&s.writer,&skipped,p->scratch,p->scratch_capacity,uerr)) {
-                s.phase="ubi-failed";
+            /* 清空配置: only the mapped overlay LEBs go away. */
+            if(bw_sg350h_clear_overlay(&s.writer,p->scratch,p->scratch_capacity,
+                                       &skipped,uerr)) {
+                s.phase="ubi-clear-failed";s.ubi_cleared=0;
                 {unsigned j;for(j=0;j<sizeof(s.task.error)-1&&uerr[j];j++)s.task.error[j]=uerr[j];
                  s.task.error[j]=0;}
+                /* Publish the failure the same way the success publishes
+                 * itself, so a page poll sees it without a full cycle. */
+                report_progress(&s,"ubi-clear-failed",s.done,s.total);
             } else {
-                s.ubi_skipped=skipped;s.phase="ubi-done";s.done=s.total;
-                /* ubiconcat0 page 0 now holds a UBI# EC header -- the exact
-                 * bytes the boot-time probe looks for. Adopt the ZWRT table in
-                 * place so /api/state switches the page (partitions, env gate,
-                 * bootcmd editor) without a reboot; otherwise the install
-                 * would need one more power cycle just to re-read four bytes. */
-                if(s.task.layout==BW_LAYOUT_SG350H_STOCK) s.task.layout=BW_LAYOUT_SG350H;
-                report_progress(&s,"ubi-done",s.total,s.total);
+                s.ubi_cleared=skipped;s.phase="ubi-clear-done";s.done=s.total;
+                report_progress(&s,"ubi-clear-done",s.total,s.total);
             }
         }
         if(s.task.state==BW_QUEUED)bw_task_run(&s.task,&s.writer,p->scratch,p->scratch_capacity);

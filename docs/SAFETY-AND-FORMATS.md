@@ -84,12 +84,12 @@ PAYLOAD_BYTES=1441792
 
 掉电不具备事务原子性。系统包中途失败可能留下混合版本，U-Boot 更新中途掉电可能无法正常启动。写后读回成功只是本次写入完成，必须再经实际重启验证。
 
-## SG350H：env 编辑与重建 UBI 的边界（2026-12-03）
+## SG350H：env 编辑与清空 overlay 的边界（2026-12-03）
 
 - **env 只改一个变量**。SG350H 的 env 是 `0x180000` 起 512 KiB 单副本，CRC 覆盖整块、无 envver。`POST /api/bootcmd`（纯文本 ≤1024 B）由 `bw_env_set()` 执行：解出变量表、只替换 `bootcmd=`、其余变量逐字节保留。坏块按 U-Boot `nand_read_skip_bad` 的语义跳过——物理好块按序拼成逻辑镜像，坏块位置由后续好块前移，尾部补 0；CRC 覆盖这个紧凑后的 `0x7fffc` 字节。只擦写逻辑首块对应的物理好块（首块已坏时写到第二块），其余好块保持原样；读回也走同一前移顺序。拒绝条件：紧凑镜像 CRC 原本就不符、值超长或含换行/非可打印字符、写闸未开、没有任何好块。
 - **`/api/env-repair` 对两套 SG350H 布局直接拒绝**。它是 D840N 的 128 KiB 模板修复，会覆盖这一块的头 128 KiB 并用外来变量表替换厂商变量（`ethaddr`/`mtdparts` 一起丢），剩余 384 KiB 又让整块 CRC 失效。写版固件为 bootcmd 编辑器打开了 `BW_CAP_ENV_REPAIR`，所以这条拒绝在路由层显式写死，不能只靠能力位。
-- **重建 UBI 只在 ZWRT 表且写版固件下存在**。`POST /api/ubi-reset` 先回 `202 {"ubi":"accepted"}`，真正的擦写发生在回复之后的服务循环里：因此浏览器断开不影响它，同时也**没有取消**入口。跨度是 `ubiconcat0` 32 MiB + `ubiconcat1` 179 MiB（1688 个好块），跳过坏 PEB 并计数（`state.ubi_skipped`），`kernel1`、`others`、`tags`、`vid` 都不在跨度内。每个好 PEB 写 `UBI#` EC 头，卷表只落在拼接区头两个好块，回读两段头部 `UBI#` 后才算成功。重建后系统是空的，必须重启由首启 `ubimkvol` 建立 `rootfs_data`；中途掉电等于该系统暂时不可启动（可再次重建或整片恢复）。`POST /api/ubi-reset/overlay` 是它的廉价版：不重建卷表，只把 `rootfs_data` 已映射的 LEB（和 fastmap 块）擦成空闲块，rootfs 与 `kernel1` 一个字节都不写，等价 `factoryreset`，阶段 `ubi-clear` → `ubi-clear-done`/`ubi-clear-failed`，`state.ubi_cleared` 报告释放的块数；设备上没有可解析的卷表时直接失败，不会盲擦。
-- **一个窗口管三条写路径**。写版固件的 adapter 窗口是 `0x180000` 以上整片（`BW_WRITE_START=BW_ENV_SG350H_OFFSET`、`BW_WRITE_END=BW_FLASH_SIZE`），自升级、裸分区恢复、bootcmd 编辑、重建 UBI 共用它；`0x0..0x180000` 的 BTL 与 `u-boot.bin` 在任何窗口之外，任何请求都擦写不到。分区级的保护区（现在只剩 `0x0..0x180000` 的 BTL + U-Boot 代码）仍由 `allowed()`/`protected_regions()` 在每次擦除前逐块检查；`0x4300000` 处的 bootweb 窗口是可写分区，服务从 RAM 运行所以擦它不会中断本次操作，代价是重启后回不到页面。
+- **只有「清空 overlay」，没有「重建 UBI」**。`POST /api/ubi-reset/overlay` 先回 `202 {"ubi":"accepted","mode":"overlay"}`，真正的擦写发生在回复之后的服务循环里：因此浏览器断开不影响它，同时也**没有取消**入口。它不重建卷表，只把 `rootfs_data` 已映射的 LEB（和 fastmap 块）擦成空闲块，rootfs 与 `kernel1` 一个字节都不写，等价 `factoryreset`，阶段 `ubi-clear` → `ubi-clear-done`/`ubi-clear-failed`，`state.ubi_cleared` 报告释放的块数；设备上没有可解析的卷表时直接失败，不会盲擦。整片格式化 UBI 的旧路由（`/api/ubi-reset`、`/api/ubi-reset/convert`）已删除：ZWRT sysupgrade 的 rootfs 就在 UBI 的 `rootfs` 卷里（`kernel1` 的 FIT 只有内核与 DTB），格式化会连根文件系统一起擦掉。要换系统用「刷正式系统」，要恢复出厂用「清空配置」。
+- **一个窗口管三条写路径**。写版固件的 adapter 窗口是 `0x180000` 以上整片（`BW_WRITE_START=BW_ENV_SG350H_OFFSET`、`BW_WRITE_END=BW_FLASH_SIZE`），自升级、裸分区恢复、bootcmd 编辑、清空 overlay 共用它；`0x0..0x180000` 的 BTL 与 `u-boot.bin` 在任何窗口之外，任何请求都擦写不到。分区级的保护区（现在只剩 `0x0..0x180000` 的 BTL + U-Boot 代码）仍由 `allowed()`/`protected_regions()` 在每次擦除前逐块检查；`0x4300000` 处的 bootweb 窗口是可写分区，服务从 RAM 运行所以擦它不会中断本次操作，代价是重启后回不到页面。
 - **除 U-Boot 代码区外全部可写（2026-12-03）**。`0x0..0x180000`（BTL + u-boot.bin）是唯一保护区，任务校验和执行两层都拒绝。`others` 里的 bootweb、`tags`（parameter tags）、`vid`（GN25L95 校准）、所有系统分区都是普通可写分区：整片恢复会把它们一起改成备份里的值。代价是三项——0x4300000 被覆盖后重启跑的是备份字节，要重新刷 bootweb 才能再进页面；`tags`/`vid` 是每机数据，用别人的备份恢复就是别人的 MAC/校准；`vid` 写错光模块校准就没了（重新校准需要仪器）。页面的整片恢复确认框把这些逐条写明。
 - **写 `others` 会写掉 bootweb（2026-12-03）**。bootweb 在 `others` 内 +1 MiB 起 4 MiB（`0x4300000..0x4700000`），所以拿别人机器的 `others` 备份（那 4 MiB 通常全 `0xFF`）恢复，bootweb 就没了。页面在上传前就用 `blankBytes()` 检查将要落盘的 4 MiB：全 `0xFF`/全 `0x00` 时卡片上出警告，写明「到「bootweb 与 env」页重刷 bootweb」，并可选同时把 bootcmd 恢复成系统启动命令（剪掉 `nand read … 0x4300000` 与它的 `bootm 0x93000000`，剪空则用该表默认值）。这一步只看文件、不读设备 flash，因此不构成任何额外写操作；真正的写仍是原来那一次带确认的 `others` 恢复。不勾 bootcmd 恢复时，`bootcmd` 会继续指向空的 `0x4300000`——重启前必须先重刷 bootweb。
 - **整片恢复会先看 bootweb，再看分区（2026-12-03）**。整片 dump 的偏移就是 Flash 偏移，所以页面在识别文件、按钮可用之前，
@@ -98,12 +98,12 @@ PAYLOAD_BYTES=1441792
  每张分区卡片各有一条进度行（就在它的刷写按钮下面），进度由「设备已接受的字节数」换算——页面一次只发一片，所以不需要设备端新增协议；
  进度只是显示，跨分区仍然没有事务：失败即停，已完成的不回滚。
 - **页面动作不是设备事务**。解锁只改页面门闩、不下发任何设备指令；每张卡片是一次独立的「token + 上传 + 确认 + 回读」，整片写是页面侧的串行循环，任一分区失败即停止，已完成的分区保持。
-- **整片备份只对原厂 14 分区表开放**。整片 dump 的字节偏移是按原厂表拍的，ZWRT 表下同一份文件会落到 `ubiconcat0`/`kernel1`/`ubiconcat1` 上，等于用别人的分区表覆盖自己的系统。页面用 `wholeVisible()`（`isSG() && 当前表 === 'stock'`）把这一段整体隐藏，ZWRT 只能逐个分区恢复或用「重建 UBI」；选中整片文件时若当前不是原厂表，页面明确提示原因而不是静默忽略。
+- **整片备份只对原厂 14 分区表开放**。整片 dump 的字节偏移是按原厂表拍的，ZWRT 表下同一份文件会落到 `ubiconcat0`/`kernel1`/`ubiconcat1` 上，等于用别人的分区表覆盖自己的系统。页面用 `wholeVisible()`（`isSG() && 当前表 === 'stock'`）把这一段整体隐藏，ZWRT 只能逐个分区恢复或用「刷正式系统」；选中整片文件时若当前不是原厂表，页面明确提示原因而不是静默忽略。
 - **bootcmd 自检只读，不改任何东西**。开机、`POST /api/bootcmd` 之后、`/api/upgrade` 完成之后各读一次变量区（64 KiB），设备端粗判值里是否同时含 `nand read 0x93000000` 与 `bootm 0x93000000`；地址、窗口、对齐和读长度由页面再解析。读不到就报 `checked=false`（未知），不会误报成"缺失"。真正写入只有一条路：「补上启动命令」→ 重新读设备当前值 → 按完整判据检查/修复链 → 确认完整文本 → `POST /api/bootcmd`（与手写走同一个接口、同一套拒绝条件）。完整判据包括目标地址、128 KiB 对齐、`bootm` 和读长度；只读到半截 `nand read` 会补成完整链，读长度按选中镜像大小（最小 `0x80000`，超出按 128 KiB 向上取整），没选文件时保留已有合法长度。新命令在前、原命令兜底：bootweb 镜像坏了仍会回到系统。
 
 ## HTTP 边界
 
-只允许 `GET /`、`GET /recover`、`GET /api/state`、`GET /api/layouts`、`GET /api/bootcmd`，以及带 token 的 `POST /api/upload`（含 `/api/upload/stock`、`/api/upload/zwrt`、`/api/upload/zwrt/rebuild`（强制擦除重建）、`/api/upload/restore/<table>/<partition>/<mode>[/<offset>]`）、`/api/bootcmd`、`/api/ubi-reset`（`/convert` 为别名，`/overlay` 只清 overlay）、`/api/upgrade`、`/api/env-repair`、`/api/confirm`、`/api/cancel`、`/api/boot`、`/api/reboot`。无 shell、任意内存写、Flash 偏移或文件路径接口。
+只允许 `GET /`、`GET /recover`、`GET /api/state`、`GET /api/layouts`、`GET /api/bootcmd`，以及带 token 的 `POST /api/upload`（含 `/api/upload/stock`、`/api/upload/zwrt`、`/api/upload/zwrt/rebuild`（强制擦除重建）、`/api/upload/restore/<table>/<partition>/<mode>[/<offset>]`）、`/api/bootcmd`、`/api/ubi-reset/overlay`（只清 overlay）、`/api/upgrade`、`/api/env-repair`、`/api/confirm`、`/api/cancel`、`/api/boot`、`/api/reboot`。无 shell、任意内存写、Flash 偏移或文件路径接口。
 
 单头部上限 4096 字节，最多 32 个头；拒绝 chunked、Expect、重复 Content-Length、异常换行、折叠头和 GET body。设备端 Host 必须为 `192.168.1.2[:80]`（默认值，可用 `--ip` 修改），Origin 如存在也必须匹配；不启用 CORS，返回 no-store 与限制性 CSP。
 

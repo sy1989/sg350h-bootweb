@@ -887,7 +887,7 @@ class SG350HRestoreServiceTests(unittest.TestCase):
         names = [p["name"] for p in body["partitions"]]
         self.assertIn("env", names)
         self.assertTrue(body["can_env"], "a write build may edit bootcmd")
-        self.assertTrue(body["can_ubi"], "a ZWRT unit may rebuild its UBI")
+        self.assertTrue(body["can_ubi"], "a write build may clear the overlay")
         # The test library is built without --allow-uboot-write, so the page
         # must grey out the whole-flash U-Boot checkbox. Mode 0 is the default
         # policy and must stay the only value a plain build reports.
@@ -1341,81 +1341,27 @@ class SG350HEnvUbiServiceTests(unittest.TestCase):
                                sg350h_restore=True)
         transport.add("GET", "/api/state")
         transport.add("POST", "/api/bootcmd", "bootm 0x88000000")
-        transport.add("POST", "/api/ubi-reset")
+        transport.add("POST", "/api/ubi-reset/overlay")
         self.assertEqual(transport.run(), 0)
         state, bootcmd, ubi = transport.responses
         self.assertFalse(state["body"]["can_env"])
-        self.assertFalse(state["body"]["can_ubi"])
         self.assertEqual(bootcmd["status"], 409)
         self.assertIn("gate is locked", bootcmd["body"]["error"])
         self.assertEqual(ubi["status"], 409)
         self.assertIn("write gate is locked", ubi["body"]["error"])
         self.assertEqual(transport.nand.events, [])
 
-    def test_ubi_reset_route_lays_down_an_empty_ubi(self):
-        """The accepted reset runs after the reply: both concat halves get EC
-        headers and the state poll reports the phase and the bad-block count."""
-        transport = self.transport()
-        polled = []
-        def progress(phase, done, total):
-            # The formatter reports total,total as its last act; that callback
-            # can still serve a request, so ask for the final state there.
-            if done == total and not polled:
-                polled.append(1)
-                transport.add("GET", "/api/state")
-        transport.on_progress = progress
-        transport.add("POST", "/api/ubi-reset")
-        self.assertEqual(transport.run(), 0)
-        accepted, done = transport.responses[0], transport.responses[-1]
-        self.assertEqual(accepted["status"], 202)
-        self.assertEqual(accepted["body"]["ubi"], "accepted")
-        self.assertEqual(done["body"]["phase"], "ubi-done")
-        self.assertEqual(done["body"]["ubi_skipped"], 0)
-        self.assertEqual(transport.nand.read(0x200000, 4), b"UBI#")
-        self.assertEqual(transport.nand.read(0x21e0000, 4), b"UBI#",
-                         "the last PEB of ubiconcat0 was formatted too")
-        self.assertEqual(transport.nand.read(0x4c00000, 4), b"UBI#")
-        self.assertEqual(transport.nand.read(0x4c00000 + 0x800, 4), b"\xff\xff\xff\xff",
-                         "the layout volume lives only at the head of the concat range")
-
-    def test_ubi_reset_runs_on_the_vendor_layout(self):
-        """No layout gate: both SG350H tables describe the same flash and the
-        concat halves sit at identical offsets, so the vendor table can be
-        formatted into ZWRT with the plain route. The live table follows the
-        fresh UBI# header without a power cycle."""
-        transport = self.transport()
-        polled = []
-        def progress(phase, done, total):
-            if done == total and not polled:
-                polled.append(1)
-                transport.add("GET", "/api/state")
-        transport.on_progress = progress
-        # A stock package switches the validation table without writing.
-        transport.add("POST", "/api/upload/stock",
-                      system(sys_parts_sg350h_stock(), prefix=SG350H_PREFIX,
-                             metadata=meta_sg350h_stock()))
-        transport.add("GET", "/api/state")
-        transport.add("POST", "/api/ubi-reset")
-        self.assertEqual(transport.run(), 0)
-        r = transport.responses
-        self.assertEqual(r[1]["body"]["layout"], "sg350h-stock")
-        self.assertEqual(r[2]["status"], 202)
-        self.assertEqual(r[2]["body"]["ubi"], "accepted")
-        done = r[-1]["body"]
-        self.assertEqual(done["phase"], "ubi-done")
-        self.assertEqual(done["layout"], "sg350h",
-                         "the live table must follow the UBI# header it just wrote")
-        self.assertEqual(transport.nand.read(0x200000, 4), b"UBI#")
-        self.assertEqual(transport.nand.read(0x4c00000, 4), b"UBI#")
-
-    def test_ubi_reset_convert_is_only_an_alias(self):
-        """Kept for pages cached before the gate was removed. On an already
-        ZWRT unit it does the same erase as /api/ubi-reset instead of 409."""
-        transport = self.transport()
-        transport.add("POST", "/api/ubi-reset/convert")
-        self.assertEqual(transport.run(), 0)
-        self.assertEqual(transport.responses[0]["status"], 202)
-        self.assertEqual(transport.responses[0]["body"]["ubi"], "accepted")
+    def test_full_ubi_rebuild_routes_are_gone(self):
+        """Formatting both concat halves would wipe the UBI rootfs volume that
+        the ZWRT sysupgrade boots from. The old routes must not be served."""
+        for path in ("/api/ubi-reset", "/api/ubi-reset/convert"):
+            transport = self.transport()
+            transport.add("POST", path)
+            self.assertEqual(transport.run(), 0)
+            delivered = transport.responses[0] if transport.responses else None
+            self.assertTrue(delivered is None or delivered["status"] >= 400,
+                            path + " must not be accepted")
+            self.assertEqual(transport.nand.events, [], path + " must not erase")
 
     def test_bootcmd_rejects_oversized_and_wrong_layout(self):
         transport = self.transport()

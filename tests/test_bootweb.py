@@ -474,52 +474,6 @@ class EnvTests(EngineHarness, unittest.TestCase):
         self.assertEqual(nand.events, [], "nothing is erased for a rejected text")
         self.assertEqual(nand.read(0x180000, 0x80000), before)
 
-    def test_ubi_format_writes_ec_headers_and_one_layout_volume(self):
-        """Rebuilding the ZWRT UBI lays an EC header on every good PEB and the
-        layout volume only at the head of the concat range; the volume table is
-        empty, so first boot creates rootfs_data afresh."""
-        nand = SparseNand(nand_seed(), capabilities=0x1ff, layout="sg350h",
-                          sg350h_restore=True)
-        seq = 0x11223344
-        result = self.core.ubi_format_range(0x200000, 0x80000, seq=seq, port=nand.port)
-        self.assertEqual(result["done"], 4)
-        self.assertEqual(result["skipped"], 0)
-        for i in range(4):
-            peb = nand.read(0x200000 + i * 0x20000, 0x1000)
-            self.assertEqual(peb[:4], b"UBI#")
-            self.assertEqual(peb[4], 1)
-            self.assertEqual(int.from_bytes(peb[16:20], "big"), 0x800)
-            self.assertEqual(int.from_bytes(peb[20:24], "big"), 0x1000)
-            self.assertEqual(int.from_bytes(peb[24:28], "big"), seq)
-            self.assertEqual(int.from_bytes(peb[60:64], "big"),
-                             zlib.crc32(peb[:60]) ^ 0xffffffff)
-        for lnum in (0, 1):
-            vid = nand.read(0x200000 + lnum * 0x20000 + 0x800, 64)
-            self.assertEqual(vid[:4], b"UBI!")
-            self.assertEqual(vid[5], 1)                  # dynamic
-            self.assertEqual(int.from_bytes(vid[8:12], "big"), 0x7FFFEFFF)
-            self.assertEqual(int.from_bytes(vid[12:16], "big"), lnum)
-            self.assertEqual(int.from_bytes(vid[60:64], "big"),
-                             zlib.crc32(vid[:60]) ^ 0xffffffff)
-        vtbl = nand.read(0x201000, 0x1000)
-        self.assertEqual(vtbl[:168], b"\0" * 168, "the rebuilt UBI has no volumes")
-        self.assertEqual(int.from_bytes(vtbl[168:172], "big"),
-                         zlib.crc32(b"\0" * 168) ^ 0xffffffff)
-        # A range without the layout volume gets EC headers only.
-        self.core.ubi_format_range(0x4c00000, 0x40000, seq=seq, layout=False, port=nand.port)
-        self.assertEqual(nand.read(0x4c00000, 4), b"UBI#")
-        self.assertEqual(nand.read(0x4c00000 + 0x800, 4), b"\xff\xff\xff\xff")
-        self.assertEqual(nand.read(0x4c20000, 4), b"UBI#")
-
-    def test_ubi_format_leaves_bad_pebs_alone(self):
-        nand = SparseNand(nand_seed(), capabilities=0x1ff, layout="sg350h",
-                          sg350h_restore=True)
-        nand.bad.add(0x220000)
-        result = self.core.ubi_format_range(0x200000, 0x80000, port=nand.port)
-        self.assertEqual(result["skipped"], 1)
-        self.assertEqual(nand.read(0x220000, 4), b"\xff\xff\xff\xff")
-        self.assertNotIn(("erase", 0x220000), nand.events)
-
     def test_f7005_env_at_0x280000_without_envver_is_clean(self):
         # The vendor F7005 env is a plain CRC block at 0x280000 with no envver.
         nand = SparseNand(nand_seed(), capabilities=0x1ff)
@@ -1666,24 +1620,17 @@ class SourceTests(unittest.TestCase):
         library = (ROOT / "tools/build.py").read_text()
         self.assertIn('"bootweb-test"', library)
 
-    def test_ubi_rebuild_lives_on_the_system_page(self):
-        """重建 UBI is a whole-system operation, so it sits with the other two.
-
-        It wipes both concat areas (rootfs + overlay), which is closer to 刷正式
-        系统 than to restoring one partition, so the card belongs on the system
-        page -- after 清空配置, the lighter no-firmware operation. On ZWRT -- the
-        layout a finished install runs -- that page also sorts above 分区刷写 and
-        is the one the page opens on; the vendor table keeps its old order.
-        """
+    def test_system_page_opens_first_on_zwrt(self):
+        """On ZWRT -- the layout a finished install runs -- the system page
+        sorts above 分区刷写 and is the one the page opens on; the vendor table
+        keeps its old order. The order flip is CSS order, so the nav's DOM order
+        (and its keyboard order) stays put."""
         html = (ROOT / "web/index.html").read_text(encoding="utf-8")
         parts_at, sys_at = html.index('id="restoreSel"'), html.index('id="viewSys"')
-        ubi_at, whole_at = html.index('id="ubiCard"'), html.index('id="viewWhole"')
+        whole_at = html.index('id="viewWhole"')
         self.assertLess(parts_at, sys_at)
-        self.assertLess(sys_at, ubi_at)      # inside the system section ...
-        self.assertLess(ubi_at, whole_at)    # ... which ends before the whole-flash one
+        self.assertLess(sys_at, whole_at)
         script = (ROOT / "web/app.js").read_text(encoding="utf-8")
-        # ZWRT leads with the system page; the order flip is CSS order, so the
-        # nav's DOM order (and its keyboard order) stays put.
         self.assertIn("$('vSys').style.order", script)
         self.assertIn("if(isSG()&&sysFirst())showView('sys')", script)
         self.assertIn("const sysFirst=()=>tableNow()==='zwrt'", script)

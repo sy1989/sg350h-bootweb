@@ -30,8 +30,6 @@ int bw_http_parse(const void *v,size_t n,struct bw_request *r,char error[BW_ERRO
          bw_string(r->path,"/api/env")||
          bw_string(r->path,"/api/env/text")||
          bw_string(r->path,"/api/env/export")||
-         bw_string(r->path,"/api/ubi-reset")||
-         bw_string(r->path,"/api/ubi-reset/convert")||
          bw_string(r->path,"/api/ubi-reset/overlay")||
          bw_string(r->path,"/api/upgrade")||
          bw_string(r->path,"/api/confirm")||bw_string(r->path,"/api/cancel")||bw_string(r->path,"/api/boot")||bw_string(r->path,"/api/reboot")||

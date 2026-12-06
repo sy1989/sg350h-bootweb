@@ -91,7 +91,7 @@ zig 0.14.1 从 PyPI 的 `ziglang` 包取（wheel 内就是官方编译器）：`
 | bootweb 自身窗口 | 0x4300000..0x4700000 | 可写* | 服务从 RAM 运行；覆盖后重启就回不到本页，需重刷 |
 | 其余分区 | — | 可写* | kernel0/kernel1/osgi/usercfg/… |
 
-\* 「可写」指校验层不阻止。默认构建就是设备构建，通过发现式擦写路径实现这些分区的裸分区恢复、bootcmd 编辑、重建 UBI 与整包系统写入（`系统刷写` 页）；`--unadapted` 的验证构建只做校验与读。
+\* 「可写」指校验层不阻止。默认构建就是设备构建，通过发现式擦写路径实现这些分区的裸分区恢复、bootcmd 编辑、清空 overlay 与整包系统写入（`系统刷写` 页）；`--unadapted` 的验证构建只做校验与读。
 
 页面恢复时这些范围是**按分区**发布给浏览器的（`/api/state` 的 `partitions[].writable` 与
 `protected`）：单个分区仍用 `/api/upload/restore/<分区名>/...`；整片写则用新增的绝对地址路由
@@ -395,7 +395,7 @@ cb 32 12 8f 62 61 75 64 72 61 74 65 3d 31 31 35     .2..baudrate=115
 
 `parameter tags` 是 4 MiB @ `0x4800000`（`0x4800000–0x4C0000`），紧接 `others` 之后、`ubiconcat1` 之前，
 两套 DTS 都标 `read-only`。它属于原厂固件的参数区，ZWRT 起来后**没有任何代码读它**（rootfs 在 UBI 里），
-`sysupgrade` 也只重写 `kernel1` + 重建 UBI，所以刷 ZWRT 之后它就静静躺在那儿。
+`sysupgrade` 也只重写 `kernel1` + `ubi0` 里的卷，所以刷 ZWRT 之后它就静静躺在那儿。
 
 对这个 4 MiB 的实际 dump（`mtd2_parameter_tags.bin`，sha256 `a3757c63…`）逐字节看：
 
@@ -445,13 +445,12 @@ bootweb 与固件包都不写它。
 - bootcmd 改坏进不了系统：TTL 打断后 `setenv bootcmd zxboot; saveenv` 即还原。
 - ZWRT 系统起不来：在「系统刷写」页重刷正式包，旧 overlay 一定被清掉、得到一个干净系统
   （要留配置得在原系统里用 `sysupgrade`）。卷表健康时只擦用过的块，几秒完成。
-  只想清 overlay、不换固件：用「系统刷写」页的「清空配置」卡；连 UBI 卷表都要重来，才用
-  同一页最后的「重建 UBI」卡。
+  只想清 overlay、不换固件：用「系统刷写」页的「清空配置」卡（它保留卷表和 rootfs）。
 - 本安装流程完全不触碰 boot/kernel/others 头部/parameter tags/GN25L95 之外的分区。
 
-## 装系统：`系统刷写` 页的四张卡
+## 装系统：`系统刷写` 页的三张卡
 
-左栏「系统刷写」先给两张装系统的卡（区别是擦不擦 UBI），再给两个不换固件的操作：「清空配置」只清 overlay，「重建 UBI」把两个拼接半区格成空 UBI。
+左栏「系统刷写」先给两张装系统的卡（区别是擦不擦 UBI），再给一个不换固件的操作：「清空配置」只清 overlay，保留卷表与 rootfs。
 
 | 卡 | 收什么包 | 写什么 | UBI |
 |---|---|---|---|
@@ -551,7 +550,7 @@ squashfs 现算 LEB。
 | 原厂 → ZWRT 首次（无 `UBI#`） | `nand_attach_ubi` attach 失败 → `ubiformat` **整片 211 MiB** | `ubi-rebuild`，整片 211 MiB（一样） |
 | ZWRT → 新 ZWRT（卷表健康、新包不更大） | `ubirmvol` + `ubimkvol` + `ubiupdatevol`，擦 `rootfs` 卷 + 已用过的 overlay LEB | `ubi-wipe`，擦同样的 PEB（一样） |
 | ZWRT → 新 ZWRT（新包更大，卷要扩容） | `ubimkvol` 换大小，仍不整片擦 | `ubi-rebuild`，整片 211 MiB（多） |
-| 只清 overlay | `factoryreset` 删文件，不擦 PEB | 「清空配置」卡（`ubi-clear`，只擦用过的块）；「重建 UBI」卡是整片格式化成空 UBI。两张都在「系统刷写」页 |
+| 只清 overlay | `factoryreset` 删文件，不擦 PEB | 「清空配置」卡（`ubi-clear`，只擦用过的块），在「系统刷写」页 |
 
 `ubi-wipe` 沿用了旧的 `image_seq` 和卷表，所以 attach 不会因为序列不一致去清整片；它只
 擦 `rootfs` 卷的那些 PEB 和旧 overlay 已映射的 LEB——这正是 `ubirmvol` + `ubiupdatevol`
@@ -579,27 +578,14 @@ squashfs 现算 LEB。
 严格说 bootweb 做不到「删文件不擦 PEB」：它跑在 U-Boot 里，没有 UBIFS 驱动，无法逐个
 删除 overlay 里的目录项。“丢弃卷”是 UBI 层面的等价操作——卷记录保留、已映射的 LEB
 交还，效果与 `factoryreset` 之后首启重建 overlay 一致；擦的也只是这些 LEB 所在的块。
-比它更彻底的是同一页最后的「重建 UBI」卡：那是把两段格式化成空 UBI，连 `rootfs` 卷都没有，
-之后必须再装系统。
 
-### 更彻底的那张「重建 UBI」卡（系统刷写页）
+### 为什么没有「重建 UBI」卡
 
-它和「清空配置」并列摆在「系统刷写」页最后，做的是另一件事：把两个拼接半区擦成**空 UBI**（2 个
-layout PEB + 每个好块一条 EC 头，无任何卷），等价于 `ubiformat` 的产物，用来把 ZWRT
-恢复成干净状态。它不碰 `kernel1`，也不碰 `others`/`tags`/`vid`。
-
-注意它**不等于**装系统：擦完没有 `rootfs` 卷，内核 `root=ubi0:rootfs` 打不开，必须再走
-上面任一条路把系统写进去；而且首启脚本看不到 `rootfs_data` 会再 `ubiformat` 一遍
-（多一次整片擦除）。无布局门槛——两张表指同一片 flash，`/api/ubi-reset` 与
-`/api/ubi-reset/convert` 是同一条路由的别名。
-
-**刷完重启不需要改 bootcmd。** `zxboot` 会挨个校验两个槽（`mtd1_boot.bin` 里
-`0x880420d0` 起的 `for (i=0;i<2;i++)` 循环）：kernel0 被 UBI 擦掉后 ZTE 头校验失败，
-打印 `header crc failed` → `[WARN] kernel0 is not valid, switch to kernel1`
-（`0x8804211f` / `0x8804213e`），随后用 kernel1 那份 FIT 直接 `bootm`。
-这条路径**不写 `BootImageNum`、不重启**，所以每次开机都会先试一次 kernel0 再切过去，
-大约多一次读头 + CRC 的时间。只有 `bootm` 本身返回失败时才会停在提示符
-（`failed to boot kernel`，`0x88042628`，不重试）——校验失败不在此列。
+ZWRT sysupgrade 的 rootfs 是 UBI 里的 `rootfs` 卷（`kernel1` 的 FIT 只有内核与 DTB，
+没有 ramdisk / initramfs）。把两个拼接半区格式化成空 UBI 会连 rootfs 一起擦掉，
+内核起来后 `root=ubi0:rootfs` 打不开，只能回 bootweb 窗口重刷。所以这个操作被刻意移除：
+恢复出厂配置用「清空配置」卡（只释放 `rootfs_data` 映射的 LEB，保留卷表与 rootfs），
+换系统用「刷正式系统」卡。
 
 ### 回到原厂
 
