@@ -51,6 +51,13 @@ struct bw_platform {
      * It never returns on success. NULL on every platform/test adapter, which
      * makes /api/ram-boot fail closed. */
     int (*ram_boot)(void *context, void *fit, size_t fit_len);
+    /* Set to 1 by the platform's poll hook while the Reset key is physically
+     * DOWN, cleared on release. bw_serve() uses this to hold the boot window
+     * open past its deadline while a press that STARTED inside the window is
+     * still being held, so the operator gets to finish the full
+     * BW_RESET_HOLD_MS instead of having a late press silently discarded.
+     * This is a physical-only extension: no network request can set it. */
+    uint32_t key_down;
 };
 BW_API int bw_serve(struct bw_platform *);
 int bw_vendor_attach(struct bw_platform *, int argc, char *const argv[]);

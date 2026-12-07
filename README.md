@@ -121,7 +121,7 @@ sync; reboot
 | 入口 | 行为 |
 |---|---|
 | `bootm 0x93000000`（bootcmd 写法） | 开机后开**一个 10 秒窗口**：网络先起来，窗口内任意时刻 `GET /recover` 或按住 Reset 满 3 秒都能激活服务；其它请求一律 403 且不延长窗口。激活后常驻到重启（刷机不会被计时器掐断）；窗口到点无人触发则返回，bootcmd 继续启动系统 |
-| 窗口内按住 Reset 3 秒 | 与 `/recover` **并行**：按键在网络轮询钩子里采样，10 秒内任意时刻开始按都算（例如第 6 秒按下、第 9 秒松手前按满 3 秒）；中途松手放弃计时。激活后直接访问 `/` 就是页面，不需要 `/recover` |
+| 窗口内按住 Reset 3 秒 | 与 `/recover` **并行**：按键在网络轮询钩子里采样，10 秒内任意时刻开始按都算。窗口到期时只要 Reset 还**按着**，就继续等它按满 3 秒，不会因为时间到把这次按键丢掉（例如第 8 秒按下、第 11 秒按满也算）；中途松手则放弃、窗口照常结束。激活后直接访问 `/` 就是页面，不需要 `/recover` |
 | `bootm 0x93000000 serve` | 常驻服务，TTL 手动进入，不设窗口 |
 
 日常进入就三步：设备上电 → 开机 10 秒内浏览器开 `http://192.168.1.2/recover`（或按住 Reset 满 3 秒后直接开 `http://192.168.1.2/`）→ 页面出现。错过窗口就照常启动系统，断电重试即可，没有副作用。
@@ -145,7 +145,7 @@ Reset 键：gpio0 line0 = pinctrl pin14，mux 在 `0x10e20000[30:29]`（GPIO = 0
 「系统刷写」页有三张卡，越往下越彻底，都不碰 U-Boot 区：
 
 1. **刷临时内存系统**——无 UBI 单槽包（`rootsz=0`，如 initramfs/过渡固件）：只写启动槽，ZWRT 写 `kernel1`，原厂写 `kernel0`，**UBI 一个字节不动**。适合保留现场做诊断。收带 480 B ZTE 头的槽镜像，也收 OpenWrt 直接产出的**裸 `.itb`**——写槽前自动补上槽头（zxboot 读槽要先校验头的 magic 与 FIT CRC，且只从 `+0x1e0` 取 FIT）。
-2. **刷正式系统**——有 UBI 的 squashfs-sysupgrade tar 或带根的单槽包：只有卷表与本工具布局一致才只重写 `rootfs` 并释放旧 overlay，否则自动整片重建 `ubi0`；「强制擦除重建」默认勾选；写完按内核视角回读自检，最后写启动槽。增量收缩（新 rootfs 比旧卷表小）时复用卷表，并把最后一块真数据 LEB 填充成整块——内核 `validate_vid_hdr` 要求 static 卷 `used_ebs-1` 之前的每个 LEB 都满块，否则报 `bad data_size` 拒 attach（2026-12-05 真机坐实的变砖根因，见「技术细节」）；卷表由 `ubimkvol` 建的 dynamic 卷或形状不兼容时自动降级为整片重建。
+2. **刷正式系统**——有 UBI 的 squashfs-sysupgrade tar 或带根的单槽包：只有卷表与本工具布局一致才只重写 `rootfs` 并释放旧 overlay，否则自动整片重建 `ubi0`；「强制擦除重建」默认不勾选（卷表一致才只换 rootfs，不一致自动整片重建）；按官方顺序先写启动槽、再写 UBI，写完按内核视角回读自检。增量收缩（新 rootfs 比旧卷表小）时复用卷表，并把最后一块真数据 LEB 填充成整块——内核 `validate_vid_hdr` 要求 static 卷 `used_ebs-1` 之前的每个 LEB 都满块，否则报 `bad data_size` 拒 attach（2026-12-05 真机坐实的变砖根因，见「技术细节」）；卷表由 `ubimkvol` 建的 dynamic 卷或形状不兼容时自动降级为整片重建。
 3. **清空配置**——只释放映射过的 overlay 块，等价 factoryreset，不动 `rootfs` 卷，不换固件。
 
 > 没有「重建 UBI」功能：ZWRT sysupgrade 的 rootfs 就在 UBI 的 `rootfs` 卷里（`kernel1` 的 FIT 只有内核与 DTB，没有 ramdisk），把 ubi0 格式化成空 UBI 会连根文件系统一起擦掉，内核起来后无处挂载 `/`，只能回 bootweb 窗口重刷。要恢复出厂请用「清空配置」。
@@ -154,7 +154,7 @@ Reset 键：gpio0 line0 = pinctrl pin14，mux 在 `0x10e20000[30:29]`（GPIO = 0
 
 ### 内存引导（高级功能）
 
-> **状态：暂不可用。** 页面和校验路径都已就位，但 2026-12-06 的首次真机测试没通过（详见 release 0.2 说明），要等 TTL 与排针回来接串口定位后才能确认可用。它不写 Flash，试错最坏结果是停在 U-Boot，断电重启即回到已安装系统。
+> **状态：2026-12-07 真机已验证可用。** 编译产出的 `*-initramfs.itb`（kernel + cpio.gz rootfs + dtb 都在 FIT 里）在 SG350H 上引导成功，进到 `Run /init` → `procd` → shell；手动 `tftpboot …; bootm` 与本页上传引导走同一条 `do_bootm` 路径，结果一致。注意 LAN 地址由**镜像构建**决定：普通构建是 `192.168.1.1`，CI 注入 `99-zz-debug-board` 的调试构建是 `10.10.10.21`，进去后用 `ip -4 a` 看实际地址。只收自带 rootfs 的 initramfs；rootfs 在 NAND UBI 里的 `sysupgrade.bin` kernel FIT 不适用。它不写 Flash，试错最坏结果是停在 U-Boot，断电重启即回到已安装系统。
 
 同一个无根 FIT：**什么都不写 Flash**，把镜像留在 RAM 里直接跳进 Linux，掉电/重启自动回到已安装系统。诊断专用；直接收 OpenWrt 产出的裸 `.itb`（FIT 魔数在开头，不需要 ZTE 头——这条路径不经过 zxboot），带槽头的同款也认。`bootm` 地址运行时从 U-Boot 命令表校验定位（`name=bootm` + usage 字符串 + handler 落在代码窗口），校验不过就拒绝。首次使用请接串口确认内核起来，详见 `docs/INSTALL-SG350H.md`。
 
@@ -257,6 +257,40 @@ python tools/mk_sg350h_img.py                 # -> out/bootweb-sg350h.img
 ```
 
 只有这一种构建和一个镜像：擦写回调和只读读路径在同一份二进制里，能不能写由保护区、写窗口和运行时门禁决定，不由编译开关决定。产物是 `.build/bootweb-sg350h.bin`。
+
+### 构建选项一览
+
+`tools/build.py` 的全部选项。**不带任何开关**就是默认设备构建（锁定档，可刷）；下表按用途分组。所有路径都是相对仓库根目录。
+
+| 选项 | 默认值 | 作用 |
+| --- | --- | --- |
+| `--zig PATH` | `.build/toolchain/zig-x86_64-windows-0.14.1/zig.exe`（Linux 为 `-x86_64-linux-…/zig`） | Zig 编译器路径 |
+| `--lwip-dir PATH` | `.build/deps/lwip-2.2.0/src` | lwIP 源码树；只取 BSD 网络栈，不链板级驱动 |
+| `--ip A.B.C.D` | `192.168.1.2` | 恢复服务地址；故意避开厂商 U-Boot 的 ipaddr，电脑可同时保留两个网段 |
+| `--port N` | `80` | 恢复服务 TCP 端口 |
+| `--window-ms N` | `10000` | 开机后的进入窗口（毫秒）；`0` 关闭自动窗口，只认 `bootm … serve`。按住 Reset 满 3 秒是固定常量，不随此值变 |
+| `--allow-uboot-write {code,all}` | 不加（锁定档 0） | 解锁 U-Boot 区，三档差别见下文；裸写参数等价于 `all` |
+| `--sg350h-base SHA256` | 本机实测值 | 覆盖 `0x0..0x20000` BTL 指纹；指纹不符拒绝启动 |
+| `--vendor-debug` | 关 | 串口打印 vendor attach 诊断（ethstate/ethinit/rxhook/poll 返回码）；仅诊断用 |
+| `--unadapted` | 关 | 产出验证用的原生 ELF（adapter 一律硬停，**不可刷**），只有离线验证报告用 |
+| `--host-only` | 关 | 只重建宿主测试库，跳过设备 ELF/镜像；配合下面的 `--test-*` 做纯离线测试 |
+| `--test-core` | 关 | 重建合成 NAND 测试库 `bootweb-test.*` |
+| `--test-net` | 关 | 重建内存以太网/TCP 测试库 `bootweb-net-test.*` |
+| `--test-service` | 关 | 重建原生 HTTP 服务测试库 `bootweb-service-test-sg350h.*` |
+| `--ubsan` | 关 | 只给宿主库加 UBSan trap；设备端不受影响 |
+| `--sg350h` | — | 兼容旧命令保留的空开关，当前仓库只有这一块板，不加也一样 |
+
+`tools/mk_sg350h_img.py`（把 `.build/bootweb-sg350h.bin` 包成 legacy uImage）：
+
+| 选项 | 默认值 | 作用 |
+| --- | --- | --- |
+| `--bin PATH` | `.build/bootweb-sg350h.bin` | 输入二进制；打包其它档位时用对应产物 |
+| `--elf PATH` | `.build/bootweb-sg350h.elf` | 从 ELF 头读取入口地址，可与 `--entry` 二选一 |
+| `--out PATH` | `out/bootweb-sg350h.img` | 输出镜像 |
+| `--load HEX` | `0x93000000` | uImage 加载地址，必须与 bootcmd 的 `nand read` 目标一致 |
+| `--entry HEX` | 从 `--elf` 读 | 入口地址，一般不用改 |
+| `--timestamp N` | `0` | uImage 头的时间字段；`0` 保证同样输入得到同样镜像 |
+| `--name STR` | `bootweb-sg350h` | uImage 名称字段 |
 
 镜像是 legacy uImage，load/entry `0x93000000`，最小填充到 `0x80000`（512 KiB，4 个擦除块），代码+页面超出时按 128 KiB 向上增长，bootcmd 的读长度按镜像实际大小自动写；`--sg350h-base <SHA256>` 可覆盖 `0x0..0x20000` BTL 指纹（默认取本机实测值，不匹配则拒绝启动）。页面「设备信息」的版本来自 `BW_VERSION`，构建时由 git 自动生成：`日期-短哈希[-dirty]`（工作区干净时无 dirty；真机取证转储等文件已在 `.gitignore`，不会再误标 dirty）。安装命令见「怎么刷」。
 

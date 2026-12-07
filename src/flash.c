@@ -273,7 +273,8 @@ int bw_execute_ex(const void *v,size_t n,const char *base,uint32_t layout,uint32
      * needs a PEB mapper across two physical ranges separated by kernel1. */
     /* SG350H whole-system install: ubi0 is split by kernel1, so the generic
      * span loop cannot describe it. bw_sg350h_install owns the PEB mapping,
-     * reuses an existing volume table when it can, and writes kernel1 last. */
+     * reuses an existing volume table when it can, and follows the official
+     * sysupgrade order: kernel1 first, then ubi0 (readback verifies ubi0). */
     if(layout==BW_LAYOUT_SG350H) {
         if(!(p->capabilities&BW_CAP_NATIVE_LAYOUT))
             return bw_fail(error,"native layout gate is locked");

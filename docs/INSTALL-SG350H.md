@@ -224,7 +224,7 @@ python tools/build.py --sg350h --ip 192.168.1.2 --port 80 --window-ms 10000
 
 1. 先把链路和 HTTP 监听拉起来，再开 `BW_BOOT_WINDOW_MS`（默认 10000 ms）的窗口；
 2. 窗口内**只有** `GET /recover` 会激活服务：浏览器随后被 302 重定向到 `/`，页面正常；
-3. 窗口内任意时刻**按住 Reset 满 3 秒**也能激活：按键在网络轮询钩子里采样，和 HTTP 并行，例如第 6 秒按下、第 9 秒按满即算，中途松手放弃计时。激活后直接访问 `/` 就是页面，不需要 `/recover`；
+3. 窗口内任意时刻**按住 Reset 满 3 秒**也能激活：按键在网络轮询钩子里采样，和 HTTP 并行，第 6 秒按下、第 9 秒按满即算。窗口到期时只要 Reset 还**按着**，就继续等它按满 3 秒，不会因为时间到把这次按键丢掉——第 8 秒按下、第 11 秒按满也算；中途松手则放弃、窗口照常结束。激活后直接访问 `/` 就是页面，不需要 `/recover`；
 4. 其它任何请求（包括 `/`、`/api/state`）一律 403 并提示去 `/recover`，**不会**激活、也不会延长窗口——局域网里别的设备扫端口、路由器的 HTTP 探测都误触发不了；
 5. 窗口内 ICMP 正常回显：`ping 192.168.1.2` 通，可先确认设备在线再决定是否进恢复；
 6. **激活后常驻到重启**，不再有空闲超时——刷机、导出 env 这类操作不能被计时器掐断；
@@ -456,7 +456,7 @@ bootweb 与固件包都不写它。
 | 卡 | 收什么包 | 写什么 | UBI |
 |---|---|---|---|
 | 刷临时内存系统 | 带 480 B ZTE 头的 FIT，**没有** squashfs 根（`sg350h-initramfs-zteheader.bin`，约 19.7 MiB）；也收裸 `.itb`（写入前自动补 480 B 槽头） | 只写启动槽：原厂表 `kernel0`、ZWRT 表 `kernel1` | 一个字节都不动 |
-| 刷正式系统 | 有 UBI：`immortalwrt-…-squashfs-sysupgrade.bin`（tar：kernel + root）或带根单槽包；无 UBI：`rootsz=0` 的单槽 initramfs/过渡固件 | 有 UBI：`ubi0` + 最后写 `kernel1`；无 UBI：**只写 `kernel1`，ubi0 不动** | 有 UBI 时「强制擦除重建」默认勾选 → 整片重建（`ubi-rebuild`，211 MiB）；未勾选则先校验卷表/VID 类型兼容，兼容才就地重写 `rootfs`（`ubi-wipe`），不兼容自动整片重建。写完按内核视角回读自检。旧 overlay 一律不保留 |
+| 刷正式系统 | 有 UBI：`immortalwrt-…-squashfs-sysupgrade.bin`（tar：kernel + root）或带根单槽包；无 UBI：`rootsz=0` 的单槽 initramfs/过渡固件 | 有 UBI：按官方顺序先写 `kernel1`、再写 `ubi0`；无 UBI：**只写 `kernel1`，ubi0 不动** | 「强制擦除重建」默认不勾选：先校验卷表/VID 类型兼容，兼容才就地重写 `rootfs`（`ubi-wipe`，211 MiB），不兼容自动整片重建；勾选则直接整片重建（`ubi-rebuild`）。写完按内核视角回读自检。旧 overlay 一律不保留 |
 | 清空配置 | 不收包 | 只释放 `rootfs_data` 已映射的 PEB（`ubi-clear`） | 卷表、`rootfs`、`kernel1` 都不动，等价 `factoryreset` |
 
 两张传包的卡都先完整上传、逐项校验（CONTROL/BOARD、FIT、
@@ -472,10 +472,17 @@ rootfs 偏移与长度置 0、`0x68` 总长度——其余逐字节照抄，FIT 
 
 ### 内存引导：RAM 启动（诊断用，在「高级功能 → 内存引导」页）
 
-> **状态：暂不可用。** 页面、校验与 `bootm` 定位都已实现并通过离线测试，但 2026-12-06
-> 的首次真机测试没有通过，尚未定位是地址、`bootargs` 还是 `do_bootm` 调用约定问题——
-> 等 TTL 与排针回来接串口看内核日志后再验。这一条路径不写 Flash，试错最坏结果是停在
-> U-Boot，断电重启就回到已安装系统，不会变砖。
+> **状态：2026-12-07 真机已验证可用。** 编译产出的 `*-initramfs.itb` 已在 SG350H 上引导成功：
+> 串口可见 `Starting kernel` → `Run /init` → `procd` → shell。U-Boot 手动
+> `tftpboot <地址> <镜像>; bootm <地址>` 与本页上传引导最终都进入同一个 `do_bootm`，行为一致。
+>
+> **进去后访问不到设备，多半是 LAN 地址不对，不是引导失败。** 地址由镜像构建时决定：
+> 普通构建是 `192.168.1.1`，CI 注入 `99-zz-debug-board` 的调试构建是 `10.10.10.21`。
+> 串口敲 `ip -4 a` 看 `br-lan` 的实际地址再访问，不要把 IP 写死。
+>
+> 只收**自带 rootfs 的 initramfs**（kernel + cpio.gz rootfs + dtb 都在 FIT 里）；rootfs 在
+> NAND UBI 里的 `sysupgrade.bin` kernel FIT 会被拒绝——它没有 ramdisk，内存里没有 `/` 可挂。
+> 这一条路径不写 Flash，试错最坏结果是停在 U-Boot，断电重启就回到已安装系统，不会变砖。
 
 「刷临时内存系统」把 initramfs 写进启动槽、掉电后还在；「引导内存系统」改用另一条
 路径：把同一个 FIT 留在 RAM 里，直接调用驻留 U-Boot 的 `bootm` 跳进去，**不碰 Flash、
@@ -541,7 +548,7 @@ squashfs 现算 LEB。
      根本不读 UBI，所以 bootweb 的 UBI 写得对不对，历史上一直看不出来；
    - `root_generated=1`：1.4 起的 tar 包（`kernel` 里 `rootsz=0` + 独立 `root` squashfs），
      或带根的单槽包 → rootfs **只在 UBI 里**，UBI 挂不上就一定起不来，继续第 3 步；
-3. 「强制擦除重建」**默认勾选**，跳过判断直接整片重建。未勾选时也先做卷表兼容性检查：
+3. 「强制擦除重建」**默认不勾选**，先做卷表兼容性检查：
    `rootfs` 必须是 STATIC 卷、`rootfs_data` DYNAMIC、alignment=1、data_pad=0、两份
    layout 都在且 `image_seq` 一致、卷表总和没超过「好块数 − 坏块预留」。**任何一条
    不满足就自动整片重建**——ZWRT 自己 `ubimkvol` 建的是 dynamic `rootfs` 卷，复用那张
@@ -552,9 +559,9 @@ squashfs 现算 LEB。
      `image_seq` 都不动（`phase` = `ubi-wipe`）；
    - 否则整片重建：擦掉两段里每一个好块，写 2 个 layout PEB、`rootfs` 静态卷、
      其余好块 EC 头，统一新 `image_seq`（`phase` = `ubi-rebuild`，211 MiB）；
-4. 按**内核视角**回读自检：两份 layout 可解析且 `image_seq` 一致、卷表两条记录
-   CRC 正常且类型匹配、能找到同类型的真实 `rootfs` LEB；不通过就报错，不假装成功。
-   **最后**才写 `kernel1` 并回读。
+4. 按官方顺序，**先写 `kernel1`**，再按**内核视角**回读自检 UBI：两份 layout 可解析且
+   `image_seq` 一致、卷表两条记录 CRC 正常且类型匹配、能找到同类型的真实 `rootfs` LEB；
+   不通过就报错，不假装成功。
 
 **旧 `rootfs_data` 的内容一律不保留**——就地路径也会把它的 LEB 全部释放，只是省掉了
 空闲 PEB 的擦除（见下一节）。

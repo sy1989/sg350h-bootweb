@@ -665,8 +665,8 @@ async function waitSys(kind){
  * It is a separate card because "factoryreset" and "install a system" are
  * different intents -- offering it next to the file pickers would invite the
  * wrong one. */
-const FORCE_ON='默认勾选：整片重建 ubi0（卷表 + rootfs + rootfs_data 都由同一套代码生成，擦 1688 块 / 211 MiB），再写 kernel1。1.4 起的 tar 包 rootfs 只在 UBI 里，这样最稳。';
-const FORCE_OFF='未勾选：先检查卷表是否与本工具布局完全一致（static rootfs + dynamic rootfs_data、两份 layout、image_seq 一致）；不一致会自动整片重建，不会再复用 ubimkvol 建的 dynamic 卷表导致内核拒绝 attach。无 UBI 的单槽包只写 kernel1，不受此开关影响。';
+const FORCE_ON='已勾选：先写 kernel1，再整片重建 ubi0（卷表 + rootfs + rootfs_data 都由同一套代码生成，擦 1688 块 / 211 MiB）并回读自检。1.4 起的 tar 包 rootfs 只在 UBI 里，这样最稳。';
+const FORCE_OFF='默认不勾选：先检查卷表是否与本工具布局完全一致（static rootfs + dynamic rootfs_data、两份 layout、image_seq 一致）；一致才就地换 rootfs，不一致会自动整片重建，不会再复用 ubimkvol 建的 dynamic 卷表导致内核拒绝 attach。无 UBI 的单槽包只写 kernel1，不受此开关影响。';
 function syncForce(){const on=!!($('sysForce')&&$('sysForce').checked),n=$('sysForceNote');if(!n)return;
  n.textContent=on?FORCE_ON:FORCE_OFF;n.className=on?'pd warning':'pd hint';}
 function forceOn(){return !!($('sysForce')&&$('sysForce').checked);}
@@ -698,9 +698,9 @@ async function runSys(kind){
  if(sysPick[kind]&&sysPick[kind].error)return log(sysPick[kind].error);
  const force=kind==='full'&&forceOn();
  const path=kind==='full'?'/api/upload/zwrt'+(force?'/rebuild':''):(tableNow()==='stock'?'/api/upload/stock':'/api/upload/zwrt');
- const act=kind==='ram'?'无 UBI 单槽镜像：只写启动槽 '+(tableNow()==='stock'?'kernel0':'kernel1')+'，UBI 一个字节不动'
-          :force?'有 UBI 的 sysupgrade 包：整片重建 ubi0（卷表 + rootfs + rootfs_data 由同一套代码生成，擦 1688 块 / 211 MiB）+ 最后写 kernel1'
-                :'有 UBI 的 sysupgrade 包：卷表与本机布局一致才只换 rootfs，不一致会自动整片重建 + 最后写 kernel1';
+  const act=kind==='ram'?'无 UBI 单槽镜像：只写启动槽 '+(tableNow()==='stock'?'kernel0':'kernel1')+'，UBI 一个字节不动'
+         :force?'有 UBI 的 sysupgrade 包：先写 kernel1，再整片重建 ubi0（卷表 + rootfs + rootfs_data 由同一套代码生成，擦 1688 块 / 211 MiB）并回读自检'
+               :'有 UBI 的 sysupgrade 包：先写 kernel1，再按卷表兼容性就地换 rootfs 或自动整片重建，写完回读自检';
  if(!confirm('即将上传并写入：\n'+f.name+'（'+(f.size/1048576).toFixed(1)+' MiB）\n动作：'+act+'\n\n上传和校验完还要再确认一次才会擦写。继续？'))return;
  sending=true;buttons();sysProg(kind,0,'上传中…');
  try{

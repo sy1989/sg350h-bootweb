@@ -68,8 +68,10 @@
  *   - GET /recover from any browser on the link arms it, or
  *   - holding the physical Reset key for BW_RESET_HOLD_MS arms it too.
  * Both triggers are sampled in the same loop, so either one may happen at any
- * point inside the window (a press starting at second 6 and finishing at
- * second 9 still counts). Whichever comes first makes the service permanent
+ * point inside the window (a press starting at second 6 and finishing past
+ * the deadline still counts: while the key is held down the window waits for
+ * the hold to complete instead of closing at its deadline). Whichever comes
+ * first makes the service permanent
  * until reboot or the page's "boot installed system" button: a flash job must
  * never be cut off by a timer. With no entry before the deadline the service
  * returns to U-Boot and bootcmd continues into the installed system.

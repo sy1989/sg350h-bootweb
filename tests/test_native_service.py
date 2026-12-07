@@ -41,7 +41,7 @@ def sg350h_env_block(variables):
 
 class MemoryHTTP:
     def __init__(self, lib, *, capabilities=0, layout="d840n-ubi", sg350h_restore=False,
-                 window_ms=0, key_at=None, autostop=True, nand=None):
+                 window_ms=0, key_at=None, key_down_at=None, autostop=True, nand=None):
         # Only SG350H tables exist in this tree, and the sole service DLL fails
         # closed on any other layout (bw_serve -> -1). The D840N/F7005 fixtures
         # left over from the retired multi-board builds cannot exercise a real
@@ -52,9 +52,13 @@ class MemoryHTTP:
         self.lib = lib
         self.layout = layout
         self.autostop = autostop
-        # Simulates the adapter's Reset monitor: at this (fake) millisecond it
-        # reports a confirmed 3 s hold by setting platform.key_entry.
+        # Simulates the adapter's Reset monitor. key_down_at = when the key is
+        # physically pressed (publishes platform.key_down); key_at = when the
+        # confirmed 3 s hold sets platform.key_entry. Both in fake ms. A press
+        # may start before key_at, letting tests model a hold that crosses the
+        # window deadline.
         self.key_at = key_at
+        self.key_down_at = key_down_at
         self.logs = []
         self.log_cb = LOG(self.log_line)
         f7005 = layout == "f7005"
@@ -170,6 +174,9 @@ class MemoryHTTP:
         self.polls += 1
         if self.polls % 32 == 0:
             self.clock += 1
+        if self.key_down_at is not None:
+            self.platform.key_down = int(self.clock >= self.key_down_at and
+                                        (self.key_at is None or self.clock < self.key_at))
         if self.key_at is not None and self.clock >= self.key_at:
             self.platform.key_entry = 1
 
@@ -1721,6 +1728,20 @@ class SG350HBootWindowTests(unittest.TestCase):
         # arrives after it. No /recover is needed, the page is served directly,
         # /api/state names the trigger, and the diagnostic line is emitted.
         transport = self.transport(key_at=2)
+        transport.add("GET", "/")
+        transport.add("GET", "/api/state")
+        transport.add("POST", "/api/boot", b"")
+        self.assertEqual(transport.run(), 0)
+        self.assertEqual([r["status"] for r in transport.responses], [200, 200, 202])
+        self.assertEqual(transport.responses[1]["body"]["entry"], "reset-key")
+        self.assertIn("reset-key", "".join(transport.logs))
+
+    def test_hold_started_inside_window_completes_after_deadline(self):
+        # Regression for the "late press discarded" bug: the key goes down at
+        # fake ms 2 (inside the 5 ms window) but the 3 s hold is only confirmed
+        # at ms 7, i.e. 2 ms past the deadline. While key_down is set the
+        # window must NOT close; the confirmed hold arms the service as usual.
+        transport = self.transport(key_down_at=2, key_at=7)
         transport.add("GET", "/")
         transport.add("GET", "/api/state")
         transport.add("POST", "/api/boot", b"")

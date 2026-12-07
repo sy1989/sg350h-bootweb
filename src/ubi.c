@@ -817,6 +817,12 @@ int bw_sg350h_install(const void *pkg,size_t pkg_len,const struct bw_result *r,
     if(sg_scan(p,bad,&good,buf,error))return -1;
     if((uint32_t)((r->root_source_length+UBI_LEB_SIZE-1)/UBI_LEB_SIZE)+2>=good)
         return bw_fail(error,"rootfs does not fit the good PEBs of ubi0");
+    /* Official sysupgrade order: write the kernel slot first, then the rootfs.
+     * kernel1 is physically outside both ubiconcat halves (sg_peb_at maps only
+     * the UBI ranges), so the two writes never overlap and the UBI readback
+     * below stays valid. */
+    if(sg_kernel(p,kr->offset,(const uint8_t *)pkg+kr->data_offset,
+                 (size_t)kr->length,buf,error))return -1;
     /* Healthy table with room for the new squashfs: rewrite the rootfs LEBs in
      * place and free every mapped overlay LEB, exactly the PEBs ubirmvol +
      * ubiupdatevol would touch. Any other shape falls back to a full build --
@@ -838,8 +844,6 @@ int bw_sg350h_install(const void *pkg,size_t pkg_len,const struct bw_result *r,
      * rootfs LEB. Without this, a 1.4 tar package (rootfs only in ubi0) would
      * report success and then reboot-loop forever. */
     if(sg_verify(p,bad,root,(size_t)r->root_source_length,buf,error))return -1;
-    if(sg_kernel(p,kr->offset,(const uint8_t *)pkg+kr->data_offset,
-                 (size_t)kr->length,buf,error))return -1;
     if(p->progress)p->progress(p->context,"complete",1,1);
     return 0;
 }

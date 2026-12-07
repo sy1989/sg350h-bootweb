@@ -1490,8 +1490,15 @@ int bw_serve(struct bw_platform *p) {
          * never abandon an erase/write that the operator already confirmed. */
         if(s.boot_requested) {s.phase="boot";break;}
         /* An unarmed window that expires is a normal boot. Once armed,
-         * window_end is 0, so an active recovery session is never cut. */
-        if(s.window_end&&!s.seen&&
+         * window_end is 0, so an active recovery session is never cut.
+         * Exception: the Reset key is physically down. A press that began
+         * inside the window must be allowed to reach the full hold even if
+         * the deadline passes mid-press (e.g. pressed at second 8, complete
+         * at second 11). Defer the close until the key is released -- the
+         * poll hook arms key_entry at 3 s, otherwise an early release drops
+         * key_down and the deadline takes effect on the next loop. Only the
+         * hardware poll can set key_down; no HTTP request can. */
+        if(s.window_end&&!s.seen&&!p->key_down&&
            p->milliseconds(p->context)>=s.window_end) {
             s.phase="window-closed";break;
         }

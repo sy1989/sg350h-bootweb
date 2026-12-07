@@ -309,7 +309,16 @@ static void bw_key_pump(void *context) {
         int on = ((now - bw_key_window_at) / 250u) & 1u ? 0 : 1;
         if (on != bw_key_led_state) { bw_key_led_state = on; bw_led_cb(0, on); }
     }
-    if (!bw_reset_pressed(0)) { bw_key_down_at = 0; return; }
+    if (!bw_reset_pressed(0)) {
+        /* Released: drop the down flag so bw_serve() may close the window if
+         * its deadline already passed while the key was held too briefly. */
+        bw_key_down_at = 0;
+        bw_key_platform->key_down = 0;
+        return;
+    }
+    /* Physically down. Publish it to bw_serve() so the window deadline is
+     * deferred until this hold either completes or the key is released. */
+    bw_key_platform->key_down = 1;
     if (!bw_key_down_at) {
         char hold[12];
         bw_key_down_at = now ? now : 1u;   /* 0 is the "not held" sentinel */
@@ -339,6 +348,7 @@ static int __attribute__((unused)) bw_key_monitor_start(struct bw_platform *p) {
     bw_key_step = -1;
     bw_key_led_state = -1;
     p->key_entry = 0;
+    p->key_down = 0;
     /* Register evidence: U-Boot leaves the field at 00; we claim only the
      * 2-bit field as GPIO, verify the readback, then sample DATA read-only. */
     bw_gate_hex_string(orig, hex);
@@ -371,6 +381,7 @@ static int __attribute__((unused)) bw_key_monitor_start(struct bw_platform *p) {
 static void __attribute__((unused)) bw_key_monitor_stop(struct bw_platform *p) {
     if (!bw_key_monitoring) return;
     bw_key_monitoring = 0;
+    p->key_down = 0;
     p->poll = bw_key_net_poll;
     if (!p->key_entry) { bw_led_off(); bw_led_restore(); }
     *(volatile uint32_t *)BW_RESET_PINMUX = bw_key_mux_orig;
