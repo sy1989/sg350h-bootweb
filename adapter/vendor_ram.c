@@ -78,6 +78,20 @@
 #if (BW_PLATFORM_F7005) + (BW_PLATFORM_SG350H) > 1
 #error "pick exactly one platform"
 #endif
+/* How long the SG350H port re-scan may keep re-running the vendor port scan
+ * while it waits for a link (see bw_eth_poll_frames). It has to outlast the
+ * boot window plus its link-wait allowance, otherwise the window can still be
+ * open while nothing is re-enabling the port any more. */
+#ifndef BW_PORTSCAN_MS
+#define BW_PORTSCAN_MS (BW_BOOT_WINDOW_MS + BW_LINK_WAIT_MS + 5000u)
+#endif
+/* How long entry may wait for lan1's copper link before running the vendor
+ * port init (see bw_gpy211_revive). This is NOT the entry window: it runs
+ * before the window is armed, so a slow link only delays bootweb, it never
+ * eats into the time the operator has to press Reset or open the page. */
+#ifndef BW_COPPER_WAIT_MS
+#define BW_COPPER_WAIT_MS 20000u
+#endif
 /* F7005MV3 and SG350H share the runtime-discovery attach. The SG350H vendor
  * U-Boot (2021.01, 2024-10-14) is unencrypted so static addresses are
  * theoretically recoverable, but none of the eth_current/nand_info/RX-hook
@@ -362,6 +376,14 @@ static struct {
     void (*receive)(void *, const void *, size_t);
     void *context;
 } bw_rx;
+/* Set by bw_rx_hook_c() the first time U-Boot's recv() hands us a frame. This
+ * is the only signal that proves the whole lan1 path (GPY211C -> Uni SerDes ->
+ * XPCS -> XMAC0 -> NPU) is alive, and it covers the port the operator really
+ * plugs into: bw_eth_ports_enabled() only reads the four GE ports (lan2..lan4),
+ * never XMAC0. Two consumers: the SG350H re-scan loop (stop rescanning once
+ * frames flow) and the boot window (do not let the deadline expire while
+ * nothing can arrive yet). */
+static volatile int bw_rx_seen;
 static struct bw_ethernet bw_eth_ops;
 static uint32_t bw_random_state = 0x840d1f00u;
 
@@ -1156,6 +1178,9 @@ void bw_rx_hook_c(void *address, int length) {
 #endif
     uint8_t copy[BW_MAX_FRAME];
     if (length < 14 || (unsigned)length > BW_MAX_FRAME) return;
+    /* Reaches here only for a frame the NPU actually handed to U-Boot's recv(),
+     * so it is proof the RX path is up -- see bw_rx_seen. */
+    bw_rx_seen = 1;
 #if BW_VENDOR_DEBUG
     if (rxlog < 6) {
         const uint8_t *p = (const uint8_t *)address;
@@ -1269,6 +1294,238 @@ static int bw_eth_init(void) {
     bw_copy_bytes(bw_mac, dev->mac, sizeof(bw_mac));
     return 0;
 }
+#if BW_PLATFORM_SG350H
+/* ---- bring lan1's PHY back at entry (warm reboot out of Linux) -----------
+ * A cold boot is not the only way into bootweb, and it is the only one that
+ * leaves the PHY in a usable state. The GPY211C is powered from outside the
+ * SoC: Linux powers it down when lan1 goes away on shutdown, and the warm
+ * reset that `reboot` performs does not touch it. U-Boot's board init then
+ * finds a powered-down PHY, prints "mac N link down" for every MAC, and its
+ * gpy211_init only writes the profile registers -- nothing ever powers the PHY
+ * back up, so lan1 never links and bootweb receives no frame at all (measured:
+ * a cold boot enters over lan1 inside the window, the same board after
+ * `reboot` does not, and the console never shows "phy status changed").
+ *
+ * So do it here, before the vendor init that scans the ports: reset the PHY
+ * through the same MDIO wrapper gpy211_init uses, then re-run that init so the
+ * PHY ends in the configuration U-Boot expects rather than its reset defaults.
+ * Addresses/prologues were measured on this board (2026-12-07) and every one
+ * is re-validated before the first call -- an unverified address is never
+ * jumped into, and any mismatch just leaves the old behaviour in place. */
+#define BW_UB_MDIO_WRAPPER          0x880504a4u  /* (id, phy, reg, val, flag=2, delay) */
+#define BW_UB_MDIO_WRAPPER_PROLOGUE 0xa9bf7bfdu  /* stp x29, x30, [sp, #-0x10]! */
+#define BW_UB_MDIO_GPY211_ID        0x880ab96cu  /* u8, filled by the U-Boot probe */
+#define BW_UB_GPY211_INIT           0x88053ac0u  /* no arguments, uses that id */
+#define BW_UB_GPY211_PROLOGUE       0xa9be7bfdu  /* stp x29, x30, [sp, #-0x20]! */
+#define BW_GPY211_PHY_ADDR          7u
+#define BW_GPY211_REG_BMCR          0x00u
+#define BW_GPY211_REG_BMSR          0x01u
+#define BW_GPY211_BMSR_LINK         0x0004u  /* bit2, latches low: read twice */
+#define BW_GPY211_REG_VENDOR_STATUS 0x11u    /* measured: 0x0004 with link up */
+#define BW_GPY211_BMCR_RESET        0x8000u
+#define BW_GPY211_BMCR_PWRDOWN      0x0800u  /* bit11: measured set after Linux */
+
+/* --probe-only build: measure instead of repair (see bw_sg350h_probe). */
+#ifndef BW_SG350H_PROBE_ONLY
+#define BW_SG350H_PROBE_ONLY 0
+#endif
+
+/* ---- raw C22 MDIO: the only way to SEE what the PHY really holds ----------
+ * The U-Boot mdio wrapper parks its result in a slot that is always read back
+ * as zero, so every earlier attempt was write-only: the console said "reset
+ * done" because that was our own print, never the PHY's answer. The MDIO
+ * controller is plain MMIO and is already clocked by the time bootweb runs
+ * (U-Boot printed "mdio_miiphy_initialize ok" on this very boot), so drive it
+ * directly and print the registers. Layout from 250-mdio-zx279133.patch:
+ *   +0x04 WRITE_DATA   +0x08 READ_DATA   +0x10 STATUS(bit0=DONE)
+ *   +0x14 CONTROL: reg[4:0] phy[9:5] op[11:10](1=wr 2=rd) C22[12] START[14]
+ * Read-only, no bus side effects beyond a normal C22 transaction. */
+#define BW_MDIO_IO_BASE     0x14f02000u
+#define BW_MDIO_IO_WR       (BW_MDIO_IO_BASE + 0x04u)
+#define BW_MDIO_IO_RD       (BW_MDIO_IO_BASE + 0x08u)
+#define BW_MDIO_IO_STATUS   (BW_MDIO_IO_BASE + 0x10u)
+#define BW_MDIO_IO_CONTROL  (BW_MDIO_IO_BASE + 0x14u)
+#define BW_MDIO_IO_SELECT   0x18e0u  /* C22|phy=7, no op, no start */
+#define BW_MDIO_IO_READ     0x58e0u  /* SELECT | op=2(rd) | start */
+#define BW_MDIO_IO_WRITE    0x54e0u  /* SELECT | op=1(wr) | start */
+
+/* lan1's Uni SerDes reset lines (DT: <&local_reset 4 rx>, <&local_reset 5 tx>).
+ * Measured cold boot: 0x1333 -- bits 4 and 5 both set. Measured after
+ * `reboot` out of Linux: 0x1313 -- bit5 (tx) left asserted. Nothing leaves
+ * the SoC while it is asserted, which is why every PHY-side repair so far
+ * could look right and still receive nothing. */
+#define BW_LOCAL_RESET_70       0x10e10070u
+#define BW_LOCAL_RESET_SERDES   0x0030u  /* bit4 = rx reset, bit5 = tx reset */
+
+static unsigned bw_mdio_io_in(unsigned reg) {
+    unsigned v;
+    *(volatile uint32_t *)BW_MDIO_IO_STATUS = 0u;
+    *(volatile uint32_t *)BW_MDIO_IO_CONTROL = BW_MDIO_IO_READ | (reg & 0x1fu);
+    bw_spin_ms(2u);
+    v = *(volatile uint32_t *)BW_MDIO_IO_RD;
+    *(volatile uint32_t *)BW_MDIO_IO_CONTROL = BW_MDIO_IO_SELECT | (reg & 0x1fu);
+    *(volatile uint32_t *)BW_MDIO_IO_STATUS = 0u;
+    return v & 0xffffu;
+}
+
+static void bw_mdio_io_out(unsigned reg, unsigned value) {
+    *(volatile uint32_t *)BW_MDIO_IO_WR = value;
+    *(volatile uint32_t *)BW_MDIO_IO_STATUS = 0u;
+    *(volatile uint32_t *)BW_MDIO_IO_CONTROL = BW_MDIO_IO_WRITE | (reg & 0x1fu);
+    bw_spin_ms(2u);
+    *(volatile uint32_t *)BW_MDIO_IO_CONTROL = BW_MDIO_IO_SELECT | (reg & 0x1fu);
+    *(volatile uint32_t *)BW_MDIO_IO_STATUS = 0u;
+}
+
+static void bw_mdio_report(unsigned reg) {
+    bw_log_text(" r");
+    bw_log_hex((uint64_t)reg, 2);
+    bw_log_text("=0x");
+    bw_log_hex((uint64_t)bw_mdio_io_in(reg), 4);
+}
+
+/* Read-only dump taken BEFORE anything is touched, so a cold boot and a warm
+ * reboot can be compared field by field: whatever differs is what Linux left
+ * behind, and that -- not a guess -- decides what entry has to repair. */
+static void bw_sg350h_probe(void) {
+    bw_log_text("[bootweb] probe: mdio-status=0x");
+    bw_log_hex((uint64_t)(*(volatile uint32_t *)BW_MDIO_IO_STATUS), 8);
+    bw_log_text(" topcrm-44=0x");
+    bw_log_hex((uint64_t)(*(volatile uint32_t *)0x10e10044u), 8);
+    bw_log_text(" local-reset-70=0x");
+    bw_log_hex((uint64_t)(*(volatile uint32_t *)0x10e10070u), 8);
+    bw_log_text("\r\n[bootweb] probe: phy7");
+    bw_mdio_report(0u);   /* BMCR  : bit11=pwr-down bit12=AN-en bit15=reset */
+    bw_mdio_report(1u);   /* BMSR  : bit2=link(ltch) bit8=ext-cap */
+    bw_mdio_report(2u);   /* PHYID1 */
+    bw_mdio_report(3u);   /* PHYID2 */
+    bw_mdio_report(4u);   /* ANAR  */
+    bw_mdio_report(5u);   /* ANLPAR */
+    bw_mdio_report(9u);   /* 1000BASE-T control */
+    bw_mdio_report(0x11u);/* vendor status (GPY211 link/speed lives here) */
+    bw_log_text("\r\n");
+}
+
+#if !BW_SG350H_PROBE_ONLY
+static int bw_gpy211_revive(void) {
+    static int attempted;
+    volatile uint32_t *init;
+    uint32_t rst;
+    unsigned bmcr, need_serdes, need_phy;
+    if (attempted) return 0;
+    attempted = 1;
+
+    /* Two things differ between a cold boot into bootweb and one reached by
+     * rebooting out of Linux, and both were measured on this board rather
+     * than assumed (see bw_sg350h_probe):
+     *   local-reset 0x10e10070  0x1333 cold  vs 0x1313 warm -- bit4, lan1's
+     *       serdes rx reset, is left asserted, and while it is asserted no
+     *       frame can reach the SoC whatever the PHY does;
+     *   PHY7 BMCR               0x3040 cold  vs 0x3840 warm -- bit11, power
+     *       down, is left set by Linux's phy_power_off, so the PHY is off.
+     * Repair only what is actually wrong, so a cold boot (the one path that
+     * still works) is never touched. */
+    rst = *(volatile uint32_t *)BW_LOCAL_RESET_70;
+    bmcr = bw_mdio_io_in(BW_GPY211_REG_BMCR);
+    need_serdes = ((rst & BW_LOCAL_RESET_SERDES) != BW_LOCAL_RESET_SERDES);
+    need_phy = ((bmcr & BW_GPY211_BMCR_PWRDOWN) != 0u);
+    bw_log_text("[bootweb] revive: reset70=0x");
+    bw_log_hex((uint64_t)rst, 8);
+    bw_log_text(" bmcr=0x");
+    bw_log_hex((uint64_t)bmcr, 4);
+    bw_log_text(need_serdes || need_phy ? " -> repairing\r\n"
+                                       : " -> healthy, untouched\r\n");
+    if (!need_serdes && !need_phy) return 0;
+
+    if (need_serdes) {
+        /* Read-modify-write: every other bit keeps its value, so the only
+         * change is the one measured (0x1313 -> 0x1333). 20 ms for the serdes
+         * to come back up before the PHY is asked to negotiate over it. */
+        *(volatile uint32_t *)BW_LOCAL_RESET_70 = rst | BW_LOCAL_RESET_SERDES;
+        bw_spin_ms(20u);
+        bw_log_text("[bootweb] revive: serdes rx+tx reset released 0x");
+        bw_log_hex((uint64_t)rst, 8);
+        bw_log_text(" -> 0x");
+        bw_log_hex((uint64_t)(*(volatile uint32_t *)BW_LOCAL_RESET_70), 8);
+        bw_log_text("\r\n");
+    }
+
+    if (need_phy) {
+        /* Soft reset through the controller, then read BMCR back. Every
+         * earlier attempt reported "reset done" by printing its own message;
+         * here the read-back is the evidence, and it is what makes this
+         * attempt different from diag1/2/4/5. */
+        bw_mdio_io_out(BW_GPY211_REG_BMCR, BW_GPY211_BMCR_RESET);
+        bw_spin_ms(50u);
+        bmcr = bw_mdio_io_in(BW_GPY211_REG_BMCR);
+        bw_log_text("[bootweb] revive: BMCR after reset=0x");
+        bw_log_hex((uint64_t)bmcr, 4);
+        bw_log_text("\r\n");
+        /* Back into the configuration U-Boot expects, not reset defaults. */
+        if (bw_ub_delta) {
+            init = (volatile uint32_t *)(BW_UB_GPY211_INIT + bw_ub_delta);
+            if (bw_ptr_in_uboot((uintptr_t)init) && *init == BW_UB_GPY211_PROLOGUE) {
+                bw_ub_call(BW_UB_GPY211_INIT + bw_ub_delta, 0, 0, 0, 0, 0, 0, &bw_gd_ptr);
+                bw_log_text("[bootweb] revive: gpy211 init re-run\r\n");
+            } else {
+                bw_log_text("[bootweb] revive: gpy211 init skipped\r\n");
+            }
+        }
+        bw_spin_ms(100u);
+    }
+
+    /* Wait for the copper side to finish autoneg before the caller runs the
+     * vendor init. Measured on this board: when that init runs while the link
+     * is still negotiating, it prints "mac 0..4 link down", brings the ports
+     * up in that state, and the serdes coming up later (portscan triggers it,
+     * console shows "2.5G full-duplex") still leaves rx at zero. A cold boot
+     * never hits this because U-Boot had the link up long before bootweb ran.
+     * BMSR bit2 latches low, so read twice: the first read clears the latch,
+     * the second is the current state. Bounded by BW_COPPER_WAIT_MS so an
+     * unplugged cable only costs that budget and never hangs the boot.
+     *
+     * Measured 2026-12-10 (diag8, warm reboot): 5 s was NOT enough -- the log
+     * shows "phy link NOT up after 0x1388 ms" (= 5000 ms, the printer is hex),
+     * eth_init then ran with lan1 down, and the serdes only reached 2.5G later
+     * from the re-scan, which still left rx at zero. The copper side needs to
+     * be up BEFORE the first init, so the wait is now long enough to cover a
+     * link partner that has to re-negotiate from scratch, and it prints its
+     * progress so the next measurement says exactly how long that takes. */
+    {
+        unsigned waited = 0u, up = 0u, bmsr = 0u, v11 = 0u, next_log = 0u;
+        while (waited < BW_COPPER_WAIT_MS) {
+            (void)bw_mdio_io_in(BW_GPY211_REG_BMSR); /* clear the link latch */
+            bmsr = bw_mdio_io_in(BW_GPY211_REG_BMSR);
+            if (bmsr & BW_GPY211_BMSR_LINK) { up = 1u; break; }
+            bw_spin_ms(200u);
+            waited += 200u;
+            if (waited >= next_log) {
+                v11 = bw_mdio_io_in(BW_GPY211_REG_VENDOR_STATUS);
+                if (v11 & 0x0004u) { up = 1u; break; }
+                bw_log_text("[bootweb] revive: copper wait 0x");
+                bw_log_hex((uint64_t)waited, 4);
+                bw_log_text(" ms bmsr=0x");
+                bw_log_hex((uint64_t)bmsr, 4);
+                bw_log_text(" r11=0x");
+                bw_log_hex((uint64_t)v11, 4);
+                bw_log_text("\r\n");
+                next_log = waited + 4000u;
+            }
+        }
+        bw_log_text(up ? "[bootweb] revive: phy link up after "
+                       : "[bootweb] revive: phy link NOT up after ");
+        bw_log_hex((uint64_t)waited, 4);
+        bw_log_text(" ms bmsr=0x");
+        bw_log_hex((uint64_t)bmsr, 4);
+        bw_log_text(" r11=0x");
+        bw_log_hex((uint64_t)v11, 4);
+        bw_log_text("\r\n");
+    }
+    return 0;
+}
+#endif /* !BW_SG350H_PROBE_ONLY */
+#endif /* BW_PLATFORM_SG350H */
+
 static int bw_eth_start(void *context) {
     void *bd;
     int rc;
@@ -1288,6 +1545,17 @@ static int bw_eth_start(void *context) {
      * MAC/port (verified on this board with ping). Then mark the device
      * ACTIVE (state 2) so later calls skip the redundant init. */
     if (bw_eth->state == 2) return 0;
+#if BW_PLATFORM_SG350H
+    /* Before the port scan below, not after: a powered-down PHY has to be
+     * revived first, otherwise this init again sees "link down" and disables
+     * the port it just failed to find a link on. The probe line is always
+     * printed -- it is the comparison baseline -- and the repair that follows
+     * only touches what the probe found wrong. */
+    bw_sg350h_probe();
+#if !BW_SG350H_PROBE_ONLY
+    (void)bw_gpy211_revive();
+#endif
+#endif
     bd = *(void **)bw_gd_ptr; /* gd->bd, the slot eth_init() passes */
     rc = bw_ub_call((uintptr_t)bw_eth->init, (uintptr_t)bw_eth, (uintptr_t)bd,
                     0, 0, 0, 0, &bw_gd_ptr);
@@ -1357,6 +1625,16 @@ static unsigned bw_eth_ports_enabled(void) {
     }
     return n;
 }
+/* Published to bw_serve() as platform.rx_alive: "can an inbound frame reach
+ * the listener yet?". A frame already handed to the RX hook answers that
+ * unconditionally, including for lan1, which bw_eth_ports_enabled() cannot
+ * see. Otherwise a GE port forwarding to the CPU port again is accepted as
+ * good enough, because it is what the vendor scan itself just achieved. */
+static int bw_rx_alive(void *context) {
+    (void)context;
+    if (bw_rx_seen) return 1;
+    return bw_eth_ports_enabled() != 0;
+}
 /* Re-run the vendor eth init so its port scan can re-enable a port whose PHY
  * finished auto-negotiation after the first scan had already disabled it. The
  * board-init one-shot flag is set by now, so this is one mdelay(200) plus the
@@ -1384,30 +1662,47 @@ static int bw_eth_poll_frames(void *context, void (*receive)(void *, const void 
     if (!bw_eth || !receive) return -1;
 #if BW_PLATFORM_SG350H
     /* Drive the port re-scan from here instead of from start(): the PHY link
-     * comes up an unpredictable time after the first scan (measured ~20 s on
-     * this board, long after a fixed delay would have expired), and only a
-     * scan that sees the new link state re-enables the port. Stop as soon as
-     * any port reports enabled. */
+     * comes up an unpredictable time AFTER the first scan, and only a scan
+     * that sees the new link state re-enables the port.
+     *
+     * Two corrections over the first version, both measured on hardware
+     * (warm reboot out of Linux, lan1 cable in, serial log):
+     *   - The stop test used to be bw_eth_ports_enabled() alone, which reads
+     *     only the four GE ports (lan2..lan4). lan1 is XMAC0 and is not one of
+     *     them, so a lan1-only cable kept the count at 0 and the loop burned
+     *     its fixed 24 scans (~17 s) and then stopped rescanning for good --
+     *     any link arriving later could never be enabled. A received frame is
+     *     now equally valid proof, and it covers lan1.
+     *   - The budget is wall time (BW_PORTSCAN_MS), not a scan count, because
+     *     the cadence is not the thing the link honours.
+     * Rescanning as a whole stays: removing it (earlier experiment) left the
+     * port disabled and bootweb received nothing at all. */
     {
-        static uint64_t next_scan;
-        static unsigned scans;
+        static uint64_t next_scan, scan_end;
+        static int finished;
         uint64_t now = bw_milliseconds(0);
-        if (!next_scan) next_scan = now + 400u;
-        if (scans < 24u && now >= next_scan) {
-            if (bw_eth_ports_enabled() == 0) {
+        if (!next_scan) {
+            next_scan = now + 400u;
+            scan_end = now + BW_PORTSCAN_MS;
+        }
+        if (!finished && now >= next_scan) {
+            if (bw_rx_seen || bw_eth_ports_enabled() != 0) {
+                finished = 1; /* frames flow (or a GE port forwards): the race is over */
+            } else if (now < scan_end) {
                 int sc = bw_eth_rescan_ports();
                 (void)sc; /* only the debug build prints it */
-                scans++;
                 next_scan = now + 700u;
 #if BW_VENDOR_DEBUG
                 bw_log_text("[bootweb] portscan rc=0x");
                 bw_log_hex((uint64_t)(uint32_t)sc, 8);
                 bw_log_text(" enabled=0x");
                 bw_log_hex((uint64_t)bw_eth_ports_enabled(), 8);
+                bw_log_text(" rx=0x");
+                bw_log_hex((uint64_t)bw_rx_seen, 1);
                 bw_log_text("\r\n");
 #endif
             } else {
-                scans = 24u; /* a port is forwarding again: nothing left to do */
+                finished = 1; /* budget spent without a link: boot, never spin forever */
             }
         }
     }
@@ -1562,6 +1857,14 @@ int bw_vendor_probe(struct bw_platform *p) {
     p->milliseconds = bw_milliseconds;
     p->reboot = bw_no_reboot;
     p->stop_requested = bw_no_stop;
+#if BW_PLATFORM_SG350H
+    /* Lets bw_serve() keep the entry window open while the PHY is still
+     * negotiating, bounded by BW_LINK_WAIT_MS. Only this board has the slow
+     * lan1 bring-up the probe exists for. */
+    p->rx_alive = bw_rx_alive;
+#else
+    p->rx_alive = 0;
+#endif
 #if BW_PLATFORM_SG350H && BW_VENDOR_RAM_ENABLE
     p->ram_boot = bw_ram_boot; /* fail-closed until /api/ram-boot validates a FIT */
 #else

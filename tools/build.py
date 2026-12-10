@@ -75,9 +75,26 @@ def main():
                              "starts the service; once started it stays until reboot. No entry by "
                              "the deadline means a normal boot. 0 disables the automatic window "
                              "so only `bootm 0x93000000 serve` starts the service")
+    parser.add_argument("--link-wait-ms", type=int, default=30000, metavar="MS",
+                        help="extra time the entry window may wait for the lan1 PHY to finish "
+                             "negotiating before its deadline is allowed to expire (default "
+                             "30000, 0 = fixed deadline). The window itself is unchanged: this "
+                             "only covers the case where no frame can arrive yet, so a reboot "
+                             "out of Linux is not a race against a dead link")
     parser.add_argument("--vendor-debug", action="store_true",
                         help="print the vendor attach trace on the console (ethstate/ethinit rc/"
                              "rxhook slot/poll rc); BW_VENDOR_DEBUG=1. Diagnostics only")
+    parser.add_argument("--copper-wait-ms", type=int, default=20000, metavar="MS",
+                        help="SG350H only: how long entry waits for lan1's copper link to come up "
+                             "before running the vendor port init (default 20000). This runs BEFORE "
+                             "the entry window is armed, so it delays bootweb but never shortens "
+                             "the time available to press Reset or open the page")
+    parser.add_argument("--probe-only", action="store_true",
+                        help="SG350H only: entry reads the lan1 PHY registers and the reset/gate "
+                             "state through raw MDIO and prints them, touching NOTHING; the PHY "
+                             "revive is compiled out. A cold boot and a warm reboot then differ "
+                             "only by what Linux left behind, which is the measurement, not a "
+                             "guess. BW_SG350H_PROBE_ONLY=1")
     args = parser.parse_args()
     if args.allow_uboot_write and args.unadapted:
         parser.error("--allow-uboot-write needs the device build: --unadapted has no attach, "
@@ -93,6 +110,10 @@ def main():
         parser.error("--port must be 1..65535")
     if args.window_ms < 0:
         parser.error("--window-ms must be 0 or more (0 disables the automatic entry window)")
+    if args.link_wait_ms < 0:
+        parser.error("--link-wait-ms must be 0 or more (0 keeps the deadline fixed)")
+    if args.copper_wait_ms < 0:
+        parser.error("--copper-wait-ms must be 0 or more (0 skips the copper-link wait)")
     ipv4 = 0
     for part in parts:
         ipv4 = (ipv4 << 8) | int(part)
@@ -114,9 +135,19 @@ def main():
                                  "-dirty" if _git("status", "--porcelain") else "")
     net_flags = ["-DBW_IPV4=%uu" % ipv4, "-DBW_PORT=%du" % args.port,
                  "-DBW_BOOT_WINDOW_MS=%du" % args.window_ms,
+                 "-DBW_LINK_WAIT_MS=%du" % args.link_wait_ms,
+                 "-DBW_COPPER_WAIT_MS=%du" % args.copper_wait_ms,
                  '-DBW_VERSION="' + build_version + '"']
+    if args.probe_only:
+        net_flags.append("-DBW_SG350H_PROBE_ONLY=1u")
     print("bootweb version: " + build_version)
     print("bootweb window: %d ms (Reset hold: BW_RESET_HOLD_MS = 3 s, fixed)" % args.window_ms)
+    print("bootweb link wait: %d ms extra while no frame can arrive (0 = fixed deadline)"
+          % args.link_wait_ms)
+    print("bootweb copper wait: %d ms at entry for lan1's PHY link (0 = no wait)"
+          % args.copper_wait_ms)
+    if args.probe_only:
+        print("bootweb entry: PROBE ONLY -- lan1 PHY/reset registers are printed, nothing is touched")
     build = ROOT / ".build"
     build.mkdir(exist_ok=True)
     flags = ["-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-fno-builtin",

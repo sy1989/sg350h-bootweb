@@ -58,6 +58,17 @@ struct bw_platform {
      * BW_RESET_HOLD_MS instead of having a late press silently discarded.
      * This is a physical-only extension: no network request can set it. */
     uint32_t key_down;
+    /* Optional "can a frame arrive at all" probe, polled by bw_serve() only
+     * while the boot window is open and unarmed. Returns non-zero once the
+     * adapter has proof that the receive path is alive: a switch port is
+     * forwarding to the CPU port again, or a frame was already received.
+     * While it returns 0 the link is still negotiating, so inbound packets
+     * cannot reach the listener and a fixed deadline would expire unused
+     * (see BW_LINK_WAIT_MS). bw_serve() slides the deadline forward for at
+     * most BW_LINK_WAIT_MS in that case, then lets it expire normally.
+     * NULL = no gating: the deadline is fixed, exactly as before, and that
+     * is what every test adapter and the non-SG350H platforms use. */
+    int (*rx_alive)(void *context);
 };
 BW_API int bw_serve(struct bw_platform *);
 int bw_vendor_attach(struct bw_platform *, int argc, char *const argv[]);

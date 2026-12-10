@@ -87,6 +87,21 @@
 #ifndef BW_RESET_HOLD_MS
 #define BW_RESET_HOLD_MS 3000u
 #endif
+/* How long the window may additionally wait for the receive path to come
+ * alive before its deadline is allowed to expire (0 = a fixed deadline).
+ * A frame physically cannot arrive while the PHY has not finished auto-
+ * negotiation, so on the SG350H a fixed 10 s window is a race: measured on
+ * this board, a cold boot links inside the window, but a reboot out of Linux
+ * leaves the GPY211C needing a fresh negotiation that finishes after it --
+ * the operator then sees "Reset works, the network never answers", and the
+ * window burns unused. While the adapter's rx_alive() reports "nothing can
+ * arrive yet" bw_serve() therefore slides the deadline forward, but never
+ * past window_ms + BW_LINK_WAIT_MS, so an unplugged cable still boots. The
+ * only cost is boot time in that no-link case; the window itself is still
+ * exactly BW_BOOT_WINDOW_MS once the link is live. */
+#ifndef BW_LINK_WAIT_MS
+#define BW_LINK_WAIT_MS 30000u
+#endif
 
 /* Only the two SG350H tables exist: the ZWRT/ImmortalWrt table and the stock
  * vendor table for the same hardware. The enum keeps the historical values

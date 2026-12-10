@@ -45,6 +45,11 @@ struct server {
      * failed" (-1), because the two need completely different fixes. */
     char env_error[BW_ERROR_SIZE];
     uint64_t window_end;
+    /* Hard stop for the rx_alive() slide: window_end is pushed forward while
+     * the adapter reports "a frame cannot arrive yet", but never beyond this,
+     * so a device with no cable still boots after window_ms + BW_LINK_WAIT_MS
+     * instead of waiting for a link that will never come. */
+    uint64_t window_cap;
 };
 struct output {char data[6144];size_t n;int overflow;};
 static void append(struct output *o,const char *s) {
@@ -1426,8 +1431,12 @@ int bw_serve(struct bw_platform *p) {
     bw_set_poll(watchdog,&s);
     /* Only the unattended entry gets a window: the explicit `serve` flag
      * leaves window_ms at 0, so the service never times out. */
-    if(p->window_ms&&p->milliseconds)
+    if(p->window_ms&&p->milliseconds) {
         s.window_end=p->milliseconds(p->context)+p->window_ms;
+        /* Only the rx_alive() slide may move the deadline, and only up to the
+         * cap. Without that callback both stay as they always were. */
+        s.window_cap=s.window_end+BW_LINK_WAIT_MS;
+    }
     for(;;) {
         if(p->stop_requested&&p->stop_requested(p->context))break;
         p->poll(p->context);
@@ -1489,6 +1498,18 @@ int bw_serve(struct bw_platform *p) {
         /* Hand-back points, both deliberately AFTER any queued task has run:
          * never abandon an erase/write that the operator already confirmed. */
         if(s.boot_requested) {s.phase="boot";break;}
+        /* While the adapter reports that no frame can arrive yet (the PHY is
+         * still negotiating, which on the SG350H lan1 outlasts a fixed window
+         * after a reboot out of Linux), the deadline is slid forward so the
+         * full window survives until the receive path is alive. Bounded by
+         * window_cap: a device with no cable boots after window_ms +
+         * BW_LINK_WAIT_MS instead of hanging. Only a platform that publishes
+         * rx_alive() gets this; without it the deadline is fixed. */
+        if(s.window_end&&!s.seen&&p->rx_alive&&!p->rx_alive(p->context)) {
+            uint64_t slide=p->milliseconds(p->context)+p->window_ms;
+            if(slide>s.window_cap)slide=s.window_cap;
+            if(slide>s.window_end)s.window_end=slide;
+        }
         /* An unarmed window that expires is a normal boot. Once armed,
          * window_end is 0, so an active recovery session is never cut.
          * Exception: the Reset key is physically down. A press that began

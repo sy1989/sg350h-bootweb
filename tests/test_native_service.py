@@ -41,7 +41,8 @@ def sg350h_env_block(variables):
 
 class MemoryHTTP:
     def __init__(self, lib, *, capabilities=0, layout="d840n-ubi", sg350h_restore=False,
-                 window_ms=0, key_at=None, key_down_at=None, autostop=True, nand=None):
+                 window_ms=0, key_at=None, key_down_at=None, autostop=True, nand=None,
+                 rx_alive_at=None, clock_step=32, schedule=None):
         # Only SG350H tables exist in this tree, and the sole service DLL fails
         # closed on any other layout (bw_serve -> -1). The D840N/F7005 fixtures
         # left over from the retired multi-board builds cannot exercise a real
@@ -59,6 +60,16 @@ class MemoryHTTP:
         # window deadline.
         self.key_at = key_at
         self.key_down_at = key_down_at
+        # platform.rx_alive() stand-in: the SG350H adapter reports "no frame can
+        # arrive yet" until the PHY has negotiated. rx_alive_at is the fake ms
+        # at which that flips to "alive"; None installs no callback at all
+        # (platforms/tests without the probe keep a fixed deadline), and
+        # float("inf") models a cable that never links.
+        self.rx_alive_at = rx_alive_at
+        self.clock_step = clock_step
+        # Requests that may only be offered to the server once the fake clock
+        # has reached a mark, e.g. a browser that appears after the link.
+        self.schedule = list(schedule or [])
         self.logs = []
         self.log_cb = LOG(self.log_line)
         f7005 = layout == "f7005"
@@ -93,6 +104,12 @@ class MemoryHTTP:
                                  1 if f7005 else 2 if sg350h else 0, *self.callbacks)
         self.platform.window_ms = window_ms
         self.platform.log = self.log_cb
+        # Keep the callback object alive on self: a bare INIT(...) handed to
+        # ctypes can be collected while bw_serve() still holds the pointer.
+        self.rx_alive_cb = None
+        if rx_alive_at is not None:
+            self.rx_alive_cb = INIT(self.rx_alive)
+            self.platform.rx_alive = self.rx_alive_cb
 
     def add(self, method, path, body=b"", *, declared=None, host="192.168.9.1", origin=None,
             token=None, disconnect_reply=False):
@@ -172,13 +189,20 @@ class MemoryHTTP:
 
     def poll(self, ctx):
         self.polls += 1
-        if self.polls % 32 == 0:
+        if self.clock_step and self.polls % self.clock_step == 0:
             self.clock += 1
+        while self.schedule and self.clock >= self.schedule[0][0]:
+            self.schedule.pop(0)[1]()
         if self.key_down_at is not None:
             self.platform.key_down = int(self.clock >= self.key_down_at and
                                         (self.key_at is None or self.clock < self.key_at))
         if self.key_at is not None and self.clock >= self.key_at:
             self.platform.key_entry = 1
+
+    def rx_alive(self, ctx):
+        # The adapter's answer to "could a frame reach the listener yet?".
+        # float("inf") never comes true, i.e. a cable that never links.
+        return int(self.clock >= self.rx_alive_at)
 
     def log_line(self, text):
         self.logs.append(text.decode("utf-8", "replace"))
@@ -1701,6 +1725,43 @@ class SG350HBootWindowTests(unittest.TestCase):
         self.assertEqual(transport.run(), 0)
         self.assertEqual(transport.responses, [])
         self.assertEqual(transport.nand.events, [])
+
+    def test_window_waits_for_the_link_before_it_expires(self):
+        # The SG350H defect this models: after a reboot out of Linux the lan1
+        # PHY negotiates for longer than the window, no frame can arrive while
+        # it does, and the old fixed deadline burned the window unused -- so
+        # "Reset works, the network never answers". With the adapter's
+        # rx_alive() probe the deadline slides until the RX path is alive and
+        # a browser arriving afterwards still enters the service.
+        transport = self.transport(rx_alive_at=8, clock_step=4)
+        transport.schedule.append((9, lambda: transport.add("GET", "/recover")))
+        transport.schedule.append((10, lambda: transport.add("POST", "/api/boot", b"")))
+        self.assertEqual(transport.run(), 0)
+        self.assertEqual([r["status"] for r in transport.responses], [302, 202])
+        self.assertGreaterEqual(transport.clock, 9,
+                                "the window must still be open after its original deadline")
+        self.assertEqual(transport.responses[0]["headers"][b"Location"], b"/")
+
+    def test_link_wait_is_bounded_so_a_dead_cable_still_boots(self):
+        # No link ever: the slide must stop at window_ms + BW_LINK_WAIT_MS and
+        # hand the boot back. Otherwise an unplugged cable would keep the
+        # recovery service up forever.
+        transport = self.transport(rx_alive_at=float("inf"), clock_step=1)
+        self.assertEqual(transport.run(), 0)
+        self.assertEqual(transport.responses, [])
+        limit = 5 + 30000          # window_ms in transport(), then BW_LINK_WAIT_MS
+        self.assertGreaterEqual(transport.clock, 5, "it never waited beyond the plain window")
+        self.assertLessEqual(transport.clock, limit + 1, "the wait is bounded")
+
+    def test_link_probe_cannot_block_an_armed_service(self):
+        # Once /recover has armed the service window_end is 0, so the probe is
+        # not even consulted: work in the page continues with a dead link.
+        transport = self.transport(rx_alive_at=float("inf"))
+        transport.add("GET", "/recover")
+        transport.add("GET", "/api/state")
+        transport.add("POST", "/api/boot", b"")
+        self.assertEqual(transport.run(), 0)
+        self.assertEqual([r["status"] for r in transport.responses], [302, 200, 202])
 
     def test_only_the_recover_page_may_arm_the_service(self):
         transport = self.transport()

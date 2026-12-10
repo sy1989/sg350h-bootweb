@@ -23,6 +23,7 @@
 - 3.3V USB-TTL，只接 `GND`/`TX`/`RX`（TX↔RX 交叉），**不接 VCC**；串口 `115200 8N1`，流控 None。
 - 电脑有线网卡设 `192.168.1.100/24`（网关可空），TFTP 服务放行 UDP 69，镜像放 TFTP 根目录，网线接光猫 2.5G 口。
 - U-Boot 默认 `ipaddr=192.168.1.1`、`serverip=192.168.1.100`；不一致就按 `printenv` 的结果 `setenv`。
+- **断电后等 5 秒以上再上电**：关机后立刻开机，lan1 的 GPY211C 电源没放干净、等同于 warm reset，U-Boot 自己的 `ping`/`tftpboot` 会一边打印 `Loading:` 一边卡死（实测必现，等一会儿就正常）。刷机前先确认 `=>` 下 `ping 192.168.1.100` 有回包，再 `tftpboot`。
 
 步骤：
 
@@ -126,6 +127,8 @@ sync; reboot
 
 日常进入就三步：设备上电 → 开机 10 秒内浏览器开 `http://192.168.1.2/recover`（或按住 Reset 满 3 秒后直接开 `http://192.168.1.2/`）→ 页面出现。错过窗口就照常启动系统，断电重试即可，没有副作用。
 
+从 ZWRT 里 `reboot` 进来的那次，窗口会晚一点才开：bootweb 要先等 lan1 的 PHY 和铜缆链路起来（见下一节），串口打出 `window open: ...` 之后再开始计 10 秒；所以按 Reset 或开页面都请从**看到 `window open` 那一行**算起，而不是从上电算起。
+
 窗口内 ICMP 由 lwIP 应答，`ping 192.168.1.2` 可先确认设备在线。`POST /api/boot`（页面「启动已安装系统」）不写 flash、不重启，直接把控制权交回 bootcmd。
 
 进门来源会写进日志，方便调试：串口与 `GET /api/log` 都有 `[bootweb] entry: /recover (HTTP) (Reset hold 3000 ms, window 10000 ms)`（Reset 键进入时 trigger 是 `reset-key`，TTL `serve` 是 `serve`），`/api/state` 的 `entry` 字段和页面「设备信息」的「进入方式」也显示同一个结论。
@@ -133,6 +136,43 @@ sync; reboot
 Reset 键：gpio0 line0 = pinctrl pin14，mux 在 `0x10e20000[30:29]`（GPIO = 01），DATA 在 `0x10d10014` bit0（低 = 按下）。厂商 U-Boot 从不使用这个键，开机时该字段是 `00`，所以窗口期间做一次「读原值 → 写 01 → 读回校验 → 每次网络轮询采样 → 窗口结束写回原值」，只碰这 2 位，**不写 DIR 和输出寄存器**；claim 读回校验失败只关闭按键触发，`/recover` 仍可用。日志会打印 `[bootweb] reset: mux=xxxxxxxx ... data=xxxxxxxx`，那一行就是这套映射的现场证据。
 
 注意：设备进入 ZWRT 系统后会从 DHCP 拿地址（实测常见是 `192.168.1.2` 或由上级路由分配），bootweb 窗口期间固定 `192.168.1.2`。
+
+### 从 ZWRT 里 `reboot` 进入与 lan1 的 PHY
+
+lan1（2.5G，GPY211C）是**上一手怎么关机决定成败**的那个口，三种上电方式并不等价：
+
+| 上电方式 | 实测残留状态 | 结果 |
+|---|---|---|
+| 断电冷启动（断电等几秒） | `local-reset 0x10e10070 = 0x1333`、PHY7 `BMCR = 0x3040`（上电、AN 已开） | 厂商 U-Boot 的 `gpy211 init` 一配就 link up，窗口内可进 |
+| ZWRT 里 `reboot`（warm reset） | `0x1313`（serdes tx 复位还按着不放）、`BMCR = 0x3840`（bit11 = 掉电，Linux `phy_power_off` 留下的） | 厂商 init 只写 profile、不负责上电，串口全程 `mac N link down`、没有一条 `phy status changed`，lan1 不通 |
+| 关机后**立刻**上电 | 等同于 warm reset：电源没放干净，PHY 没真正掉电复位 | 连 U-Boot 自己的 `tftpboot` 都卡在 `Loading:`，无法刷机 |
+
+所以 bootweb 在自己建网络之前，先按**测出来的**两个残留位做修复，修完再让厂商 init 去扫端口：
+
+1. `local-reset 0x10e10070` 的 bit4/bit5（DT 的 serdes rx/tx 复位）不全为 1 时，读改写置回 `0x30`（实测 `0x1313 -> 0x1333`），等 20 ms；
+2. PHY7 `BMCR` bit11（掉电）为 1 时，经 MDIO 控制器写 `0x8000` 软复位，**读回验证**（实测回到 `0x3040`），再重跑 U-Boot 的 `gpy211_init` 把厂商配置写回去；
+3. **等铜缆侧真正 link up 之后**才调厂商 `eth->init`。
+
+第 3 步的顺序是关键，也是最初几版失败的真正原因：厂商端口启停是**边沿触发**的（扫描看到「phy status changed」才 `port_enable`，看到 down 才 `port_disable`）。如果 init 在链路还 down 时跑，lan1 的端口会被关掉；之后 serdes 才升到 2.5G，再扫描时状态「没有变化」，于是没有任何代码去重新打开它 —— 串口上是「`mac 4 phy status changed: 2.5G full-duplex` 但 rx 一直是 0」。冷启动之所以没有这个问题，是因为 U-Boot 的 `Net:` 阶段早就把链路拉起来了。等待上限由 `--copper-wait-ms` 控制（默认 20 s，`0` = 不等）。
+
+串口会打印这段的现场证据（只在发现异常时动手，冷启动打 `healthy, untouched`，一个字节不改）：
+
+```
+[bootweb] probe: mdio-status=0x00000000 topcrm-44=0x00000311 local-reset-70=0x00001313
+[bootweb] probe: phy7 r00=0x3840 r01=0x7949 r02=0x67c9 r03=0xde10 r04=0x0de1 r05=0xcde1 r09=0x0200 r11=0x0000
+[bootweb] revive: reset70=0x00001313 bmcr=0x3840 -> repairing
+[bootweb] revive: serdes rx+tx reset released 0x00001313 -> 0x00001333
+[bootweb] revive: BMCR after reset=0x3040
+ gpy211 init OK! mdio:mdio1
+[bootweb] revive: gpy211 init re-run
+[bootweb] revive: phy link up after 0x1f40 ms bmsr=0x796d r11=0x0004
+```
+
+判读要点：`BMCR` 回到 `0x3040` 说明 PHY 真的出来了（这是读回来的值，不是自己打印的结论）；`BMSR` bit2 与 `r11` bit2 是链路证据；`topcrm-44` 实测冷热都是 `0x311`，所以 serdes 时钟门从来不是问题。另注意串口里的毫秒数是**十六进制**且不带 `0x`（`1388` = 5000 ms）。
+
+MDIO 与寄存器的读法是绕过厂商 wrapper、直接驱动 MDIO 控制器（`0x14f02000`，`+0x04` 写、`+0x08` 读、`+0x10` STATUS、`+0x14` CONTROL），因为那个 wrapper 的返回值恒被清零，用它写等于盲写。布局取自内核 `250-mdio-zx279133.patch`；`--probe-only` 编译只读不写的探针版，用来看冷/热启动的差异。
+
+窗口侧还有一条配套规则：`--link-wait-ms`（默认 `30000`）允许窗口在「还不可能收到包」时顺延，最多顺延这么多，链路一通就恢复正常计时；`0` 则退化为固定窗口。它只是给链路留余地，**不能**把永远不 up 的口变成 up —— 那种情况要靠上面的 revive，或者按住 Reset 3 秒硬进。另外端口重扫（`bw_eth_rescan_ports`）在窗口期间一直跑着作兜底，收帧或端口转发即停。
 
 ## 三、怎么使用（页面功能）
 
@@ -269,6 +309,8 @@ python tools/mk_sg350h_img.py                 # -> out/bootweb-sg350h.img
 | `--ip A.B.C.D` | `192.168.1.2` | 恢复服务地址；故意避开厂商 U-Boot 的 ipaddr，电脑可同时保留两个网段 |
 | `--port N` | `80` | 恢复服务 TCP 端口 |
 | `--window-ms N` | `10000` | 开机后的进入窗口（毫秒）；`0` 关闭自动窗口，只认 `bootm … serve`。按住 Reset 满 3 秒是固定常量，不随此值变 |
+| `--link-wait-ms N` | `30000` | 窗口在「还收不到包」时最多顺延多少毫秒（给 lan1 的 PHY 协商留余地）；`0` = 固定窗口。窗口本身不变，只影响等待，见「从 ZWRT 里 `reboot` 进入与 lan1 的 PHY」 |
+| `--copper-wait-ms N` | `20000` | 建网络**之前**最多等 lan1 铜缆侧完成协商多少毫秒；发生在窗口 arm 之前，只推迟 bootweb 出现，不占用按 Reset / 开页面的 10 秒。`0` = 不等。见「从 ZWRT 里 `reboot` 进入与 lan1 的 PHY」 |
 | `--allow-uboot-write {code,all}` | 不加（锁定档 0） | 解锁 U-Boot 区，三档差别见下文；裸写参数等价于 `all` |
 | `--sg350h-base SHA256` | 本机实测值 | 覆盖 `0x0..0x20000` BTL 指纹；指纹不符拒绝启动 |
 | `--vendor-debug` | 关 | 串口打印 vendor attach 诊断（ethstate/ethinit/rxhook/poll 返回码）；仅诊断用 |
@@ -454,6 +496,7 @@ nand write 0x93000000 0x200000 <0x200000 或 0x400000>
 4. 原厂 kernel0 的整机 FIT 内嵌 6 个 flat_dt，包级 DTB 提取只接受单个 flat_dt，这类 FIT 暂不能直接作包成员。
 5. `tools/page.py` 的预算检查在服务端跑：预算一超表现是「页面 500」，改页面后先 `python tools/page.py > /dev/null` 过一遍。
 6. `test_bootweb.HttpTests` 的两个 loopback 用例（`test_disconnect_after_confirmation_continues_once_and_status_stays_available`、`test_real_loopback_server_upload_fail_and_locked_confirm`）仍用已退役的 `d840n-ubi` 布局起 demo 服务，报 `layout has no configured base fingerprint`（布局表已移除），与 SG350H 无关。`tools/verify.py` 会把 `offline_pass` 记为 `false`。SG350H 专属套件（`test_bootweb.py -k SG350H`，29 项）与原生服务套件（`test_native_service.py`，56 项）均全绿；本机资源紧张时全量跑偶发 `MemoryError`，单跑或重跑即过。
+7. **关机后立刻上电，厂商 U-Boot 自己的网络不可用**：GPY211C 在电源没放干净时不会真正复位，`ping`/`tftpboot` 会卡在 `Loading:`。这是板级上电时序，不是 bootweb 能修的（bootweb 里那段 PHY 修复只作用于 bootweb 建网络之前）；刷机前断电等 5 秒以上即可。
 
 ## 源码与文档
 
