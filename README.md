@@ -174,6 +174,16 @@ MDIO 与寄存器的读法是绕过厂商 wrapper、直接驱动 MDIO 控制器�
 
 窗口侧还有一条配套规则：`--link-wait-ms`（默认 `30000`）允许窗口在「还不可能收到包」时顺延，最多顺延这么多，链路一通就恢复正常计时；`0` 则退化为固定窗口。它只是给链路留余地，**不能**把永远不 up 的口变成 up —— 那种情况要靠上面的 revive，或者按住 Reset 3 秒硬进。另外端口重扫（`bw_eth_rescan_ports`）在窗口期间一直跑着作兜底，收帧或端口转发即停。
 
+### 网络静默构建 `--reset-only`
+
+默认镜像在开机窗口里就已经把网络建起来（`eth_init` → GPY211C revive → lwIP → RX hook），这样 `/recover` 和 Reset 长按两条路都能立刻服务。若现场反馈 bootweb 影响 2.5G，可用 `python tools/build.py --reset-only` 生成**网络静默**镜像（产物 `out/bootweb-sg350h-resetonly.img`，不覆盖默认镜像）：
+
+- 开机只跑只读的 `bw_vendor_probe()`（读 NAND/U-Boot，不碰 PHY），然后进入 `--window-ms`（默认 10 秒）的窗口，**这段时间完全不建网络**：不 `eth_init`、不 revive GPY211C、不启 lwIP、不挂 RX hook。此时 `p->poll` 仍是 `bw_no_poll`。
+- 窗口内直接轮询 Reset GPIO（`0x10d10014` bit0，低有效；只改 pinmux 的 2-bit 字段并验证回读，退出恢复原值，不碰 DIR/输出寄存器）。满 3 秒才 `bw_vendor_net()` 建网络并进服务，且进服务后窗口时长视为 0（一旦由按键触发就服务到重启）；超时或按键未达 3 秒则原样返回 U-Boot，lan1 保持厂商 U-Boot 留下的状态交给内核 —— 这正是 `mxl-gpy` 的 `soft_reset` 期望接管的输入。
+- 这个构建**没有 `/recover` 网络触发**：窗口里没有监听，网页自动进不去。要进服务只能按住 Reset 3 秒，或从串口 `nand read …; bootm 0x93000000 serve` 强制进（后者与默认构建一样会建网络）。
+- 串口窗口提示从 `GET /recover, or hold Reset …` 变为 `reset-only window: … ms (no network) -- hold Reset … ms`；超时打印 `no hold, continuing boot (network untouched)`。据此可确认跑的是静默镜像。
+- 刷写方式与默认镜像相同（同一个 bootweb 分区 `0x4300000`，`nand write` 0x80000），只是换 `.img` 文件；bootcmd 不用改。
+
 ## 三、怎么使用（页面功能）
 
 页面左栏六个页：**系统刷写**、**分区刷写**、**内存引导**、**整片写**、**bootweb 与 env**、**自检**，是同一文档的显示切换，切回来时文件选择、日志都还在。侧栏按「恢复功能 / 高级功能 / 系统」分组：系统刷写、整片写属恢复功能，分区刷写、内存引导、bootweb 与 env 属高级功能，自检属系统。ZWRT 表（bootweb 装完就是这个布局）下「系统刷写」排在「分区刷写」上面，并且就是打开时停在的页；原厂表保持「整片写 → 分区刷写 → 系统刷写」的顺序、默认停在「分区刷写」。「NAND 布局」下拉在六个页里都常驻最上面（它决定写入按哪张表校验），只有下面的分区列表属于「分区刷写」页（列表按 `mtd1（boot）` 的写法排，mtd 编号在左成列、名称在括号里，点一下跳到对应卡片；卡片上仍写 `boot（mtd1）`，因为读卡片先看分区名）；选中 ZWRT 表时「整片写」按钮不出现（那一页固定按原厂表切片）。左栏顶部切换三张表：跟随设备 / 原厂 14 分区 / ZWRT 7 分区。`GET /api/layouts` 一次取回两张表。
@@ -311,6 +321,7 @@ python tools/mk_sg350h_img.py                 # -> out/bootweb-sg350h.img
 | `--window-ms N` | `10000` | 开机后的进入窗口（毫秒）；`0` 关闭自动窗口，只认 `bootm … serve`。按住 Reset 满 3 秒是固定常量，不随此值变 |
 | `--link-wait-ms N` | `30000` | 窗口在「还收不到包」时最多顺延多少毫秒（给 lan1 的 PHY 协商留余地）；`0` = 固定窗口。窗口本身不变，只影响等待，见「从 ZWRT 里 `reboot` 进入与 lan1 的 PHY」 |
 | `--copper-wait-ms N` | `20000` | 建网络**之前**最多等 lan1 铜缆侧完成协商多少毫秒；发生在窗口 arm 之前，只推迟 bootweb 出现，不占用按 Reset / 开页面的 10 秒。`0` = 不等。见「从 ZWRT 里 `reboot` 进入与 lan1 的 PHY」 |
+| `--reset-only` | 关 | **网络静默**构建：开机只做只读 probe，不 init 网络、不 revive GPY211C、不挂 RX hook；在 `--window-ms` 窗口内纯 GPIO 轮询 Reset，满 3 秒才建网络进服务，否则原样交棒给内核（lan1 保持厂商 U-Boot 留下的状态）。`bootm 0x93000000 serve` 仍强制进服务。产物带 `-resetonly` 后缀，不覆盖默认镜像。见下文「网络静默构建」 |
 | `--allow-uboot-write {code,all}` | 不加（锁定档 0） | 解锁 U-Boot 区，三档差别见下文；裸写参数等价于 `all` |
 | `--sg350h-base SHA256` | 本机实测值 | 覆盖 `0x0..0x20000` BTL 指纹；指纹不符拒绝启动 |
 | `--vendor-debug` | 关 | 串口打印 vendor attach 诊断（ethstate/ethinit/rxhook/poll 返回码）；仅诊断用 |

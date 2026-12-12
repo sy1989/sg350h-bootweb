@@ -1,5 +1,16 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 #include "platform.h"
+/* Reset-only entry (tools/build.py --reset-only): the network is NOT brought
+ * up by default. After the read-only probe the image waits inside the same
+ * BW_BOOT_WINDOW_MS, polling ONLY the Reset GPIO -- no eth_init, no GPY211C
+ * revive, no lwIP, no RX hook. A BW_RESET_HOLD_MS hold then starts the
+ * network and the service; no hold returns to U-Boot with lan1 untouched, so
+ * the kernel receives the PHY/SerDes state exactly as the vendor U-Boot left
+ * it. This is the build for sites that saw 2.5G trouble and want bootweb to
+ * stay completely off the wire unless a human explicitly asks for it. */
+#ifndef BW_RESET_ONLY
+#define BW_RESET_ONLY 0
+#endif
 extern unsigned char __bss_start[],__bss_end[];
 /* Lives in .data (a non-zero initialiser keeps it out of BSS), so the wipe
  * below cannot clear the value captured on the first instructions. */
@@ -389,6 +400,92 @@ static void __attribute__((unused)) bw_key_monitor_stop(struct bw_platform *p) {
     bw_entry_emit(p, "\r\n[bootweb] service exited: continuing boot\r\n");
 }
 
+#if BW_RESET_ONLY
+/* Reset-only entry window. Runs AFTER the read-only probe but BEFORE any
+ * network work: p->poll is still bw_no_poll, eth is not initialized, and no
+ * GPY211C/lan1 register is touched. Poll the Reset GPIO directly on the same
+ * clock the service uses. A completed BW_RESET_HOLD_MS hold returns 1 (the
+ * caller then brings up the network); expiry or a failed mux claim returns 0,
+ * which is a plain boot with lan1 exactly as vendor U-Boot left it.
+ * Only the 2-bit mux field and the read-only DATA register are touched; the
+ * mux is always restored on the way out, DIR/output are never written. */
+static int bw_reset_only_window(struct bw_platform *p, uint32_t window_ms) {
+    volatile uint32_t *pinmux = (volatile uint32_t *)BW_RESET_PINMUX;
+    volatile uint32_t *data = (volatile uint32_t *)BW_RESET_DATA;
+    uint32_t orig = *pinmux;
+    uint64_t start, now, down_at = 0;
+    int step = -1, led = -1, entered = 0;
+    char hex[9], win[12], hold_s[12];
+
+    bw_gate_dec_string(window_ms, win);
+    bw_gate_dec_string(BW_RESET_HOLD_MS, hold_s);
+    bw_entry_emit(p, "\r\n[bootweb] reset-only window: "); bw_entry_emit(p, win);
+    bw_entry_emit(p, " ms (no network) -- hold Reset "); bw_entry_emit(p, hold_s);
+    bw_entry_emit(p, " ms to start service\r\n");
+
+    /* Claim the pinmux field as GPIO and verify the readback. A failed claim
+     * disables the key trigger but never blocks the boot. */
+    bw_gate_hex_string(orig, hex);
+    bw_entry_emit(p, "[bootweb] reset: mux="); bw_entry_emit(p, hex);
+    if ((orig & BW_RESET_MUX_MASK) == BW_RESET_MUX_GPIO) {
+        bw_entry_emit(p, " pin=gpio\r\n");
+    } else {
+        *pinmux = (orig & ~BW_RESET_MUX_MASK) | BW_RESET_MUX_GPIO;
+        if ((*pinmux & BW_RESET_MUX_MASK) != BW_RESET_MUX_GPIO) {
+            bw_gate_hex_string(*pinmux, hex);
+            bw_entry_emit(p, " claim failed="); bw_entry_emit(p, hex);
+            bw_entry_emit(p, ", restoring\r\n");
+            *pinmux = orig;
+            return 0;
+        }
+        bw_gate_hex_string(*pinmux, hex);
+        bw_entry_emit(p, " claimed="); bw_entry_emit(p, hex);
+        bw_entry_emit(p, "\r\n");
+    }
+    bw_gate_hex_string(*data, hex);
+    bw_entry_emit(p, "[bootweb] reset: data="); bw_entry_emit(p, hex);
+    bw_entry_emit(p, (*data & BW_RESET_BIT) ? " released\r\n" : " pressed\r\n");
+
+    bw_led_init();
+    start = bw_gate_milliseconds(0);
+    for (;;) {
+        now = bw_gate_milliseconds(0);
+        /* # heartbeat per 500 ms + 250 ms LED, so an operator can see that
+         * the hold is being counted. Both use the service clock. */
+        if ((int)((now - start) / 500u) != step) {
+            step = (int)((now - start) / 500u);
+            bw_gate_putc('#');
+        }
+        if (bw_led_ready) {
+            int on = ((now - start) / 250u) & 1u ? 0 : 1;
+            if (on != led) { led = on; bw_led_cb(0, on); }
+        }
+        if (!bw_reset_pressed(0)) {
+            down_at = 0;               /* released: drop a partial hold */
+        } else {
+            if (!down_at) {
+                down_at = now ? now : 1u;
+                bw_entry_emit(p, "\r\n[bootweb] reset: key down, hold ");
+                bw_entry_emit(p, hold_s);
+                bw_entry_emit(p, " ms ...\r\n");
+            } else if (now - down_at >= BW_RESET_HOLD_MS) {
+                entered = 1;
+                bw_entry_log(p, "reset-key");
+                bw_led_service_ready();
+                break;
+            }
+        }
+        if (now - start >= window_ms) break;
+    }
+    *pinmux = orig;                    /* always restore, held or not */
+    if (!entered) {
+        bw_led_off(); bw_led_restore();
+        bw_entry_emit(p, "\r\n[bootweb] reset-only: no hold, continuing boot (network untouched)\r\n");
+    }
+    return entered;
+}
+#endif /* BW_RESET_ONLY */
+
 int bootweb_entry(int argc,char *const argv[]) {
     struct bw_platform p;unsigned char *b;int force,i;
     /* U-Boot enters here with x18 = gd. This image is built without a reserved
@@ -415,6 +512,34 @@ int bootweb_entry(int argc,char *const argv[]) {
     /* Read-only bring-up first: nothing a key or a packet does may change what
      * this image is allowed to touch. Every failure below is a normal boot. */
     if(bw_vendor_probe(&p)) {bw_led_off();bw_led_restore();return 0;}
+#if BW_RESET_ONLY
+    /* Reset-only build: do NOT touch the network on a normal boot. The
+     * explicit `serve` flag stays as the TTL console override and still
+     * initializes the network. Otherwise poll the Reset GPIO in a plain
+     * window while p->poll is still bw_no_poll; only a completed hold brings
+     * up eth/lwIP. No hold means lan1 is handed to the kernel untouched. */
+    if(force) {
+        if(bw_vendor_net(&p)) {bw_led_off();bw_led_restore();return 0;}
+        bw_led_init();bw_led_service_ready();
+        bw_entry_log(&p,"serve");
+        return bw_serve(&p);           /* window_ms = 0: run until reboot */
+    }
+#if BW_PLATFORM_SG350H && BW_BOOT_WINDOW_MS
+    if(p.layout==BW_LAYOUT_SG350H||p.layout==BW_LAYOUT_SG350H_STOCK) {
+        if(!bw_reset_only_window(&p,BW_BOOT_WINDOW_MS)) return 0;
+        /* Hold completed: now, and only now, bring up the network. The key
+         * was sampled with the network down, so install the normal lwIP poll
+         * hook via bw_vendor_net(); no bw_key_monitor_start() here (its poll
+         * wrapper would replace lwIP and there is no /recover trigger). */
+        if(bw_vendor_net(&p)) {bw_led_off();bw_led_restore();return 0;}
+        /* window_ms stays 0: once armed by the key, serve until reboot. */
+        return bw_serve(&p);
+    }
+#endif
+    /* --window-ms 0 or non-SG350H: no GPIO window, no network, no service. */
+    bw_led_off();bw_led_restore();
+    return 0;
+#else
     /* The network MUST be up before the window starts: both triggers are
      * served from the very same bw_serve() loop, so neither may block the
      * other. That is the whole point of the single-window design. */
@@ -437,6 +562,7 @@ int bootweb_entry(int argc,char *const argv[]) {
         return 0;
     }
 #endif
+#endif /* BW_RESET_ONLY */
     /* --window-ms 0 (or a non-SG350H build): no automatic entry at all, only
      * the explicit `serve` above. p.window_ms stays 0. */
     bw_led_off();bw_led_restore();

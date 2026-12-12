@@ -95,6 +95,14 @@ def main():
                              "revive is compiled out. A cold boot and a warm reboot then differ "
                              "only by what Linux left behind, which is the measurement, not a "
                              "guess. BW_SG350H_PROBE_ONLY=1")
+    parser.add_argument("--reset-only", action="store_true",
+                        help="SG350H only: build a network-silent image. After the read-only "
+                             "probe the network is NOT initialized: eth_init/GPY211C revive/lwIP/"
+                             "RX hook are skipped on a normal boot. A Reset hold for "
+                             "BW_RESET_HOLD_MS inside the window starts the network and service; "
+                             "no hold hands lan1 to the kernel exactly as U-Boot left it. The "
+                             "`bootm 0x93000000 serve` console override still forces service. "
+                             "Output name gets a -resetonly suffix. BW_RESET_ONLY=1")
     args = parser.parse_args()
     if args.allow_uboot_write and args.unadapted:
         parser.error("--allow-uboot-write needs the device build: --unadapted has no attach, "
@@ -148,6 +156,9 @@ def main():
           % args.copper_wait_ms)
     if args.probe_only:
         print("bootweb entry: PROBE ONLY -- lan1 PHY/reset registers are printed, nothing is touched")
+    if args.reset_only:
+        print("bootweb entry: RESET ONLY -- network is silent until a Reset hold; "
+              "no hold leaves lan1 untouched for the kernel")
     build = ROOT / ".build"
     build.mkdir(exist_ok=True)
     flags = ["-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-fno-builtin",
@@ -222,6 +233,14 @@ def main():
                 name += "-ubootcode"
             elif uboot_mode == 2:
                 name += "-ubootwrite"
+            if args.reset_only:
+                # Network-silent flavour: entry waits in a GPIO-only window
+                # before touching eth/lwIP. Kept as a separate output so the
+                # default dual-trigger image is never overwritten. Append to
+                # flags (not net_flags): flags was already expanded from
+                # net_flags before this point.
+                flags.append("-DBW_RESET_ONLY=1")
+                name += "-resetonly"
             attach = [str(ROOT / "adapter/vendor_ram.c"), *define]
         elf = build / (name + ".elf")
         ld = ROOT / "adapter/standalone.ld"
