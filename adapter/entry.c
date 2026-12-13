@@ -109,6 +109,7 @@ int atoi(const char *s) {
  * ABI call, so it stays self-contained. */
 #define BW_GATE_UART_BASE 0x10d0d000u
 #define BW_GATE_UART_DR   0x04u
+#define BW_GATE_UART_FR   0x14u   /* ZTE variant: FR at +0x14, not PL011 0x18 */
 static void bw_gate_putc(char c) {
     volatile uint32_t *dr = (volatile uint32_t *)(BW_GATE_UART_BASE + BW_GATE_UART_DR);
     uint32_t gap = 200000u;
@@ -116,6 +117,28 @@ static void bw_gate_putc(char c) {
     while (gap--) __asm__ volatile("nop");
 }
 static void bw_gate_puts(const char *s) { while (*s) bw_gate_putc(*s++); }
+/* Non-blocking read of one serial character, for the window's "press any key
+ * to enter" trigger. Register layout is taken from the vendor boot.bin serial
+ * routines (0x88001a00 getc / 0x88001a24 tstc, base 0x10d0d000), not guessed:
+ *   FR +0x14 bit4 = 1 -> RX FIFO empty; 0 -> a byte is waiting.
+ *   DR +0x04       -> read that byte (this consumes it).
+ * tstc was verified as `ldr w,[x,#0x14]; eor #0x10; ubfx #4,1` (returns
+ * !FR.bit4). We never touch baud/mux/FIFO config: U-Boot owns the UART and has
+ * already initialized it; we only poll two registers. Returns -1 when empty. */
+static int bw_gate_uart_key(void) {
+    volatile uint32_t *fr = (volatile uint32_t *)(BW_GATE_UART_BASE + BW_GATE_UART_FR);
+    volatile uint32_t *dr = (volatile uint32_t *)(BW_GATE_UART_BASE + BW_GATE_UART_DR);
+    if (*fr & 0x10u) return -1;          /* bit4 set = RX empty */
+    return (int)(*dr & 0xffu);           /* consume the pending byte */
+}
+/* Discard bytes already sitting in RX at window open. Without this, the
+ * trailing Enter of the command that launched bootm (or autoboot noise) would
+ * be taken as an immediate "key pressed" and drop us into the service on every
+ * boot. Bounded so a stuck-low RXFE can never hang entry. */
+static void bw_gate_uart_drain(void) {
+    int guard = 64;
+    while (guard-- && bw_gate_uart_key() >= 0) { }
+}
 /* Fixed-width hex into a string, so the pinmux evidence goes through p->log
  * (UART + /api/log ring) instead of only the UART. */
 static void bw_gate_hex_string(uint32_t v, char out[9]) {
@@ -241,10 +264,90 @@ static void bw_led_off(void) { }
 static void bw_led_restore(void) { }
 static void bw_led_service_ready(void) { }
 #else
-/* SG350H: the LED GPIOs have not been bench-measured, so these stubs exist only
- * to make bootweb_entry's calls compile away to nothing. bw_led_ready and
- * bw_led_cb are still defined because the Reset gate builds a common
- * bw_entry_io; they just never light anything. */
+/* SG350H LED handling.
+ *
+ * Normal builds keep the historical no-op stubs: the front-panel GPIOs were
+ * never fully bench-measured, and writing them is exactly what disturbs
+ * GPY211C in the foreign F7005-derived tree, so we do not touch them.
+ *
+ * The reset-only build is different -- it has no network/ping feedback, so the
+ * boot window needs a visible cue. We use the two lamps the vendor U-Boot has
+ * ALREADY configured as GPIO outputs in its early init (verified in boot.bin:
+ * 0x880085cc sets gpio3 DIR bit15, 0x880086a8 sets gpio2 DIR bit2):
+ *   PON = gpio3.15 (green, active-low)  bank 0x10d100c0 bit15
+ *   LOS = gpio2.2  (red,   active-low)  bank 0x10d10080 bit2
+ * Both are plain SoC GPIOs -- a DIFFERENT hardware block from MDIO1
+ * (0x14f02000) and the Uni-SerDes (0x10e10070) that carry lan1. We only ever
+ * write ONE bit to the bank's SET/CLEAR registers; pinmux and DIR are never
+ * written, and the exact pre-window levels are restored on exit. Nothing in
+ * here can reach the 2.5G PHY.
+ *
+ * The 250 ms cadence comes from bw_reset_only_window's heartbeat, so the
+ * two lamps alternate green/red as a two-step chase for the whole window. */
+#if BW_RESET_ONLY
+#define BW_CHASE_PON_BANK  0x10d100c0u
+#define BW_CHASE_PON_BIT   0x8000u        /* gpio3.15 */
+#define BW_CHASE_LOS_BANK  0x10d10080u
+#define BW_CHASE_LOS_BIT   0x0004u        /* gpio2.2  */
+/* DATA reads the current level; SET/CLEAR are write-1-to-act. All three are
+ * 16-bit in this controller (the kernel driver uses readw/writew). */
+#define BW_CHASE_PON_DATA  (BW_CHASE_PON_BANK + 0x14u)
+#define BW_CHASE_LOS_DATA  (BW_CHASE_LOS_BANK + 0x14u)
+#define BW_CHASE_PON_SET   (BW_CHASE_PON_BANK + 0x18u)
+#define BW_CHASE_PON_CLR   (BW_CHASE_PON_BANK + 0x1cu)
+#define BW_CHASE_LOS_SET   (BW_CHASE_LOS_BANK + 0x18u)
+#define BW_CHASE_LOS_CLR   (BW_CHASE_LOS_BANK + 0x1cu)
+static int bw_led_ready;
+static uint16_t bw_chase_orig_pon, bw_chase_orig_los;
+static void bw_led_apply(int on) {
+    /* active-low: writing 1 to CLEAR drives the line low = lamp lit. */
+    if (on) { /* green on, red off */
+        *(volatile uint16_t *)BW_CHASE_PON_CLR = BW_CHASE_PON_BIT;
+        *(volatile uint16_t *)BW_CHASE_LOS_SET = BW_CHASE_LOS_BIT;
+    } else {  /* red on, green off */
+        *(volatile uint16_t *)BW_CHASE_PON_SET = BW_CHASE_PON_BIT;
+        *(volatile uint16_t *)BW_CHASE_LOS_CLR = BW_CHASE_LOS_BIT;
+    }
+}
+static int bw_led_init(void) {
+    if (bw_led_ready) return 1;
+    bw_chase_orig_pon = *(volatile uint16_t *)BW_CHASE_PON_DATA & BW_CHASE_PON_BIT;
+    bw_chase_orig_los = *(volatile uint16_t *)BW_CHASE_LOS_DATA & BW_CHASE_LOS_BIT;
+    bw_led_ready = 1;
+    return 1;
+}
+static void bw_led_cb(void *context, int on) {
+    (void)context;
+    if (bw_led_ready) bw_led_apply(on);
+}
+static void bw_led_off(void) {
+    if (!bw_led_ready) return;
+    *(volatile uint16_t *)BW_CHASE_PON_SET = BW_CHASE_PON_BIT; /* both high = off */
+    *(volatile uint16_t *)BW_CHASE_LOS_SET = BW_CHASE_LOS_BIT;
+}
+static void bw_led_restore(void) {
+    if (!bw_led_ready) return;
+    if (bw_chase_orig_pon) *(volatile uint16_t *)BW_CHASE_PON_SET = BW_CHASE_PON_BIT;
+    else                   *(volatile uint16_t *)BW_CHASE_PON_CLR = BW_CHASE_PON_BIT;
+    if (bw_chase_orig_los) *(volatile uint16_t *)BW_CHASE_LOS_SET = BW_CHASE_LOS_BIT;
+    else                   *(volatile uint16_t *)BW_CHASE_LOS_CLR = BW_CHASE_LOS_BIT;
+    bw_led_ready = 0;
+}
+static void bw_led_delay_ms(unsigned ms) {
+    uint64_t t0 = bw_gate_milliseconds(0);
+    while (bw_gate_milliseconds(0) - t0 < ms) { }
+}
+/* Reset held -> service armed: three quick blinks (chase stopped), then all
+ * lamps off. This is the "window closed, service is up" cue. */
+static void bw_led_service_ready(void) {
+    if (!bw_led_ready) return;
+    bw_led_apply(1); bw_led_delay_ms(100);
+    bw_led_apply(0); bw_led_delay_ms(100);
+    bw_led_apply(1); bw_led_delay_ms(100);
+    bw_led_off();
+}
+#else
+/* SG350H normal builds: LED GPIOs not bench-measured -- no-op stubs. */
 static int bw_led_ready;
 static void __attribute__((unused)) bw_led_apply(int on) { (void)on; }
 static void bw_led_cb(void *context, int on) { (void)context; (void)on; }
@@ -252,6 +355,7 @@ static int bw_led_init(void) { return 0; }
 static void bw_led_off(void) { }
 static void bw_led_restore(void) { }
 static void bw_led_service_ready(void) { }
+#endif
 #endif
 #endif
 
@@ -292,8 +396,8 @@ static void bw_window_log(struct bw_platform *p) {
     bw_gate_dec_string(BW_BOOT_WINDOW_MS, win);
     bw_gate_dec_string(BW_RESET_HOLD_MS, hold);
     bw_entry_emit(p, "\r\n[bootweb] window open: "); bw_entry_emit(p, win);
-    bw_entry_emit(p, " ms -- GET /recover, or hold Reset "); bw_entry_emit(p, hold);
-    bw_entry_emit(p, " ms\r\n");
+    bw_entry_emit(p, " ms -- GET /recover, hold Reset "); bw_entry_emit(p, hold);
+    bw_entry_emit(p, " ms, or press any key\r\n");
 }
 static void bw_entry_log(struct bw_platform *p, const char *trigger) {
     char win[12], hold[12];
@@ -319,6 +423,12 @@ static void bw_key_pump(void *context) {
     if (bw_led_ready) {
         int on = ((now - bw_key_window_at) / 250u) & 1u ? 0 : 1;
         if (on != bw_key_led_state) { bw_key_led_state = on; bw_led_cb(0, on); }
+    }
+    if (bw_gate_uart_key() >= 0) {
+        bw_key_platform->key_entry = 1;   /* bw_serve() arms on its next loop */
+        bw_entry_log(bw_key_platform, "uart-key");
+        bw_led_service_ready();
+        return;
     }
     if (!bw_reset_pressed(0)) {
         /* Released: drop the down flag so bw_serve() may close the window if
@@ -360,6 +470,7 @@ static int __attribute__((unused)) bw_key_monitor_start(struct bw_platform *p) {
     bw_key_led_state = -1;
     p->key_entry = 0;
     p->key_down = 0;
+    bw_gate_uart_drain();   /* ignore bytes left over from the boot command */
     /* Register evidence: U-Boot leaves the field at 00; we claim only the
      * 2-bit field as GPIO, verify the readback, then sample DATA read-only. */
     bw_gate_hex_string(orig, hex);
@@ -421,7 +532,7 @@ static int bw_reset_only_window(struct bw_platform *p, uint32_t window_ms) {
     bw_gate_dec_string(BW_RESET_HOLD_MS, hold_s);
     bw_entry_emit(p, "\r\n[bootweb] reset-only window: "); bw_entry_emit(p, win);
     bw_entry_emit(p, " ms (no network) -- hold Reset "); bw_entry_emit(p, hold_s);
-    bw_entry_emit(p, " ms to start service\r\n");
+    bw_entry_emit(p, " ms or press any key to start service\r\n");
 
     /* Claim the pinmux field as GPIO and verify the readback. A failed claim
      * disables the key trigger but never blocks the boot. */
@@ -447,6 +558,7 @@ static int bw_reset_only_window(struct bw_platform *p, uint32_t window_ms) {
     bw_entry_emit(p, (*data & BW_RESET_BIT) ? " released\r\n" : " pressed\r\n");
 
     bw_led_init();
+    bw_gate_uart_drain();               /* drop any pre-window serial bytes */
     start = bw_gate_milliseconds(0);
     for (;;) {
         now = bw_gate_milliseconds(0);
@@ -459,6 +571,12 @@ static int bw_reset_only_window(struct bw_platform *p, uint32_t window_ms) {
         if (bw_led_ready) {
             int on = ((now - start) / 250u) & 1u ? 0 : 1;
             if (on != led) { led = on; bw_led_cb(0, on); }
+        }
+        if (bw_gate_uart_key() >= 0) {
+            entered = 1;
+            bw_entry_log(p, "uart-key");
+            bw_led_service_ready();
+            break;
         }
         if (!bw_reset_pressed(0)) {
             down_at = 0;               /* released: drop a partial hold */

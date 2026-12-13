@@ -52,7 +52,7 @@
    saveenv
    ```
    `; zxboot` 是兜底：10 秒窗口内没人访问 `/recover`、也没按住 Reset 3 秒，就继续启动原系统。镜像超过 512 KiB 时，把 `nand read` 的长度一起改成实际值（128 KiB 对齐）。
-7. 断电重启验证：开机后 10 秒内访问 `http://192.168.1.2/recover`，或按住 Reset 键满 3 秒后打开 `http://192.168.1.2/` 进页面；错过窗口就照常启动系统，下次再试。
+7. 断电重启验证：开机后 10 秒内访问 `http://192.168.1.2/recover`，或按住 Reset 键满 3 秒，或在串口敲任意键，然后打开 `http://192.168.1.2/` 进页面；错过窗口就照常启动系统，下次再试。
 
 回退：`setenv bootcmd 'zxboot'; saveenv`，就回到原厂启动链；`0x4300000` 的镜像留着不影响启动。
 
@@ -121,17 +121,18 @@ sync; reboot
 
 | 入口 | 行为 |
 |---|---|
-| `bootm 0x93000000`（bootcmd 写法） | 开机后开**一个 10 秒窗口**：网络先起来，窗口内任意时刻 `GET /recover` 或按住 Reset 满 3 秒都能激活服务；其它请求一律 403 且不延长窗口。激活后常驻到重启（刷机不会被计时器掐断）；窗口到点无人触发则返回，bootcmd 继续启动系统 |
+| `bootm 0x93000000`（bootcmd 写法） | 开机后开**一个 10 秒窗口**：网络先起来，窗口内任意时刻 `GET /recover`、按住 Reset 满 3 秒、或在串口敲任意键都能激活服务；其它请求一律 403 且不延长窗口。激活后常驻到重启（刷机不会被计时器掐断）；窗口到点无人触发则返回，bootcmd 继续启动系统 |
 | 窗口内按住 Reset 3 秒 | 与 `/recover` **并行**：按键在网络轮询钩子里采样，10 秒内任意时刻开始按都算。窗口到期时只要 Reset 还**按着**，就继续等它按满 3 秒，不会因为时间到把这次按键丢掉（例如第 8 秒按下、第 11 秒按满也算）；中途松手则放弃、窗口照常结束。激活后直接访问 `/` 就是页面，不需要 `/recover` |
+| 窗口内串口敲任意键 | 与上面两条**并行**：bootweb 直接轮询 UART 状态寄存器（`0x10d0d014` FR bit4，厂商 U-Boot 串口例程实测布局；DR 在 `0x10d0d004`），收到一个字节就立即激活服务，比 Reset 长按更快。窗口开启瞬间会先排空 RX，启动命令残留的回车不会被误当成按键。日志 trigger 为 `uart-key` |
 | `bootm 0x93000000 serve` | 常驻服务，TTL 手动进入，不设窗口 |
 
-日常进入就三步：设备上电 → 开机 10 秒内浏览器开 `http://192.168.1.2/recover`（或按住 Reset 满 3 秒后直接开 `http://192.168.1.2/`）→ 页面出现。错过窗口就照常启动系统，断电重试即可，没有副作用。
+日常进入就三步：设备上电 → 开机 10 秒内浏览器开 `http://192.168.1.2/recover`（或按住 Reset 满 3 秒、或在串口敲任意键，然后直接开 `http://192.168.1.2/`）→ 页面出现。错过窗口就照常启动系统，断电重试即可，没有副作用。
 
 从 ZWRT 里 `reboot` 进来的那次，窗口会晚一点才开：bootweb 要先等 lan1 的 PHY 和铜缆链路起来（见下一节），串口打出 `window open: ...` 之后再开始计 10 秒；所以按 Reset 或开页面都请从**看到 `window open` 那一行**算起，而不是从上电算起。
 
 窗口内 ICMP 由 lwIP 应答，`ping 192.168.1.2` 可先确认设备在线。`POST /api/boot`（页面「启动已安装系统」）不写 flash、不重启，直接把控制权交回 bootcmd。
 
-进门来源会写进日志，方便调试：串口与 `GET /api/log` 都有 `[bootweb] entry: /recover (HTTP) (Reset hold 3000 ms, window 10000 ms)`（Reset 键进入时 trigger 是 `reset-key`，TTL `serve` 是 `serve`），`/api/state` 的 `entry` 字段和页面「设备信息」的「进入方式」也显示同一个结论。
+进门来源会写进日志，方便调试：串口与 `GET /api/log` 都有 `[bootweb] entry: /recover (HTTP) (Reset hold 3000 ms, window 10000 ms)`（Reset 键进入时 trigger 是 `reset-key`，串口按键是 `uart-key`，TTL `serve` 是 `serve`），`/api/state` 的 `entry` 字段和页面「设备信息」的「进入方式」也显示同一个结论。
 
 Reset 键：gpio0 line0 = pinctrl pin14，mux 在 `0x10e20000[30:29]`（GPIO = 01），DATA 在 `0x10d10014` bit0（低 = 按下）。厂商 U-Boot 从不使用这个键，开机时该字段是 `00`，所以窗口期间做一次「读原值 → 写 01 → 读回校验 → 每次网络轮询采样 → 窗口结束写回原值」，只碰这 2 位，**不写 DIR 和输出寄存器**；claim 读回校验失败只关闭按键触发，`/recover` 仍可用。日志会打印 `[bootweb] reset: mux=xxxxxxxx ... data=xxxxxxxx`，那一行就是这套映射的现场证据。
 
@@ -180,8 +181,9 @@ MDIO 与寄存器的读法是绕过厂商 wrapper、直接驱动 MDIO 控制器�
 
 - 开机只跑只读的 `bw_vendor_probe()`（读 NAND/U-Boot，不碰 PHY），然后进入 `--window-ms`（默认 10 秒）的窗口，**这段时间完全不建网络**：不 `eth_init`、不 revive GPY211C、不启 lwIP、不挂 RX hook。此时 `p->poll` 仍是 `bw_no_poll`。
 - 窗口内直接轮询 Reset GPIO（`0x10d10014` bit0，低有效；只改 pinmux 的 2-bit 字段并验证回读，退出恢复原值，不碰 DIR/输出寄存器）。满 3 秒才 `bw_vendor_net()` 建网络并进服务，且进服务后窗口时长视为 0（一旦由按键触发就服务到重启）；超时或按键未达 3 秒则原样返回 U-Boot，lan1 保持厂商 U-Boot 留下的状态交给内核 —— 这正是 `mxl-gpy` 的 `soft_reset` 期望接管的输入。
-- 这个构建**没有 `/recover` 网络触发**：窗口里没有监听，网页自动进不去。要进服务只能按住 Reset 3 秒，或从串口 `nand read …; bootm 0x93000000 serve` 强制进（后者与默认构建一样会建网络）。
-- 串口窗口提示从 `GET /recover, or hold Reset …` 变为 `reset-only window: … ms (no network) -- hold Reset … ms`；超时打印 `no hold, continuing boot (network untouched)`。据此可确认跑的是静默镜像。
+- 这个构建**没有 `/recover` 网络触发**：窗口里没有监听，网页自动进不去。要进服务可以按住 Reset 3 秒、**在串口敲任意键**（和 Reset 并行，同样不碰网络），或从串口 `nand read …; bootm 0x93000000 serve` 强制进（后者与默认构建一样会建网络）。
+- 串口窗口提示从 `GET /recover, or hold Reset …` 变为 `reset-only window: … ms (no network) -- hold Reset … ms or press any key to start service`；超时打印 `no hold, continuing boot (network untouched)`。据此可确认跑的是静默镜像。
+- 窗口期间 **PON(绿) / LOS(红) 两灯交替**快闪（250 ms 一换，`gpio3.15` / `gpio2.2`，都只写各自的 SET/CLEAR 单 bit，退出时恢复原电平），看到进服务的瞬间快闪三次后熄灭；窗口结束或超时则熄灭并恢复。这是网络静默版没有 ping 反馈时的可视化提示。
 - 刷写方式与默认镜像相同（同一个 bootweb 分区 `0x4300000`，`nand write` 0x80000），只是换 `.img` 文件；bootcmd 不用改。
 
 ## 三、怎么使用（页面功能）
@@ -321,7 +323,7 @@ python tools/mk_sg350h_img.py                 # -> out/bootweb-sg350h.img
 | `--window-ms N` | `10000` | 开机后的进入窗口（毫秒）；`0` 关闭自动窗口，只认 `bootm … serve`。按住 Reset 满 3 秒是固定常量，不随此值变 |
 | `--link-wait-ms N` | `30000` | 窗口在「还收不到包」时最多顺延多少毫秒（给 lan1 的 PHY 协商留余地）；`0` = 固定窗口。窗口本身不变，只影响等待，见「从 ZWRT 里 `reboot` 进入与 lan1 的 PHY」 |
 | `--copper-wait-ms N` | `20000` | 建网络**之前**最多等 lan1 铜缆侧完成协商多少毫秒；发生在窗口 arm 之前，只推迟 bootweb 出现，不占用按 Reset / 开页面的 10 秒。`0` = 不等。见「从 ZWRT 里 `reboot` 进入与 lan1 的 PHY」 |
-| `--reset-only` | 关 | **网络静默**构建：开机只做只读 probe，不 init 网络、不 revive GPY211C、不挂 RX hook；在 `--window-ms` 窗口内纯 GPIO 轮询 Reset，满 3 秒才建网络进服务，否则原样交棒给内核（lan1 保持厂商 U-Boot 留下的状态）。`bootm 0x93000000 serve` 仍强制进服务。产物带 `-resetonly` 后缀，不覆盖默认镜像。见下文「网络静默构建」 |
+| `--reset-only` | 关 | **网络静默**构建：开机只做只读 probe，不 init 网络、不 revive GPY211C、不挂 RX hook；在 `--window-ms` 窗口内纯 GPIO 轮询 Reset（满 3 秒）或 UART 按键（任意键），触发后才建网络进服务，否则原样交棒给内核（lan1 保持厂商 U-Boot 留下的状态）。窗口期 PON/LOS 双灯交替提示；`bootm 0x93000000 serve` 仍强制进服务。产物带 `-resetonly` 后缀，不覆盖默认镜像。见下文「网络静默构建」 |
 | `--allow-uboot-write {code,all}` | 不加（锁定档 0） | 解锁 U-Boot 区，三档差别见下文；裸写参数等价于 `all` |
 | `--sg350h-base SHA256` | 本机实测值 | 覆盖 `0x0..0x20000` BTL 指纹；指纹不符拒绝启动 |
 | `--vendor-debug` | 关 | 串口打印 vendor attach 诊断（ethstate/ethinit/rxhook/poll 返回码）；仅诊断用 |
