@@ -183,7 +183,7 @@ MDIO 与寄存器的读法是绕过厂商 wrapper、直接驱动 MDIO 控制器�
 - 窗口内直接轮询 Reset GPIO（`0x10d10014` bit0，低有效；只改 pinmux 的 2-bit 字段并验证回读，退出恢复原值，不碰 DIR/输出寄存器）。满 3 秒才 `bw_vendor_net()` 建网络并进服务，且进服务后窗口时长视为 0（一旦由按键触发就服务到重启）；超时或按键未达 3 秒则原样返回 U-Boot，lan1 保持厂商 U-Boot 留下的状态交给内核 —— 这正是 `mxl-gpy` 的 `soft_reset` 期望接管的输入。
 - 这个构建**没有 `/recover` 网络触发**：窗口里没有监听，网页自动进不去。要进服务可以按住 Reset 3 秒、**在串口敲任意键**（和 Reset 并行，同样不碰网络），或从串口 `nand read …; bootm 0x93000000 serve` 强制进（后者与默认构建一样会建网络）。
 - 串口窗口提示从 `GET /recover, or hold Reset …` 变为 `reset-only window: … ms (no network) -- hold Reset … ms or press any key to start service`；超时打印 `no hold, continuing boot (network untouched)`。据此可确认跑的是静默镜像。
-- 窗口期间 **PON(绿) / LOS(红) 两灯交替**快闪（250 ms 一换，`gpio3.15` / `gpio2.2`，都只写各自的 SET/CLEAR 单 bit，退出时恢复原电平），看到进服务的瞬间快闪三次后熄灭；窗口结束或超时则熄灭并恢复。这是网络静默版没有 ping 反馈时的可视化提示。
+- 窗口期间用面板上**「注册/光信号」那颗双色指示灯**做跑马灯：它在**绿(注册) / 红(光信号) 两种颜色间交替**快闪（250 ms 换一次颜色）。硬件上是同一颗灯，绿色对应 PON、红色对应 LOS（`gpio3.15` / `gpio2.2` 分别驱动两种颜色，都只写各自的 SET/CLEAR 单 bit，退出时恢复原电平）。看到进服务的瞬间快闪三次后熄灭；窗口结束或超时则熄灭并恢复。这是网络静默版没有 ping 反馈时的可视化提示。
 - 刷写方式与默认镜像相同（同一个 bootweb 分区 `0x4300000`，`nand write` 0x80000），只是换 `.img` 文件；bootcmd 不用改。
 
 ## 三、怎么使用（页面功能）
@@ -323,7 +323,7 @@ python tools/mk_sg350h_img.py                 # -> out/bootweb-sg350h.img
 | `--window-ms N` | `10000` | 开机后的进入窗口（毫秒）；`0` 关闭自动窗口，只认 `bootm … serve`。按住 Reset 满 3 秒是固定常量，不随此值变 |
 | `--link-wait-ms N` | `30000` | 窗口在「还收不到包」时最多顺延多少毫秒（给 lan1 的 PHY 协商留余地）；`0` = 固定窗口。窗口本身不变，只影响等待，见「从 ZWRT 里 `reboot` 进入与 lan1 的 PHY」 |
 | `--copper-wait-ms N` | `20000` | 建网络**之前**最多等 lan1 铜缆侧完成协商多少毫秒；发生在窗口 arm 之前，只推迟 bootweb 出现，不占用按 Reset / 开页面的 10 秒。`0` = 不等。见「从 ZWRT 里 `reboot` 进入与 lan1 的 PHY」 |
-| `--reset-only` | 关 | **网络静默**构建：开机只做只读 probe，不 init 网络、不 revive GPY211C、不挂 RX hook；在 `--window-ms` 窗口内纯 GPIO 轮询 Reset（满 3 秒）或 UART 按键（任意键），触发后才建网络进服务，否则原样交棒给内核（lan1 保持厂商 U-Boot 留下的状态）。窗口期 PON/LOS 双灯交替提示；`bootm 0x93000000 serve` 仍强制进服务。产物带 `-resetonly` 后缀，不覆盖默认镜像。见下文「网络静默构建」 |
+| `--reset-only` | 关 | **网络静默**构建：开机只做只读 probe，不 init 网络、不 revive GPY211C、不挂 RX hook；在 `--window-ms` 窗口内纯 GPIO 轮询 Reset（满 3 秒）或 UART 按键（任意键），触发后才建网络进服务，否则原样交棒给内核（lan1 保持厂商 U-Boot 留下的状态）。窗口期用面板「注册/光信号」双色灯在绿/红间交替闪烁提示；`bootm 0x93000000 serve` 仍强制进服务。产物带 `-resetonly` 后缀，不覆盖默认镜像。见下文「网络静默构建」 |
 | `--allow-uboot-write {code,all}` | 不加（锁定档 0） | 解锁 U-Boot 区，三档差别见下文；裸写参数等价于 `all` |
 | `--sg350h-base SHA256` | 本机实测值 | 覆盖 `0x0..0x20000` BTL 指纹；指纹不符拒绝启动 |
 | `--vendor-debug` | 关 | 串口打印 vendor attach 诊断（ethstate/ethinit/rxhook/poll 返回码）；仅诊断用 |
